@@ -23,14 +23,10 @@ func NewRouter(s *Server) http.Handler {
 	r.Use(middleware.Logger)
 	r.Use(middleware.Recoverer)
 
-	// Healthcheck: GET / -> 200 {"status":"ok"}
-	r.Get("/", s.handleHealth)
+	// Healthcheck sub-router (see health.go)
+	s.healthRoutes(r)
 
 	return r
-}
-
-func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
-	writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
 }
 
 func writeJSON(w http.ResponseWriter, status int, payload any) {
