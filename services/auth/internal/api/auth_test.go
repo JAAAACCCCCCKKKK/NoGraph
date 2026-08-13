@@ -14,11 +14,10 @@ func testServer() *Server {
 	return &Server{
 		Cfg: &config.Config{
 			AppEnv:             "test",
-			JWTSecret:          "test-secret",
 			GitHubClientID:     "test-client-id",
 			GitHubClientSecret: "test-client-secret",
 			PublicBaseURL:      "http://localhost:8080",
-			JWTExpireSeconds:   3600,
+			TokenExpireSeconds: 3600,
 		},
 	}
 }

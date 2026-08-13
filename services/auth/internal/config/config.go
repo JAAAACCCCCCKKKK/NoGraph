@@ -13,7 +13,6 @@ import (
 type Config struct {
 	AppEnv             string
 	DatabaseURL        string
-	JWTSecret          string
 	GitHubClientID     string
 	GitHubClientSecret string
 	Port               string
@@ -23,8 +22,8 @@ type Config struct {
 	// "Authorization callback URL" registered on the GitHub OAuth app.
 	PublicBaseURL string
 
-	// JWTExpireSeconds is the session token lifetime; it defaults to 7 days.
-	JWTExpireSeconds int
+	// TokenExpireSeconds is the API token lifetime, defaulting to 24 hours.
+	TokenExpireSeconds int
 }
 
 // Load reads variables from a .env file (if present) and the process
@@ -33,7 +32,13 @@ func Load() (*Config, error) {
 	// Loading .env is best-effort: real environments may inject vars directly.
 	_ = godotenv.Load()
 
-	expireSeconds, err := getenvInt("JWT_EXPIRE_SECONDS", 24*60*60)
+	// TOKEN_EXPIRE_SECONDS supersedes the old JWT_EXPIRE_SECONDS; the former
+	// name is still honoured so existing .env files keep working.
+	expireKey := "TOKEN_EXPIRE_SECONDS"
+	if os.Getenv(expireKey) == "" && os.Getenv("JWT_EXPIRE_SECONDS") != "" {
+		expireKey = "JWT_EXPIRE_SECONDS"
+	}
+	expireSeconds, err := getenvInt(expireKey, 24*60*60)
 	if err != nil {
 		return nil, err
 	}
@@ -41,18 +46,16 @@ func Load() (*Config, error) {
 	cfg := &Config{
 		AppEnv:             os.Getenv("APP_ENV"),
 		DatabaseURL:        os.Getenv("DATABASE_URL"),
-		JWTSecret:          os.Getenv("JWT_SECRET"),
 		GitHubClientID:     os.Getenv("GITHUB_CLIENT_ID"),
 		GitHubClientSecret: os.Getenv("GITHUB_CLIENT_SECRET"),
 		Port:               getenvDefault("PORT", "8080"),
 		PublicBaseURL:      strings.TrimRight(getenvDefault("PUBLIC_BASE_URL", "http://localhost:8080"), "/"),
-		JWTExpireSeconds:   expireSeconds,
+		TokenExpireSeconds: expireSeconds,
 	}
 
 	required := map[string]string{
 		"APP_ENV":              cfg.AppEnv,
 		"DATABASE_URL":         cfg.DatabaseURL,
-		"JWT_SECRET":           cfg.JWTSecret,
 		"GITHUB_CLIENT_ID":     cfg.GitHubClientID,
 		"GITHUB_CLIENT_SECRET": cfg.GitHubClientSecret,
 	}

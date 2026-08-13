@@ -5,7 +5,7 @@
 - Module path is `github.com/JAAAACCCCCCKKKK/nograph` (Go 1.25). Stack is `chi/v5` for routing, GORM over Postgres for persistence, and `godotenv` for local env loading.
 - The request path starts in `cmd/server/main.go`: it loads config, opens the GORM connection, builds the router, and runs an HTTP server with graceful shutdown on `SIGINT`/`SIGTERM`.
 
-> **Status note:** GitHub OAuth is *designed but not implemented*. `internal/config` already requires `JWT_SECRET`, `GITHUB_CLIENT_ID`, and `GITHUB_CLIENT_SECRET`, and `internal/models` defines `User` and `OAuthIdentity`, but there are no auth routes, no JWT helper, and no auth middleware yet. Don't assume they exist.
+> **Status note:** GitHub OAuth login and token authentication are implemented (`internal/auth`, `internal/api/auth.go`, `internal/api/middleware.go`). Protect a new route by putting it in a `r.Group` with `r.Use(s.RequireAuth)`.
 
 ## Architecture you should preserve
 - **Dependency injection through `api.Server`.** `internal/api/router.go` defines `Server` with a `DB *gorm.DB` field. Handlers are methods on `*Server`. Add new shared dependencies as fields there rather than package-level globals.
@@ -32,9 +32,25 @@
 - Name SQL constraints to match the GORM index name in the struct tag, so GORM's migrator recognises them as already applied.
 - **Not yet wired:** there is no golang-migrate CLI dependency or embedded runner checked in. Migrations currently have to be applied by hand (`psql -f`). Wiring this up is an open task — ask before picking an approach.
 
+## Auth conventions
+- **Package split.** `internal/auth` owns OAuth mechanics and token signing and has no HTTP dependencies; `internal/api/auth.go` owns routes, cookies, and the user lookup. Keep provider details out of the handler layer.
+- **Routes:** `GET /auth/github/login` and `GET /auth/github/callback` are public; `GET /auth/me` and `POST /auth/logout` sit in a `r.Group` behind `s.RequireAuth`.
+- **CSRF state** is 32 random bytes stored in a short-lived `HttpOnly` cookie scoped to `/auth`, compared on callback with `subtle.ConstantTimeCompare`, and cleared on every callback regardless of outcome.
+- **Credentials are personal access tokens, not JWTs.** A token is `ngp_` plus 32 random bytes. Only its SHA-256 hash is stored, in `api_tokens.token_hash`; the plaintext is transmitted exactly once, in the callback response that mints it, and cannot be recovered afterwards.
+- **Hashing is SHA-256, deliberately not bcrypt/argon2.** Slow hashes exist to protect low-entropy secrets. A 256-bit random token has nothing to brute-force, and authentication needs a deterministic value to look up by unique index rather than a per-row comparison against every token in the table.
+- **The callback returns the token instead of redirecting to `/home`.** A redirect could only carry the secret in a query string or fragment, and query strings land in access logs (chi's `middleware.Logger` writes full URLs), browser history, and `Referer` headers.
+- **Both transports carry the same token.** `Authorization: Bearer ngp_…` is checked first, for curl/Postman/apifox; the `HttpOnly` `nograph_session` cookie is the browser fallback. `Secure` is set automatically whenever `PUBLIC_BASE_URL` is `https://`.
+- **Identity comes from the token alone.** `RequireAuth` hashes the presented secret, looks the hash up, and takes the user from that row. Nothing client-supplied — an email, user ID, or username in the body or a header — is ever consulted, because the token already proves what such a field would claim, and trusting one would add a confused-deputy risk.
+- **Every rejection is identical.** Unknown, revoked, expired, and orphaned-user tokens all return the same opaque 401. Distinguishing them would hand an attacker an oracle.
+- **Identity for OAuth is `(provider, provider_user_id)`**, never email or username — both are mutable at the provider. `resolveUser` creates the `User` and `OAuthIdentity` in one transaction and relies on the unique index to settle concurrent first-logins, retrying into the lookup path on SQLSTATE `23505`.
+- Logout is real: `POST /auth/logout` sets `revoked_at` on the presenting token, so it stops working immediately. Revocation is a soft delete to preserve an audit trail.
+
 ## Environment variables
-- Required at startup, validated in `config.Load()`: `APP_ENV`, `DATABASE_URL`, `JWT_SECRET`, `GITHUB_CLIENT_ID`, `GITHUB_CLIENT_SECRET`. Startup fails with a named error if any is empty.
-- Optional: `PORT` (defaults to `8080`).
+- Required at startup, validated in `config.Load()`: `APP_ENV`, `DATABASE_URL`, `GITHUB_CLIENT_ID`, `GITHUB_CLIENT_SECRET`. Startup fails with a named error if any is empty.
+- Optional: `PORT` (defaults to `8080`), `PUBLIC_BASE_URL` (defaults to `http://localhost:8080`), `TOKEN_EXPIRE_SECONDS` (defaults to 24 hours; the older `JWT_EXPIRE_SECONDS` name is still read as a fallback).
+- `JWT_SECRET` is no longer used — tokens are random, not signed, so there is nothing to sign them with. An existing line in `.env` is harmless.
+- `PUBLIC_BASE_URL` must match the GitHub OAuth app's registered callback URL, since the redirect URI is derived from it as `<base>/auth/github/callback`.
+- Malformed optional values are a startup error rather than a silent fallback — see `getenvInt`. A typo in `JWT_EXPIRE_SECONDS` should not quietly become a default.
 - `.env` loading is best-effort — real deployments inject variables directly, so a missing `.env` is not an error.
 - Read config through the `*config.Config` value, not `os.Getenv`, in application code.
 
@@ -48,6 +64,7 @@
 ## Repo boundaries
 - `cmd/server/` — entrypoint and process lifecycle only.
 - `internal/api/` — routing, handlers, request/response types.
+- `internal/auth/` — OAuth2 providers and session tokens; no HTTP routing.
 - `internal/config/` — environment loading and validation.
 - `internal/db/` — connection lifecycle.
 - `internal/models/` — GORM entities.

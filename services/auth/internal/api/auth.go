@@ -23,19 +23,24 @@ const (
 	stateCookie = "nograph_oauth_state"
 	stateTTL    = 10 * time.Minute
 
-	// sessionCookie holds the signed JWT after a successful login.
+	// sessionCookie holds the API token so a browser stays authenticated
+	// without the user handling the token by hand.
 	sessionCookie = "nograph_session"
-
-	// homePath is where a completed login lands.
-	homePath = "/home"
 )
 
 // authRoutes mounts the authentication sub-router.
 func (s *Server) authRoutes(r chi.Router) {
 	r.Route("/auth", func(r chi.Router) {
+		// Public: these are how a caller obtains a token in the first place.
 		r.Get("/github/login", s.handleGitHubLogin)
 		r.Get("/github/callback", s.handleGitHubCallback)
-		r.Post("/logout", s.handleLogout)
+
+		// Protected: revoking or inspecting a token requires holding one.
+		r.Group(func(r chi.Router) {
+			r.Use(s.RequireAuth)
+			r.Get("/me", s.handleMe)
+			r.Post("/logout", s.handleLogout)
+		})
 	})
 }
 
@@ -47,10 +52,6 @@ func (s *Server) github() *auth.GitHub {
 		s.Cfg.GitHubClientSecret,
 		s.Cfg.PublicBaseURL+"/auth/github/callback",
 	)
-}
-
-func (s *Server) tokens() *auth.TokenIssuer {
-	return auth.NewTokenIssuer(s.Cfg.JWTSecret, s.Cfg.JWTExpireSeconds)
 }
 
 // handleGitHubLogin starts the flow: mint a state token, remember it in a
@@ -76,8 +77,21 @@ func (s *Server) handleGitHubLogin(w http.ResponseWriter, r *http.Request) {
 	http.Redirect(w, r, s.github().AuthCodeURL(state), http.StatusTemporaryRedirect)
 }
 
+// tokenResponse is the one and only time a token's plaintext is transmitted.
+type tokenResponse struct {
+	Token     string     `json:"token"`
+	TokenType string     `json:"token_type"`
+	Prefix    string     `json:"prefix"`
+	ExpiresAt *time.Time `json:"expires_at"`
+	Warning   string     `json:"warning"`
+}
+
 // handleGitHubCallback verifies state, trades the code for a profile, resolves
-// it to a local User, and issues the session cookie.
+// it to a local User, mints an API token, and returns it exactly once.
+//
+// This responds with the token rather than redirecting to /home on purpose: a
+// redirect can only carry the secret in a query string or a fragment, and query
+// strings are written to access logs, browser history, and Referer headers.
 func (s *Server) handleGitHubCallback(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 
@@ -122,30 +136,96 @@ func (s *Server) handleGitHubCallback(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	signed, err := s.tokens().Issue(user.ID)
+	pat, expiresAt, err := s.issueToken(ctx, user, "GitHub login")
 	if err != nil {
 		log.Printf("auth: issuing token: %v", err)
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "could not sign you in"})
 		return
 	}
 
+	// The cookie keeps browser navigation working; the body serves curl,
+	// Postman, and apifox. Both carry the same token.
 	http.SetCookie(w, &http.Cookie{
 		Name:     sessionCookie,
-		Value:    signed,
+		Value:    pat.Plaintext,
 		Path:     "/",
-		MaxAge:   s.Cfg.JWTExpireSeconds,
+		MaxAge:   s.Cfg.TokenExpireSeconds,
 		HttpOnly: true,
 		Secure:   s.secureCookies(),
 		SameSite: http.SameSiteLaxMode,
 	})
 
-	http.Redirect(w, r, homePath, http.StatusFound)
+	writeJSON(w, http.StatusOK, tokenResponse{
+		Token:     pat.Plaintext,
+		TokenType: "Bearer",
+		Prefix:    pat.Prefix,
+		ExpiresAt: expiresAt,
+		Warning:   "Copy this token now. It is stored only as a hash and cannot be shown again.",
+	})
 }
 
-// handleLogout clears the session cookie. The JWT itself stays valid until it
-// expires; see the note in AGENTS.md about stateless sessions.
+// issueToken mints a PAT for a user and persists its hash.
+func (s *Server) issueToken(ctx context.Context, user *models.User, name string) (*auth.PAT, *time.Time, error) {
+	pat, err := auth.NewPAT()
+	if err != nil {
+		return nil, nil, err
+	}
+
+	var expiresAt *time.Time
+	if s.Cfg.TokenExpireSeconds > 0 {
+		t := time.Now().UTC().Add(time.Duration(s.Cfg.TokenExpireSeconds) * time.Second)
+		expiresAt = &t
+	}
+
+	record := models.APIToken{
+		UserID:    user.ID,
+		Name:      name,
+		Prefix:    pat.Prefix,
+		TokenHash: pat.Hash,
+		ExpiresAt: expiresAt,
+	}
+	if err := s.DB.WithContext(ctx).Create(&record).Error; err != nil {
+		return nil, nil, err
+	}
+
+	return pat, expiresAt, nil
+}
+
+// handleMe returns the authenticated user. It exists mainly so a client can
+// confirm a token works.
+func (s *Server) handleMe(w http.ResponseWriter, r *http.Request) {
+	user, ok := UserFromContext(r.Context())
+	if !ok {
+		// Unreachable behind RequireAuth; treated as a failure rather than a
+		// nil dereference if the middleware is ever detached.
+		writeUnauthorized(w)
+		return
+	}
+	writeJSON(w, http.StatusOK, user)
+}
+
+// handleLogout revokes the token that authenticated this request, so logging
+// out actually invalidates the credential server-side.
 func (s *Server) handleLogout(w http.ResponseWriter, r *http.Request) {
 	s.clearCookie(w, sessionCookie, "/")
+
+	token, err := tokenFromRequest(r)
+	if err != nil {
+		// RequireAuth already validated it, so this cannot normally happen.
+		writeJSON(w, http.StatusOK, map[string]string{"message": "Logged out"})
+		return
+	}
+
+	now := time.Now().UTC()
+	if err := s.DB.WithContext(r.Context()).
+		Model(&models.APIToken{}).
+		Where("token_hash = ? AND revoked_at IS NULL", auth.HashToken(token)).
+		UpdateColumn("revoked_at", now).Error; err != nil {
+		log.Printf("auth: revoking token: %v", err)
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "could not log out"})
+		return
+	}
+
 	writeJSON(w, http.StatusOK, map[string]string{"message": "Logged out"})
 }
 
