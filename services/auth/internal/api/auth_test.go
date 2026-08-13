@@ -1,0 +1,123 @@
+package api
+
+import (
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"strings"
+	"testing"
+
+	"github.com/JAAAACCCCCCKKKK/nograph/internal/config"
+)
+
+func testServer() *Server {
+	return &Server{
+		Cfg: &config.Config{
+			AppEnv:             "test",
+			JWTSecret:          "test-secret",
+			GitHubClientID:     "test-client-id",
+			GitHubClientSecret: "test-client-secret",
+			PublicBaseURL:      "http://localhost:8080",
+			JWTExpireSeconds:   3600,
+		},
+	}
+}
+
+// TestGitHubLoginRedirects also proves the /auth sub-router is reachable: the
+// healthcheck mounts a sub-router at "/", so a regression there would swallow
+// these routes into the catch-all.
+func TestGitHubLoginRedirects(t *testing.T) {
+	handler := NewRouter(testServer())
+
+	req := httptest.NewRequest(http.MethodGet, "/auth/github/login", nil)
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusTemporaryRedirect {
+		t.Fatalf("expected 307, got %d", rec.Code)
+	}
+
+	loc, err := url.Parse(rec.Header().Get("Location"))
+	if err != nil {
+		t.Fatalf("parsing Location: %v", err)
+	}
+	if loc.Host != "github.com" {
+		t.Errorf("expected redirect to github.com, got %q", loc.Host)
+	}
+
+	q := loc.Query()
+	if got := q.Get("client_id"); got != "test-client-id" {
+		t.Errorf("expected client_id from config, got %q", got)
+	}
+	if got := q.Get("redirect_uri"); got != "http://localhost:8080/auth/github/callback" {
+		t.Errorf("unexpected redirect_uri %q", got)
+	}
+	if !strings.Contains(q.Get("scope"), "user:email") {
+		t.Errorf("expected user:email scope, got %q", q.Get("scope"))
+	}
+
+	// The state in the URL must match the state cookie, or the callback can
+	// never succeed.
+	state := q.Get("state")
+	if state == "" {
+		t.Fatal("expected a state parameter")
+	}
+	var found bool
+	for _, c := range rec.Result().Cookies() {
+		if c.Name != stateCookie {
+			continue
+		}
+		found = true
+		if c.Value != state {
+			t.Errorf("state cookie %q does not match URL state %q", c.Value, state)
+		}
+		if !c.HttpOnly {
+			t.Error("expected state cookie to be HttpOnly")
+		}
+	}
+	if !found {
+		t.Fatalf("expected a %s cookie to be set", stateCookie)
+	}
+}
+
+func TestGitHubCallbackRejectsBadState(t *testing.T) {
+	handler := NewRouter(testServer())
+
+	cases := []struct {
+		name   string
+		cookie *http.Cookie
+		query  string
+	}{
+		{"no cookie", nil, "?state=abc&code=xyz"},
+		{"mismatched state", &http.Cookie{Name: stateCookie, Value: "expected"}, "?state=attacker&code=xyz"},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodGet, "/auth/github/callback"+tc.query, nil)
+			if tc.cookie != nil {
+				req.AddCookie(tc.cookie)
+			}
+			rec := httptest.NewRecorder()
+			handler.ServeHTTP(rec, req)
+
+			if rec.Code != http.StatusBadRequest {
+				t.Fatalf("expected 400, got %d", rec.Code)
+			}
+		})
+	}
+}
+
+// TestHealthStillRoutes guards the sub-router mounted at "/" against the
+// addition of sibling routes.
+func TestHealthStillRoutes(t *testing.T) {
+	handler := NewRouter(testServer())
+
+	req := httptest.NewRequest(http.MethodGet, "/", nil)
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200, got %d", rec.Code)
+	}
+}

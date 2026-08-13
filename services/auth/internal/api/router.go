@@ -28,6 +28,9 @@ func NewRouter(s *Server) http.Handler {
 	// Healthcheck sub-router (see health.go)
 	s.healthRoutes(r)
 
+	// Authentication sub-router (see auth.go)
+	s.authRoutes(r)
+
 	return r
 }
 
