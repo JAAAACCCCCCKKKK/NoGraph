@@ -5,9 +5,11 @@ import (
 	"crypto/rand"
 	"crypto/subtle"
 	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"log"
 	"net/http"
+	"net/url"
 	"strings"
 	"time"
 
@@ -34,6 +36,7 @@ func (s *Server) authRoutes(r chi.Router) {
 		// Public: these are how a caller obtains a token in the first place.
 		r.Get("/github/login", s.handleGitHubLogin)
 		r.Get("/github/callback", s.handleGitHubCallback)
+		r.Post("/exchange", s.handleExchange)
 
 		// Protected: revoking or inspecting a token requires holding one.
 		r.Group(func(r chi.Router) {
@@ -136,6 +139,22 @@ func (s *Server) handleGitHubCallback(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// SPA flow: hand back a single-use code the app can trade for a token over
+	// a fetch it can actually read. No token exists yet, so nothing secret
+	// travels in this redirect.
+	if s.Cfg.SPARedirectURL != "" {
+		handoff, err := s.issueHandoff(ctx, user)
+		if err != nil {
+			log.Printf("auth: issuing handoff: %v", err)
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "could not sign you in"})
+			return
+		}
+
+		target := s.Cfg.SPARedirectURL + "?handoff=" + url.QueryEscape(handoff.Plaintext)
+		http.Redirect(w, r, target, http.StatusFound)
+		return
+	}
+
 	pat, expiresAt, err := s.issueToken(ctx, user, "GitHub login")
 	if err != nil {
 		log.Printf("auth: issuing token: %v", err)
@@ -165,7 +184,7 @@ func (s *Server) handleGitHubCallback(w http.ResponseWriter, r *http.Request) {
 }
 
 // issueToken mints a PAT for a user and persists its hash.
-func (s *Server) issueToken(ctx context.Context, user *models.User, name string) (*auth.PAT, *time.Time, error) {
+func (s *Server) issueToken(ctx context.Context, user *models.User, name string) (*auth.Secret, *time.Time, error) {
 	pat, err := auth.NewPAT()
 	if err != nil {
 		return nil, nil, err
@@ -189,6 +208,110 @@ func (s *Server) issueToken(ctx context.Context, user *models.User, name string)
 	}
 
 	return pat, expiresAt, nil
+}
+
+// handoffTTL is deliberately short. The code is exchanged by the SPA within a
+// page load of being issued, so a minute is generous.
+const handoffTTL = time.Minute
+
+// issueHandoff mints a single-use code tied to a user.
+func (s *Server) issueHandoff(ctx context.Context, user *models.User) (*auth.Secret, error) {
+	handoff, err := auth.NewHandoff()
+	if err != nil {
+		return nil, err
+	}
+
+	record := models.AuthHandoff{
+		UserID:    user.ID,
+		CodeHash:  handoff.Hash,
+		ExpiresAt: time.Now().UTC().Add(handoffTTL),
+	}
+	if err := s.DB.WithContext(ctx).Create(&record).Error; err != nil {
+		return nil, err
+	}
+	return handoff, nil
+}
+
+// exchangeRequest is the SPA's side of the handoff.
+type exchangeRequest struct {
+	Handoff string `json:"handoff"`
+}
+
+// handleExchange trades a single-use handoff code for a freshly minted token.
+//
+// Every failure returns the same opaque 401, for the same reason RequireAuth
+// does: distinguishing "unknown" from "already used" from "expired" would tell
+// an attacker whether a guessed code ever existed.
+func (s *Server) handleExchange(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+
+	var req exchangeRequest
+	// Cap the body: this endpoint is unauthenticated, so it must not accept an
+	// arbitrarily large payload.
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4<<10)).Decode(&req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid request body"})
+		return
+	}
+
+	// Reject anything not even shaped like a handoff code before querying.
+	if !strings.HasPrefix(req.Handoff, auth.HandoffPrefix) {
+		writeExchangeRejected(w)
+		return
+	}
+
+	now := time.Now().UTC()
+	codeHash := auth.HashToken(req.Handoff)
+
+	// Claim the code with a conditional UPDATE. This is the single-use
+	// guarantee: two concurrent exchanges both run this statement, but only one
+	// can match consumed_at IS NULL, so exactly one sees RowsAffected == 1.
+	res := s.DB.WithContext(ctx).Model(&models.AuthHandoff{}).
+		Where("code_hash = ? AND consumed_at IS NULL AND expires_at > ?", codeHash, now).
+		UpdateColumn("consumed_at", now)
+	if res.Error != nil {
+		log.Printf("auth: claiming handoff: %v", res.Error)
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "could not complete login"})
+		return
+	}
+	if res.RowsAffected != 1 {
+		writeExchangeRejected(w)
+		return
+	}
+
+	// Safe to read now: the conditional UPDATE above already claimed this row.
+	var handoff models.AuthHandoff
+	if err := s.DB.WithContext(ctx).Where("code_hash = ?", codeHash).First(&handoff).Error; err != nil {
+		log.Printf("auth: loading claimed handoff: %v", err)
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "could not complete login"})
+		return
+	}
+
+	var user models.User
+	if err := s.DB.WithContext(ctx).First(&user, "id = ?", handoff.UserID).Error; err != nil {
+		writeExchangeRejected(w)
+		return
+	}
+
+	pat, expiresAt, err := s.issueToken(ctx, &user, "SPA login")
+	if err != nil {
+		log.Printf("auth: issuing token: %v", err)
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "could not complete login"})
+		return
+	}
+
+	writeJSON(w, http.StatusOK, tokenResponse{
+		Token:     pat.Plaintext,
+		TokenType: "Bearer",
+		Prefix:    pat.Prefix,
+		ExpiresAt: expiresAt,
+		Warning:   "Store this token. It is kept only as a hash and cannot be retrieved again.",
+	})
+}
+
+func writeExchangeRejected(w http.ResponseWriter) {
+	writeJSON(w, http.StatusUnauthorized, map[string]string{
+		"error": "invalid or expired handoff code",
+	})
 }
 
 // handleMe returns the authenticated user. It exists mainly so a client can

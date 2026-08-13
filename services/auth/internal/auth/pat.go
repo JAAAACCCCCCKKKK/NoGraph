@@ -10,9 +10,14 @@ import (
 )
 
 const (
-	// TokenPrefix marks a NoGraph token. A fixed, recognisable prefix lets
-	// secret scanners and log filters spot a leaked credential.
+	// TokenPrefix marks a NoGraph access token. A fixed, recognisable prefix
+	// lets secret scanners and log filters spot a leaked credential.
 	TokenPrefix = "ngp_"
+
+	// HandoffPrefix marks a single-use OAuth handoff code. It is deliberately
+	// distinct from TokenPrefix so the two can never be confused in a log, a
+	// bug report, or a middleware that expects one and receives the other.
+	HandoffPrefix = "ngh_"
 
 	// tokenEntropyBytes is the secret length. 32 bytes is 256 bits, which is
 	// far beyond brute-force reach.
@@ -27,23 +32,28 @@ const (
 // no database lookup is warranted.
 var ErrMalformedToken = errors.New("malformed API token")
 
-// PAT is a freshly minted token. Plaintext exists only in memory, in the single
-// response that hands it to the user.
-type PAT struct {
+// Secret is a freshly minted credential. Plaintext exists only in memory, in
+// the single response that hands it to the caller.
+type Secret struct {
 	Plaintext string
 	Hash      string
 	Prefix    string
 }
 
 // NewPAT mints a personal access token.
-func NewPAT() (*PAT, error) {
+func NewPAT() (*Secret, error) { return newSecret(TokenPrefix) }
+
+// NewHandoff mints a single-use code for the OAuth-to-SPA handoff.
+func NewHandoff() (*Secret, error) { return newSecret(HandoffPrefix) }
+
+func newSecret(prefix string) (*Secret, error) {
 	buf := make([]byte, tokenEntropyBytes)
 	if _, err := rand.Read(buf); err != nil {
 		return nil, err
 	}
 
-	plaintext := TokenPrefix + base64.RawURLEncoding.EncodeToString(buf)
-	return &PAT{
+	plaintext := prefix + base64.RawURLEncoding.EncodeToString(buf)
+	return &Secret{
 		Plaintext: plaintext,
 		Hash:      HashToken(plaintext),
 		Prefix:    plaintext[:prefixDisplayLen],

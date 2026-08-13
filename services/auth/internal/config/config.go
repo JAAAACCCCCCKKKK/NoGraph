@@ -24,6 +24,15 @@ type Config struct {
 
 	// TokenExpireSeconds is the API token lifetime, defaulting to 24 hours.
 	TokenExpireSeconds int
+
+	// SPARedirectURL is where the OAuth callback sends the browser, carrying a
+	// single-use handoff code. Leave it empty to have the callback return the
+	// token as JSON instead, which is what curl and Postman want.
+	SPARedirectURL string
+
+	// CORSAllowedOrigins is the exact-match allowlist for cross-origin
+	// requests, e.g. "http://127.0.0.1:5173". Empty disables CORS entirely.
+	CORSAllowedOrigins []string
 }
 
 // Load reads variables from a .env file (if present) and the process
@@ -49,8 +58,13 @@ func Load() (*Config, error) {
 		GitHubClientID:     os.Getenv("GITHUB_CLIENT_ID"),
 		GitHubClientSecret: os.Getenv("GITHUB_CLIENT_SECRET"),
 		Port:               getenvDefault("PORT", "8080"),
-		PublicBaseURL:      strings.TrimRight(getenvDefault("PUBLIC_BASE_URL", "http://localhost:8080"), "/"),
+		// 127.0.0.1 rather than localhost, deliberately and consistently:
+		// cookies are host-scoped, so mixing the two hosts silently drops the
+		// state and session cookies mid-flow.
+		PublicBaseURL:      strings.TrimRight(getenvDefault("PUBLIC_BASE_URL", "http://127.0.0.1:8080"), "/"),
 		TokenExpireSeconds: expireSeconds,
+		SPARedirectURL:     strings.TrimRight(os.Getenv("SPA_REDIRECT_URL"), "/"),
+		CORSAllowedOrigins: splitList(os.Getenv("CORS_ALLOWED_ORIGINS")),
 	}
 
 	required := map[string]string{
@@ -66,6 +80,18 @@ func Load() (*Config, error) {
 	}
 
 	return cfg, nil
+}
+
+// splitList parses a comma-separated variable, dropping empty entries so a
+// trailing comma cannot introduce an empty origin that matches nothing useful.
+func splitList(raw string) []string {
+	var out []string
+	for _, part := range strings.Split(raw, ",") {
+		if trimmed := strings.TrimSpace(part); trimmed != "" {
+			out = append(out, trimmed)
+		}
+	}
+	return out
 }
 
 func getenvDefault(key, fallback string) string {

@@ -34,7 +34,11 @@
 
 ## Auth conventions
 - **Package split.** `internal/auth` owns OAuth mechanics and token signing and has no HTTP dependencies; `internal/api/auth.go` owns routes, cookies, and the user lookup. Keep provider details out of the handler layer.
-- **Routes:** `GET /auth/github/login` and `GET /auth/github/callback` are public; `GET /auth/me` and `POST /auth/logout` sit in a `r.Group` behind `s.RequireAuth`.
+- **Routes:** `GET /auth/github/login`, `GET /auth/github/callback`, and `POST /auth/exchange` are public; `GET /auth/me` and `POST /auth/logout` sit in a `r.Group` behind `s.RequireAuth`. `/auth/exchange` *must* stay public — the SPA has no token yet when it calls it.
+- **Two callback outcomes, chosen by `SPA_REDIRECT_URL`.** Unset (curl/Postman): the callback returns the token as JSON and sets the session cookie. Set (SPA): it redirects to the SPA with a single-use handoff code, and sets no cookie.
+- **The handoff carries no secret.** No token exists when the redirect happens; `auth_handoffs` records only a user and a code hash, and the token is minted during the exchange. A token's plaintext still only ever appears in the one response that creates it.
+- **Single use is enforced by a conditional UPDATE**, not a read-then-write: `WHERE code_hash = ? AND consumed_at IS NULL AND expires_at > ?` followed by a `RowsAffected == 1` check. Two concurrent exchanges both run it; exactly one wins. Never replace this with a SELECT-then-UPDATE.
+- Handoff codes use the `ngh_` prefix, deliberately distinct from `ngp_`, so the two can never be confused in a log or a bug report.
 - **CSRF state** is 32 random bytes stored in a short-lived `HttpOnly` cookie scoped to `/auth`, compared on callback with `subtle.ConstantTimeCompare`, and cleared on every callback regardless of outcome.
 - **Credentials are personal access tokens, not JWTs.** A token is `ngp_` plus 32 random bytes. Only its SHA-256 hash is stored, in `api_tokens.token_hash`; the plaintext is transmitted exactly once, in the callback response that mints it, and cannot be recovered afterwards.
 - **Hashing is SHA-256, deliberately not bcrypt/argon2.** Slow hashes exist to protect low-entropy secrets. A 256-bit random token has nothing to brute-force, and authentication needs a deterministic value to look up by unique index rather than a per-row comparison against every token in the table.
@@ -47,9 +51,16 @@
 
 ## Environment variables
 - Required at startup, validated in `config.Load()`: `APP_ENV`, `DATABASE_URL`, `GITHUB_CLIENT_ID`, `GITHUB_CLIENT_SECRET`. Startup fails with a named error if any is empty.
-- Optional: `PORT` (defaults to `8080`), `PUBLIC_BASE_URL` (defaults to `http://localhost:8080`), `TOKEN_EXPIRE_SECONDS` (defaults to 24 hours; the older `JWT_EXPIRE_SECONDS` name is still read as a fallback).
+- Optional: `PORT` (defaults to `8080`), `PUBLIC_BASE_URL` (defaults to `http://127.0.0.1:8080`), `TOKEN_EXPIRE_SECONDS` (defaults to 24 hours; the older `JWT_EXPIRE_SECONDS` name is still read as a fallback).
+- Optional, SPA-related: `SPA_REDIRECT_URL` (empty = callback returns JSON), `CORS_ALLOWED_ORIGINS` (comma-separated exact origins; empty disables CORS).
 - `JWT_SECRET` is no longer used — tokens are random, not signed, so there is nothing to sign them with. An existing line in `.env` is harmless.
 - `PUBLIC_BASE_URL` must match the GitHub OAuth app's registered callback URL, since the redirect URI is derived from it as `<base>/auth/github/callback`.
+- **Use `127.0.0.1` everywhere, never `localhost`.** Cookies are host-scoped, so mixing the two silently drops the state cookie mid-flow and surfaces as a bogus "login session expired". This is why `PUBLIC_BASE_URL` defaults to `http://127.0.0.1:8080`.
+
+## CORS
+- `internal/api/cors.go` is a small hand-rolled middleware, registered globally in `NewRouter`. It emits headers only for origins on the exact-match allowlist.
+- **Origin matching is exact — no wildcards, prefixes, or suffixes.** Suffix matching is the classic CORS bypass, since `evil-example.com` suffix-matches `example.com`. `cors_test.go` pins several hostile origins that a looser rule would admit.
+- **`Access-Control-Allow-Credentials` is deliberately never sent.** The SPA authenticates with an `Authorization` header, not a cookie, so the browser never needs credentials cross-origin. Leaving it off means a hostile page cannot ride a logged-in user's cookies even if the origin check is later loosened. There is a test asserting its absence; do not add it without revisiting the whole auth model.
 - Malformed optional values are a startup error rather than a silent fallback — see `getenvInt`. A typo in `JWT_EXPIRE_SECONDS` should not quietly become a default.
 - `.env` loading is best-effort — real deployments inject variables directly, so a missing `.env` is not an error.
 - Read config through the `*config.Config` value, not `os.Getenv`, in application code.

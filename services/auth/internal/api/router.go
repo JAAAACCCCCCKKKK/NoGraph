@@ -22,6 +22,8 @@ func NewRouter(s *Server) http.Handler {
 
 	r.Use(middleware.RequestID)
 	r.Use(middleware.RealIP)
+	// CORS runs before Logger so preflights are logged like any other request.
+	r.Use(s.cors)
 	r.Use(middleware.Logger)
 	r.Use(middleware.Recoverer)
 

@@ -16,7 +16,7 @@ func testServer() *Server {
 			AppEnv:             "test",
 			GitHubClientID:     "test-client-id",
 			GitHubClientSecret: "test-client-secret",
-			PublicBaseURL:      "http://localhost:8080",
+			PublicBaseURL:      "http://127.0.0.1:8080",
 			TokenExpireSeconds: 3600,
 		},
 	}
@@ -48,7 +48,7 @@ func TestGitHubLoginRedirects(t *testing.T) {
 	if got := q.Get("client_id"); got != "test-client-id" {
 		t.Errorf("expected client_id from config, got %q", got)
 	}
-	if got := q.Get("redirect_uri"); got != "http://localhost:8080/auth/github/callback" {
+	if got := q.Get("redirect_uri"); got != "http://127.0.0.1:8080/auth/github/callback" {
 		t.Errorf("unexpected redirect_uri %q", got)
 	}
 	if !strings.Contains(q.Get("scope"), "user:email") {
@@ -118,5 +118,54 @@ func TestHealthStillRoutes(t *testing.T) {
 
 	if rec.Code != http.StatusOK {
 		t.Fatalf("expected 200, got %d", rec.Code)
+	}
+}
+
+// TestExchangeRejectsMalformedCodes covers the paths that must fail before any
+// database query. A nil DB proves it: if one of these reached the lookup, the
+// test would panic rather than pass.
+func TestExchangeRejectsMalformedCodes(t *testing.T) {
+	handler := NewRouter(testServer())
+
+	cases := map[string]string{
+		"empty body":        ``,
+		"not json":          `nonsense`,
+		"missing field":     `{}`,
+		"empty handoff":     `{"handoff":""}`,
+		"wrong prefix":      `{"handoff":"ngp_looks-like-an-access-token"}`,
+		"no prefix at all":  `{"handoff":"abcdef123456"}`,
+		"prefix only, bare": `{"handoff":"ngh"}`,
+	}
+
+	for name, body := range cases {
+		t.Run(name, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodPost, "/auth/exchange", strings.NewReader(body))
+			req.Header.Set("Content-Type", "application/json")
+			rec := httptest.NewRecorder()
+
+			handler.ServeHTTP(rec, req)
+
+			if rec.Code != http.StatusBadRequest && rec.Code != http.StatusUnauthorized {
+				t.Fatalf("expected 400 or 401, got %d (%s)", rec.Code, rec.Body.String())
+			}
+		})
+	}
+}
+
+// TestExchangeIsPublic: the SPA has no token yet when it calls this, so the
+// endpoint must not sit behind RequireAuth.
+func TestExchangeIsPublic(t *testing.T) {
+	handler := NewRouter(testServer())
+
+	req := httptest.NewRequest(http.MethodPost, "/auth/exchange", strings.NewReader(`{"handoff":"ngp_wrong-kind"}`))
+	req.Header.Set("Content-Type", "application/json")
+	rec := httptest.NewRecorder()
+
+	handler.ServeHTTP(rec, req)
+
+	// 401 here means "bad code", not "missing credential" — the tell is that no
+	// challenge header is sent, unlike RequireAuth's rejection.
+	if rec.Header().Get("WWW-Authenticate") != "" {
+		t.Error("exchange should not issue an auth challenge; it must be public")
 	}
 }

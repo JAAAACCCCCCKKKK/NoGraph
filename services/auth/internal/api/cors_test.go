@@ -1,0 +1,111 @@
+package api
+
+import (
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+
+	"github.com/JAAAACCCCCCKKKK/nograph/internal/config"
+)
+
+const spaOrigin = "http://127.0.0.1:5173"
+
+func corsServer() *Server {
+	s := testServer()
+	s.Cfg.CORSAllowedOrigins = []string{spaOrigin}
+	return s
+}
+
+func TestCORSAllowsConfiguredOrigin(t *testing.T) {
+	handler := NewRouter(corsServer())
+
+	req := httptest.NewRequest(http.MethodGet, "/", nil)
+	req.Header.Set("Origin", spaOrigin)
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+
+	if got := rec.Header().Get("Access-Control-Allow-Origin"); got != spaOrigin {
+		t.Errorf("expected the origin echoed back, got %q", got)
+	}
+	if got := rec.Header().Get("Vary"); !strings.Contains(got, "Origin") {
+		t.Errorf("expected Vary to include Origin, got %q", got)
+	}
+	if !strings.Contains(rec.Header().Get("Access-Control-Allow-Headers"), "Authorization") {
+		t.Error("expected Authorization to be an allowed header")
+	}
+}
+
+// TestCORSNeverAllowsCredentials pins the decision that the SPA authenticates
+// with a header, not a cookie. Turning credentials on would let a hostile page
+// ride a logged-in user's cookies.
+func TestCORSNeverAllowsCredentials(t *testing.T) {
+	handler := NewRouter(corsServer())
+
+	req := httptest.NewRequest(http.MethodGet, "/", nil)
+	req.Header.Set("Origin", spaOrigin)
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+
+	if got := rec.Header().Get("Access-Control-Allow-Credentials"); got != "" {
+		t.Errorf("expected no credentials header, got %q", got)
+	}
+}
+
+func TestCORSRejectsUnknownOrigins(t *testing.T) {
+	handler := NewRouter(corsServer())
+
+	// Origins that a prefix or suffix match would wrongly admit.
+	hostile := []string{
+		"http://evil.com",
+		"http://127.0.0.1:5173.evil.com",
+		"http://127.0.0.1:5174",
+		"https://127.0.0.1:5173",
+		spaOrigin + ".evil.com",
+	}
+
+	for _, origin := range hostile {
+		t.Run(origin, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodGet, "/", nil)
+			req.Header.Set("Origin", origin)
+			rec := httptest.NewRecorder()
+			handler.ServeHTTP(rec, req)
+
+			if got := rec.Header().Get("Access-Control-Allow-Origin"); got != "" {
+				t.Errorf("origin %q was allowed (got %q)", origin, got)
+			}
+		})
+	}
+}
+
+func TestCORSPreflightShortCircuits(t *testing.T) {
+	handler := NewRouter(corsServer())
+
+	req := httptest.NewRequest(http.MethodOptions, "/auth/exchange", nil)
+	req.Header.Set("Origin", spaOrigin)
+	req.Header.Set("Access-Control-Request-Method", http.MethodPost)
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusNoContent {
+		t.Fatalf("expected 204 for preflight, got %d", rec.Code)
+	}
+	if got := rec.Header().Get("Access-Control-Allow-Methods"); !strings.Contains(got, "POST") {
+		t.Errorf("expected POST among allowed methods, got %q", got)
+	}
+}
+
+// TestCORSDisabledByDefault: with no configured origins, no CORS headers are
+// emitted at all.
+func TestCORSDisabledByDefault(t *testing.T) {
+	handler := NewRouter(&Server{Cfg: &config.Config{PublicBaseURL: "http://127.0.0.1:8080"}})
+
+	req := httptest.NewRequest(http.MethodGet, "/", nil)
+	req.Header.Set("Origin", spaOrigin)
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+
+	if got := rec.Header().Get("Access-Control-Allow-Origin"); got != "" {
+		t.Errorf("expected no CORS headers when unconfigured, got %q", got)
+	}
+}
