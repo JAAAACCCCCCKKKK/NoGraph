@@ -43,6 +43,9 @@ func (s *Server) authRoutes(r chi.Router) {
 			r.Use(s.RequireAuth)
 			r.Get("/me", s.handleMe)
 			r.Post("/logout", s.handleLogout)
+
+			// Token management sub-router (see tokens.go)
+			s.tokenRoutes(r)
 		})
 	})
 }
@@ -155,7 +158,7 @@ func (s *Server) handleGitHubCallback(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	pat, expiresAt, err := s.issueToken(ctx, user, "GitHub login")
+	pat, expiresAt, err := s.issueToken(ctx, user, "GitHub login", s.Cfg.TokenExpireSeconds)
 	if err != nil {
 		log.Printf("auth: issuing token: %v", err)
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "could not sign you in"})
@@ -184,15 +187,16 @@ func (s *Server) handleGitHubCallback(w http.ResponseWriter, r *http.Request) {
 }
 
 // issueToken mints a PAT for a user and persists its hash.
-func (s *Server) issueToken(ctx context.Context, user *models.User, name string) (*auth.Secret, *time.Time, error) {
+// ttlSeconds of zero or less mints a token that never expires.
+func (s *Server) issueToken(ctx context.Context, user *models.User, name string, ttlSeconds int) (*auth.Secret, *time.Time, error) {
 	pat, err := auth.NewPAT()
 	if err != nil {
 		return nil, nil, err
 	}
 
 	var expiresAt *time.Time
-	if s.Cfg.TokenExpireSeconds > 0 {
-		t := time.Now().UTC().Add(time.Duration(s.Cfg.TokenExpireSeconds) * time.Second)
+	if ttlSeconds > 0 {
+		t := time.Now().UTC().Add(time.Duration(ttlSeconds) * time.Second)
 		expiresAt = &t
 	}
 
@@ -292,7 +296,7 @@ func (s *Server) handleExchange(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	pat, expiresAt, err := s.issueToken(ctx, &user, "SPA login")
+	pat, expiresAt, err := s.issueToken(ctx, &user, "SPA login", s.Cfg.TokenExpireSeconds)
 	if err != nil {
 		log.Printf("auth: issuing token: %v", err)
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "could not complete login"})

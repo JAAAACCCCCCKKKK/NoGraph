@@ -34,7 +34,10 @@
 
 ## Auth conventions
 - **Package split.** `internal/auth` owns OAuth mechanics and token signing and has no HTTP dependencies; `internal/api/auth.go` owns routes, cookies, and the user lookup. Keep provider details out of the handler layer.
-- **Routes:** `GET /auth/github/login`, `GET /auth/github/callback`, and `POST /auth/exchange` are public; `GET /auth/me` and `POST /auth/logout` sit in a `r.Group` behind `s.RequireAuth`. `/auth/exchange` *must* stay public — the SPA has no token yet when it calls it.
+- **Routes:** `GET /auth/github/login`, `GET /auth/github/callback`, and `POST /auth/exchange` are public. Behind `s.RequireAuth`: `GET /auth/me`, `POST /auth/logout`, and the token management group `GET|POST /auth/tokens` and `DELETE /auth/tokens/{tokenID}`. `/auth/exchange` *must* stay public — the SPA has no token yet when it calls it.
+- **Token management is bootstrap-only-by-OAuth.** Every `/auth/tokens` route requires an existing token, so a user's first credential must come from the browser login flow. That is intentional: it is what stops the endpoints from being a token-minting oracle.
+- **Ownership is enforced in the WHERE clause**, never by loading a row and comparing afterwards — see `handleRevokeToken`. Revoking someone else's token returns 404 rather than 403, since 403 would confirm the ID exists and let a caller enumerate other users' tokens.
+- **`tokenSummary` in `tokens.go` is deliberately a separate type from `models.APIToken`.** Listing tokens must never risk serializing a hash, so the response type is built field by field rather than reflecting the model. Tests pin both that and the model's `json:"-"`.
 - **Two callback outcomes, chosen by `SPA_REDIRECT_URL`.** Unset (curl/Postman): the callback returns the token as JSON and sets the session cookie. Set (SPA): it redirects to the SPA with a single-use handoff code, and sets no cookie.
 - **The handoff carries no secret.** No token exists when the redirect happens; `auth_handoffs` records only a user and a code hash, and the token is minted during the exchange. A token's plaintext still only ever appears in the one response that creates it.
 - **Single use is enforced by a conditional UPDATE**, not a read-then-write: `WHERE code_hash = ? AND consumed_at IS NULL AND expires_at > ?` followed by a `RowsAffected == 1` check. Two concurrent exchanges both run it; exactly one wins. Never replace this with a SELECT-then-UPDATE.
@@ -65,10 +68,18 @@
 - `.env` loading is best-effort — real deployments inject variables directly, so a missing `.env` is not an error.
 - Read config through the `*config.Config` value, not `os.Getenv`, in application code.
 
+## Testing
+- Two tiers. Most tests need no database: they cover routing, serialization, CORS, token parsing, and every rejection path that fails before a query. Database-backed tests live in `*_db_test.go` and use `internal/testdb`.
+- **Enable the database tier with `TEST_DATABASE_URL`.** It is read from the environment, falling back to the repo's `.env`. Without it those tests skip, so `go test ./...` still passes on a machine with no Postgres.
+- **`internal/testdb` drops and recreates the `public` schema**, so it refuses any database whose name lacks "test". Do not weaken that guard.
+- **The harness applies the real `migrations/*.up.sql`,** not `AutoMigrate`. Tests therefore exercise the same DDL production gets, including the partial and composite indices struct tags cannot express. Schema is rebuilt once per test binary; tables are truncated per test.
+- Concurrency guarantees have tests that actually race: `TestResolveUserSurvivesConcurrentFirstLogin` and `TestHandoffExchangeIsSingleUse` run 8 goroutines each. Run with `-race`.
+- These tests are mutation-checked. Removing `consumed_at IS NULL` from the handoff claim makes 8 concurrent exchanges all succeed; removing `user_id = ?` from revoke lets one user revoke another's token. Both fail loudly. If you change either query, expect the test to catch you.
+
 ## Developer workflow
 - Run: `go run ./cmd/server`
 - Build: `go build ./...`
-- Test: `go test ./...`
+- Test: `go test ./...` (add `-race` when touching concurrent paths)
 - Vet: `go vet ./...`
 - Tests are standard-library `testing` plus `net/http/httptest`; see `internal/api/router_test.go` for the handler-level pattern (`NewRouter(&Server{})` with no database).
 

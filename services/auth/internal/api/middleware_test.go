@@ -99,6 +99,9 @@ func TestProtectedRoutesAreRegistered(t *testing.T) {
 	}{
 		{http.MethodGet, "/auth/me"},
 		{http.MethodPost, "/auth/logout"},
+		{http.MethodGet, "/auth/tokens"},
+		{http.MethodPost, "/auth/tokens"},
+		{http.MethodDelete, "/auth/tokens/6ba7b810-9dad-11d1-80b4-00c04fd430c8"},
 	}
 
 	for _, tc := range cases {
