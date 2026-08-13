@@ -41,7 +41,7 @@ func run() error {
 	}()
 	log.Println("connected to database")
 
-	srv := &api.Server{DB: gormDB}
+	srv := &api.Server{DB: gormDB, Cfg: cfg}
 	handler := api.NewRouter(srv)
 
 	httpServer := &http.Server{

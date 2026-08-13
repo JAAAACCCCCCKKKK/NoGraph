@@ -2,6 +2,7 @@ package api
 
 import (
 	"encoding/json"
+	"github.com/JAAAACCCCCCKKKK/nograph/internal/config"
 	"net/http"
 
 	"github.com/go-chi/chi/v5"
@@ -11,7 +12,8 @@ import (
 
 // Server wires together dependencies shared across HTTP handlers.
 type Server struct {
-	DB *gorm.DB
+	DB  *gorm.DB
+	Cfg *config.Config
 }
 
 // NewRouter builds the application router and registers all API endpoints.
