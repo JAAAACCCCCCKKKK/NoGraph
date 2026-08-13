@@ -6,12 +6,12 @@ import (
 
 	"github.com/go-chi/chi/v5"
 	"github.com/go-chi/chi/v5/middleware"
-	"github.com/jackc/pgx/v5/pgxpool"
+	"gorm.io/gorm"
 )
 
 // Server wires together dependencies shared across HTTP handlers.
 type Server struct {
-	DB *pgxpool.Pool
+	DB *gorm.DB
 }
 
 // NewRouter builds the application router and registers all API endpoints.

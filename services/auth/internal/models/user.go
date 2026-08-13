@@ -6,18 +6,34 @@ import (
 	"github.com/google/uuid"
 )
 
-// User is a placeholder model representing an authenticated account.
-//
-// It mirrors the canonical shape used by the service: a UUID primary key, a
-// unique (provider, provider_user_id) identity pair from the OAuth provider,
-// and timezone-aware timestamps.
+// User is a registered account. Credentials live entirely in the linked
+// OAuthIdentity rows; NoGraph never stores a password.
 type User struct {
-	ID             uuid.UUID  `json:"id" db:"id"`
-	Provider       string     `json:"provider" db:"provider"`
-	ProviderUserID string     `json:"provider_user_id" db:"provider_user_id"`
-	Username       string     `json:"username" db:"username"`
-	LoggedIn       bool       `json:"logged_in" db:"logged_in"`
-	Banned         bool       `json:"banned" db:"banned"`
-	CreatedAt      time.Time  `json:"created_at" db:"created_at"`
-	LastLogin      *time.Time `json:"last_login,omitempty" db:"last_login"`
+	ID        uuid.UUID `json:"id" gorm:"type:uuid;primaryKey;default:gen_random_uuid()"`
+	Email     string    `json:"email" gorm:"size:255;not null"`
+	Name      string    `json:"name" gorm:"size:255;not null"`
+	CreatedAt time.Time `json:"created_at" gorm:"not null;default:now()"`
 }
+
+// TableName pins the table name; GORM's default naming strategy is only
+// consulted when this is absent.
+func (User) TableName() string { return "users" }
+
+// OAuthIdentity links a User to an account at an external identity provider.
+//
+// Provider and ProviderUserID share the uniqueIndex name
+// idx_oauth_identities_provider_user, which makes it a single composite
+// UNIQUE (provider, provider_user_id) rather than two separate indices. A
+// given provider account therefore maps to at most one User, so the login
+// upsert can safely key on that pair.
+type OAuthIdentity struct {
+	ID             uuid.UUID `json:"id" gorm:"type:uuid;primaryKey;default:gen_random_uuid()"`
+	UserID         uuid.UUID `json:"user_id" gorm:"type:uuid;not null;index:idx_oauth_identities_user_id"`
+	Provider       string    `json:"provider" gorm:"size:64;not null;uniqueIndex:idx_oauth_identities_provider_user"`
+	ProviderUserID string    `json:"provider_user_id" gorm:"size:255;not null;uniqueIndex:idx_oauth_identities_provider_user"`
+	CreatedAt      time.Time `json:"created_at" gorm:"not null;default:now()"`
+}
+
+// TableName pins the table name. Without it GORM would derive
+// "o_auth_identities" from the OAuth prefix, which would not match migrations.
+func (OAuthIdentity) TableName() string { return "oauth_identities" }

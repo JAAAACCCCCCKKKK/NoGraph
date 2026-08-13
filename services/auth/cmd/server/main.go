@@ -30,14 +30,18 @@ func run() error {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
-	pool, err := db.New(ctx, cfg.DatabaseURL)
+	gormDB, err := db.New(ctx, cfg.DatabaseURL)
 	if err != nil {
 		return err
 	}
-	defer pool.Close()
+	defer func() {
+		if err := db.Close(gormDB); err != nil {
+			log.Printf("closing database: %v", err)
+		}
+	}()
 	log.Println("connected to database")
 
-	srv := &api.Server{DB: pool}
+	srv := &api.Server{DB: gormDB}
 	handler := api.NewRouter(srv)
 
 	httpServer := &http.Server{
