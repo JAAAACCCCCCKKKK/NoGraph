@@ -1,4 +1,4 @@
-package api
+package auth
 
 import (
 	"net/http"
@@ -6,19 +6,19 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/JAAAACCCCCCKKKK/nograph/internal/auth"
 	"github.com/JAAAACCCCCCKKKK/nograph/internal/models"
+	srvauth "github.com/JAAAACCCCCCKKKK/nograph/internal/srv/auth"
 	"github.com/JAAAACCCCCCKKKK/nograph/internal/testdb"
 	"gorm.io/gorm"
 )
 
 // dbServer returns a Server wired to the real test database, skipping the test
 // when TEST_DATABASE_URL is unset.
-func dbServer(t *testing.T) (*Server, *gorm.DB) {
+func dbServer(t *testing.T) (*Handler, *gorm.DB) {
 	t.Helper()
 
 	db := testdb.New(t)
-	s := testServer()
+	s := testHandler()
 	s.DB = db
 	return s, db
 }
@@ -35,7 +35,7 @@ func seedUser(t *testing.T, db *gorm.DB, email string) *models.User {
 }
 
 // seedToken mints a live token for a user and returns its plaintext.
-func seedToken(t *testing.T, s *Server, user *models.User) string {
+func seedToken(t *testing.T, s *Handler, user *models.User) string {
 	t.Helper()
 
 	pat, _, err := s.issueToken(t.Context(), user, "test token", 3600)
@@ -76,7 +76,7 @@ func TestIssueTokenPersistsOnlyTheHash(t *testing.T) {
 		t.Fatalf("loading stored token: %v", err)
 	}
 
-	if stored.TokenHash != auth.HashToken(pat.Plaintext) {
+	if stored.TokenHash != srvauth.HashToken(pat.Plaintext) {
 		t.Error("stored hash does not match the issued token")
 	}
 	if strings.Contains(stored.TokenHash, pat.Plaintext) {
@@ -104,7 +104,7 @@ func TestIssueTokenPersistsOnlyTheHash(t *testing.T) {
 func TestRequireAuthAcceptsAndRejects(t *testing.T) {
 	s, db := dbServer(t)
 	user := seedUser(t, db, "auth@example.com")
-	handler := NewRouter(s)
+	handler := newRouter(s)
 
 	t.Run("accepts a live token", func(t *testing.T) {
 		token := seedToken(t, s, user)
@@ -122,7 +122,7 @@ func TestRequireAuthAcceptsAndRejects(t *testing.T) {
 	t.Run("rejects a revoked token", func(t *testing.T) {
 		token := seedToken(t, s, user)
 		if err := db.Model(&models.APIToken{}).
-			Where("token_hash = ?", auth.HashToken(token)).
+			Where("token_hash = ?", srvauth.HashToken(token)).
 			UpdateColumn("revoked_at", gorm.Expr("now()")).Error; err != nil {
 			t.Fatalf("revoking: %v", err)
 		}
@@ -137,7 +137,7 @@ func TestRequireAuthAcceptsAndRejects(t *testing.T) {
 	t.Run("rejects an expired token", func(t *testing.T) {
 		token := seedToken(t, s, user)
 		if err := db.Model(&models.APIToken{}).
-			Where("token_hash = ?", auth.HashToken(token)).
+			Where("token_hash = ?", srvauth.HashToken(token)).
 			UpdateColumn("expires_at", gorm.Expr("now() - interval '1 second'")).Error; err != nil {
 			t.Fatalf("expiring: %v", err)
 		}
@@ -150,7 +150,7 @@ func TestRequireAuthAcceptsAndRejects(t *testing.T) {
 	})
 
 	t.Run("rejects an unknown but well-formed token", func(t *testing.T) {
-		other, err := auth.NewPAT()
+		other, err := srvauth.NewPAT()
 		if err != nil {
 			t.Fatalf("minting: %v", err)
 		}
@@ -166,7 +166,7 @@ func TestRequireAuthAcceptsAndRejects(t *testing.T) {
 		token := seedToken(t, s, user)
 
 		var before models.APIToken
-		if err := db.Where("token_hash = ?", auth.HashToken(token)).First(&before).Error; err != nil {
+		if err := db.Where("token_hash = ?", srvauth.HashToken(token)).First(&before).Error; err != nil {
 			t.Fatalf("loading token: %v", err)
 		}
 		if before.LastUsedAt != nil {
@@ -180,7 +180,7 @@ func TestRequireAuthAcceptsAndRejects(t *testing.T) {
 		}
 
 		var after models.APIToken
-		if err := db.Where("token_hash = ?", auth.HashToken(token)).First(&after).Error; err != nil {
+		if err := db.Where("token_hash = ?", srvauth.HashToken(token)).First(&after).Error; err != nil {
 			t.Fatalf("reloading token: %v", err)
 		}
 		if after.LastUsedAt == nil {
@@ -193,7 +193,7 @@ func TestRequireAuthAcceptsAndRejects(t *testing.T) {
 func TestLogoutRevokesServerSide(t *testing.T) {
 	s, db := dbServer(t)
 	user := seedUser(t, db, "logout@example.com")
-	handler := NewRouter(s)
+	handler := newRouter(s)
 	token := seedToken(t, s, user)
 
 	rec := httptest.NewRecorder()

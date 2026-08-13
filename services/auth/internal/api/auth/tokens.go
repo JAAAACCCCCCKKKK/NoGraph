@@ -1,4 +1,4 @@
-package api
+package auth
 
 import (
 	"encoding/json"
@@ -7,6 +7,8 @@ import (
 	"strings"
 	"time"
 
+	"github.com/JAAAACCCCCCKKKK/nograph/internal/api/authz"
+	"github.com/JAAAACCCCCCKKKK/nograph/internal/api/httpx"
 	"github.com/JAAAACCCCCCKKKK/nograph/internal/models"
 	"github.com/go-chi/chi/v5"
 	"github.com/google/uuid"
@@ -26,11 +28,11 @@ const (
 // tokenRoutes mounts token management. Every route here sits behind
 // RequireAuth, so a user's *first* token must come from the OAuth login flow —
 // these endpoints let them mint further ones for curl, Postman, or apifox.
-func (s *Server) tokenRoutes(r chi.Router) {
+func (h *Handler) tokenRoutes(r chi.Router) {
 	r.Route("/tokens", func(r chi.Router) {
-		r.Get("/", s.handleListTokens)
-		r.Post("/", s.handleCreateToken)
-		r.Delete("/{tokenID}", s.handleRevokeToken)
+		r.Get("/", h.handleListTokens)
+		r.Post("/", h.handleCreateToken)
+		r.Delete("/{tokenID}", h.handleRevokeToken)
 	})
 }
 
@@ -60,22 +62,22 @@ func summarize(record models.APIToken) tokenSummary {
 }
 
 // handleListTokens returns the caller's own tokens, newest first.
-func (s *Server) handleListTokens(w http.ResponseWriter, r *http.Request) {
-	user, ok := UserFromContext(r.Context())
+func (h *Handler) handleListTokens(w http.ResponseWriter, r *http.Request) {
+	user, ok := authz.UserFromContext(r.Context())
 	if !ok {
-		writeUnauthorized(w)
+		authz.WriteUnauthorized(w)
 		return
 	}
 
 	var records []models.APIToken
 	// user_id is the authorization boundary, applied in the query rather than
 	// filtered afterwards. There is no code path that reads another user's row.
-	if err := s.DB.WithContext(r.Context()).
+	if err := h.DB.WithContext(r.Context()).
 		Where("user_id = ?", user.ID).
 		Order("created_at DESC").
 		Find(&records).Error; err != nil {
 		log.Printf("tokens: listing: %v", err)
-		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "could not list tokens"})
+		httpx.WriteError(w, http.StatusInternalServerError, "could not list tokens")
 		return
 	}
 
@@ -85,7 +87,7 @@ func (s *Server) handleListTokens(w http.ResponseWriter, r *http.Request) {
 		summaries = append(summaries, summarize(record))
 	}
 
-	writeJSON(w, http.StatusOK, map[string]any{"tokens": summaries})
+	httpx.WriteJSON(w, http.StatusOK, map[string]any{"tokens": summaries})
 }
 
 type createTokenRequest struct {
@@ -97,17 +99,17 @@ type createTokenRequest struct {
 }
 
 // handleCreateToken mints a named token and returns its plaintext once.
-func (s *Server) handleCreateToken(w http.ResponseWriter, r *http.Request) {
-	user, ok := UserFromContext(r.Context())
+func (h *Handler) handleCreateToken(w http.ResponseWriter, r *http.Request) {
+	user, ok := authz.UserFromContext(r.Context())
 	if !ok {
-		writeUnauthorized(w)
+		authz.WriteUnauthorized(w)
 		return
 	}
 
 	var req createTokenRequest
 	// An empty body is fine: everything has a default.
 	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4<<10)).Decode(&req); err != nil && err.Error() != "EOF" {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid request body"})
+		httpx.WriteError(w, http.StatusBadRequest, "invalid request body")
 		return
 	}
 
@@ -116,31 +118,28 @@ func (s *Server) handleCreateToken(w http.ResponseWriter, r *http.Request) {
 		name = defaultTokenName
 	}
 	if len(name) > maxTokenNameLen {
-		writeJSON(w, http.StatusBadRequest, map[string]string{
-			"error": "name is too long",
-		})
+		httpx.WriteError(w, http.StatusBadRequest, "name is too long")
 		return
 	}
 
-	ttl := s.Cfg.TokenExpireSeconds
+	ttl := h.Cfg.TokenExpireSeconds
 	if req.ExpiresInSeconds != nil {
 		ttl = *req.ExpiresInSeconds
 		if ttl <= 0 || ttl > maxTokenTTLSeconds {
-			writeJSON(w, http.StatusBadRequest, map[string]string{
-				"error": "expires_in_seconds must be between 1 and 31536000",
-			})
+			httpx.WriteError(w, http.StatusBadRequest,
+				"expires_in_seconds must be between 1 and 31536000")
 			return
 		}
 	}
 
-	pat, expiresAt, err := s.issueToken(r.Context(), user, name, ttl)
+	pat, expiresAt, err := h.issueToken(r.Context(), user, name, ttl)
 	if err != nil {
 		log.Printf("tokens: creating: %v", err)
-		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "could not create token"})
+		httpx.WriteError(w, http.StatusInternalServerError, "could not create token")
 		return
 	}
 
-	writeJSON(w, http.StatusCreated, tokenResponse{
+	httpx.WriteJSON(w, http.StatusCreated, tokenResponse{
 		Token:     pat.Plaintext,
 		TokenType: "Bearer",
 		Prefix:    pat.Prefix,
@@ -155,32 +154,32 @@ func (s *Server) handleCreateToken(w http.ResponseWriter, r *http.Request) {
 // would confirm that the ID exists, letting a caller enumerate other users'
 // tokens. Ownership is enforced in the WHERE clause, never by loading the row
 // and comparing afterwards.
-func (s *Server) handleRevokeToken(w http.ResponseWriter, r *http.Request) {
-	user, ok := UserFromContext(r.Context())
+func (h *Handler) handleRevokeToken(w http.ResponseWriter, r *http.Request) {
+	user, ok := authz.UserFromContext(r.Context())
 	if !ok {
-		writeUnauthorized(w)
+		authz.WriteUnauthorized(w)
 		return
 	}
 
 	tokenID, err := uuid.Parse(chi.URLParam(r, "tokenID"))
 	if err != nil {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid token id"})
+		httpx.WriteError(w, http.StatusBadRequest, "invalid token id")
 		return
 	}
 
-	res := s.DB.WithContext(r.Context()).
+	res := h.DB.WithContext(r.Context()).
 		Model(&models.APIToken{}).
 		Where("id = ? AND user_id = ? AND revoked_at IS NULL", tokenID, user.ID).
 		UpdateColumn("revoked_at", time.Now().UTC())
 	if res.Error != nil {
 		log.Printf("tokens: revoking: %v", res.Error)
-		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "could not revoke token"})
+		httpx.WriteError(w, http.StatusInternalServerError, "could not revoke token")
 		return
 	}
 	if res.RowsAffected != 1 {
-		writeJSON(w, http.StatusNotFound, map[string]string{"error": "token not found"})
+		httpx.WriteError(w, http.StatusNotFound, "token not found")
 		return
 	}
 
-	writeJSON(w, http.StatusOK, map[string]string{"message": "Token revoked"})
+	httpx.WriteJSON(w, http.StatusOK, map[string]string{"message": "Token revoked"})
 }

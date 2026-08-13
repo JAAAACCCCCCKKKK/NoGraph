@@ -1,4 +1,4 @@
-package api
+package auth
 
 import (
 	"net/http"
@@ -7,8 +7,8 @@ import (
 	"sync"
 	"testing"
 
-	"github.com/JAAAACCCCCCKKKK/nograph/internal/auth"
 	"github.com/JAAAACCCCCCKKKK/nograph/internal/models"
+	srvauth "github.com/JAAAACCCCCCKKKK/nograph/internal/srv/auth"
 	"gorm.io/gorm"
 )
 
@@ -18,7 +18,7 @@ import (
 func TestResolveUserIsIdempotent(t *testing.T) {
 	s, db := dbServer(t)
 
-	profile := &auth.Profile{ProviderUserID: "12345", Email: "repeat@example.com", Name: "Repeat"}
+	profile := &srvauth.Profile{ProviderUserID: "12345", Email: "repeat@example.com", Name: "Repeat"}
 
 	first, err := s.resolveUser(t.Context(), profile)
 	if err != nil {
@@ -46,7 +46,7 @@ func TestResolveUserIsIdempotent(t *testing.T) {
 func TestResolveUserSurvivesConcurrentFirstLogin(t *testing.T) {
 	s, db := dbServer(t)
 
-	profile := &auth.Profile{ProviderUserID: "99999", Email: "race@example.com", Name: "Race"}
+	profile := &srvauth.Profile{ProviderUserID: "99999", Email: "race@example.com", Name: "Race"}
 
 	const attempts = 8
 	var (
@@ -119,7 +119,7 @@ func TestOAuthIdentityUniqueConstraintIsEnforced(t *testing.T) {
 // to provide: concurrent exchanges of one code yield exactly one token.
 func TestHandoffExchangeIsSingleUse(t *testing.T) {
 	s, db := dbServer(t)
-	handler := NewRouter(s)
+	handler := newRouter(s)
 	user := seedUser(t, db, "handoff@example.com")
 
 	handoff, err := s.issueHandoff(t.Context(), user)
@@ -169,7 +169,7 @@ func TestHandoffExchangeIsSingleUse(t *testing.T) {
 // TestHandoffExchangeRejectsReuseAndExpiry covers the sequential cases.
 func TestHandoffExchangeRejectsReuseAndExpiry(t *testing.T) {
 	s, db := dbServer(t)
-	handler := NewRouter(s)
+	handler := newRouter(s)
 	user := seedUser(t, db, "reuse@example.com")
 
 	t.Run("a second exchange is rejected", func(t *testing.T) {
@@ -200,7 +200,7 @@ func TestHandoffExchangeRejectsReuseAndExpiry(t *testing.T) {
 			t.Fatalf("issuing handoff: %v", err)
 		}
 		if err := db.Model(&models.AuthHandoff{}).
-			Where("code_hash = ?", auth.HashToken(handoff.Plaintext)).
+			Where("code_hash = ?", srvauth.HashToken(handoff.Plaintext)).
 			UpdateColumn("expires_at", gorm.Expr("now() - interval '1 second'")).Error; err != nil {
 			t.Fatalf("expiring handoff: %v", err)
 		}
@@ -219,7 +219,7 @@ func TestHandoffExchangeRejectsReuseAndExpiry(t *testing.T) {
 // somebody else's account.
 func TestExchangeMintsTokenForTheRightUser(t *testing.T) {
 	s, db := dbServer(t)
-	handler := NewRouter(s)
+	handler := newRouter(s)
 
 	seedUser(t, db, "decoy@example.com")
 	target := seedUser(t, db, "target@example.com")

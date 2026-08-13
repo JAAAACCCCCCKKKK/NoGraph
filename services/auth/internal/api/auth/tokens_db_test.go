@@ -1,4 +1,4 @@
-package api
+package auth
 
 import (
 	"encoding/json"
@@ -23,7 +23,7 @@ func decodeJSON(t *testing.T, rec *httptest.ResponseRecorder) map[string]any {
 func TestCreateListRevokeRoundTrip(t *testing.T) {
 	s, db := dbServer(t)
 	user := seedUser(t, db, "tokens@example.com")
-	handler := NewRouter(s)
+	handler := newRouter(s)
 	bootstrap := seedToken(t, s, user)
 
 	// Create.
@@ -100,7 +100,7 @@ func TestCreateListRevokeRoundTrip(t *testing.T) {
 // see or revoke another's tokens, and probing must not reveal existence.
 func TestTokensAreScopedToTheirOwner(t *testing.T) {
 	s, db := dbServer(t)
-	handler := NewRouter(s)
+	handler := newRouter(s)
 
 	alice := seedUser(t, db, "alice@example.com")
 	bob := seedUser(t, db, "bob@example.com")
@@ -152,7 +152,7 @@ func TestTokensAreScopedToTheirOwner(t *testing.T) {
 func TestCreateTokenValidation(t *testing.T) {
 	s, db := dbServer(t)
 	user := seedUser(t, db, "validate@example.com")
-	handler := NewRouter(s)
+	handler := newRouter(s)
 	token := seedToken(t, s, user)
 
 	cases := []struct {
@@ -184,7 +184,7 @@ func TestCreateTokenValidation(t *testing.T) {
 func TestRevokeRejectsMalformedID(t *testing.T) {
 	s, db := dbServer(t)
 	user := seedUser(t, db, "malformed@example.com")
-	handler := NewRouter(s)
+	handler := newRouter(s)
 	token := seedToken(t, s, user)
 
 	rec := httptest.NewRecorder()

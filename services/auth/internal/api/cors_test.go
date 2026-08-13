@@ -11,6 +11,18 @@ import (
 
 const spaOrigin = "http://127.0.0.1:5173"
 
+func testServer() *Server {
+	return &Server{
+		Cfg: &config.Config{
+			AppEnv:             "test",
+			GitHubClientID:     "test-client-id",
+			GitHubClientSecret: "test-client-secret",
+			PublicBaseURL:      "http://127.0.0.1:8080",
+			TokenExpireSeconds: 3600,
+		},
+	}
+}
+
 func corsServer() *Server {
 	s := testServer()
 	s.Cfg.CORSAllowedOrigins = []string{spaOrigin}

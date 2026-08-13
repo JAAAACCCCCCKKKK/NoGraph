@@ -1,4 +1,4 @@
-package api
+package authz
 
 import (
 	"net/http"
@@ -14,12 +14,11 @@ import (
 // before any query runs, which is why a nil DB is safe here — if one of these
 // reached the lookup, the test would panic instead of passing.
 func protectedRouter() http.Handler {
-	s := testServer()
 	r := chi.NewRouter()
 	r.Group(func(r chi.Router) {
-		r.Use(s.RequireAuth)
+		r.Use(RequireAuth(nil))
 		r.Get("/protected", func(w http.ResponseWriter, r *http.Request) {
-			writeJSON(w, http.StatusOK, map[string]string{"status": "reached"})
+			w.WriteHeader(http.StatusOK)
 		})
 	})
 	return r
@@ -44,7 +43,7 @@ func TestRequireAuthRejectsBeforeTouchingDB(t *testing.T) {
 			r.Header.Set("Authorization", "Bearer ")
 		}},
 		{"empty session cookie", func(r *http.Request) {
-			r.AddCookie(&http.Cookie{Name: sessionCookie, Value: ""})
+			r.AddCookie(&http.Cookie{Name: SessionCookie, Value: ""})
 		}},
 	}
 
@@ -70,11 +69,11 @@ func TestRequireAuthRejectsBeforeTouchingDB(t *testing.T) {
 
 // TestUnauthorizedIsOpaque guards against the rejection reason leaking, which
 // would let an attacker distinguish "unknown token" from "revoked" or "expired".
-// Every rejection funnels through writeUnauthorized, so testing it directly
+// Every rejection funnels through WriteUnauthorized, so testing it directly
 // covers all of them without needing a database.
 func TestUnauthorizedIsOpaque(t *testing.T) {
 	rec := httptest.NewRecorder()
-	writeUnauthorized(rec)
+	WriteUnauthorized(rec)
 
 	if rec.Code != http.StatusUnauthorized {
 		t.Fatalf("expected 401, got %d", rec.Code)
@@ -85,35 +84,5 @@ func TestUnauthorizedIsOpaque(t *testing.T) {
 		if strings.Contains(body, leak) {
 			t.Errorf("response leaks rejection reason %q: %s", leak, rec.Body.String())
 		}
-	}
-}
-
-// TestProtectedRoutesAreRegistered pins which /auth endpoints require a token.
-// Adding a route to the protected group without a test is easy to miss.
-func TestProtectedRoutesAreRegistered(t *testing.T) {
-	handler := NewRouter(testServer())
-
-	cases := []struct {
-		method string
-		path   string
-	}{
-		{http.MethodGet, "/auth/me"},
-		{http.MethodPost, "/auth/logout"},
-		{http.MethodGet, "/auth/tokens"},
-		{http.MethodPost, "/auth/tokens"},
-		{http.MethodDelete, "/auth/tokens/6ba7b810-9dad-11d1-80b4-00c04fd430c8"},
-	}
-
-	for _, tc := range cases {
-		t.Run(tc.method+" "+tc.path, func(t *testing.T) {
-			req := httptest.NewRequest(tc.method, tc.path, nil)
-			rec := httptest.NewRecorder()
-
-			handler.ServeHTTP(rec, req)
-
-			if rec.Code != http.StatusUnauthorized {
-				t.Fatalf("expected %s %s to require auth (401), got %d", tc.method, tc.path, rec.Code)
-			}
-		})
 	}
 }

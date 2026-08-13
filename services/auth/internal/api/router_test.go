@@ -1,29 +1,44 @@
 package api
 
 import (
-	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"testing"
 )
 
-func TestHealthcheck(t *testing.T) {
-	handler := NewRouter(&Server{})
+// TestRouterMountsEveryPackage is the integration point the split created a
+// need for: each feature package now tests its own routes in isolation, so
+// nothing else would catch two packages colliding on the real router.
+//
+// Health mounts a sub-router at "/", which registers a catch-all. This asserts
+// it does not swallow sibling prefixes, and that the auth routes it sits beside
+// stay reachable.
+func TestRouterMountsEveryPackage(t *testing.T) {
+	handler := NewRouter(testServer())
 
-	req := httptest.NewRequest(http.MethodGet, "/", nil)
-	rec := httptest.NewRecorder()
-
-	handler.ServeHTTP(rec, req)
-
-	if rec.Code != http.StatusOK {
-		t.Fatalf("expected status 200, got %d", rec.Code)
+	cases := []struct {
+		name   string
+		method string
+		path   string
+		want   int
+	}{
+		{"health", http.MethodGet, "/", http.StatusOK},
+		{"public auth route", http.MethodGet, "/auth/github/login", http.StatusTemporaryRedirect},
+		{"protected auth route", http.MethodGet, "/auth/me", http.StatusUnauthorized},
+		{"protected token route", http.MethodGet, "/auth/tokens", http.StatusUnauthorized},
+		{"unknown path", http.MethodGet, "/nope", http.StatusNotFound},
 	}
 
-	var body map[string]string
-	if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
-		t.Fatalf("failed to decode body: %v", err)
-	}
-	if body["status"] != "ok" {
-		t.Fatalf("expected status \"ok\", got %q", body["status"])
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			req := httptest.NewRequest(tc.method, tc.path, nil)
+			rec := httptest.NewRecorder()
+
+			handler.ServeHTTP(rec, req)
+
+			if rec.Code != tc.want {
+				t.Fatalf("%s %s: expected %d, got %d", tc.method, tc.path, tc.want, rec.Code)
+			}
+		})
 	}
 }

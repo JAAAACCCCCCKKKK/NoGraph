@@ -1,4 +1,4 @@
-package api
+package auth
 
 import (
 	"net/http"
@@ -8,10 +8,11 @@ import (
 	"testing"
 
 	"github.com/JAAAACCCCCCKKKK/nograph/internal/config"
+	"github.com/go-chi/chi/v5"
 )
 
-func testServer() *Server {
-	return &Server{
+func testHandler() *Handler {
+	return &Handler{
 		Cfg: &config.Config{
 			AppEnv:             "test",
 			GitHubClientID:     "test-client-id",
@@ -22,11 +23,15 @@ func testServer() *Server {
 	}
 }
 
-// TestGitHubLoginRedirects also proves the /auth sub-router is reachable: the
-// healthcheck mounts a sub-router at "/", so a regression there would swallow
-// these routes into the catch-all.
+// newRouter mounts only this package's routes, which is all these tests need.
+func newRouter(h *Handler) http.Handler {
+	r := chi.NewRouter()
+	h.Routes(r)
+	return r
+}
+
 func TestGitHubLoginRedirects(t *testing.T) {
-	handler := NewRouter(testServer())
+	handler := newRouter(testHandler())
 
 	req := httptest.NewRequest(http.MethodGet, "/auth/github/login", nil)
 	rec := httptest.NewRecorder()
@@ -80,7 +85,7 @@ func TestGitHubLoginRedirects(t *testing.T) {
 }
 
 func TestGitHubCallbackRejectsBadState(t *testing.T) {
-	handler := NewRouter(testServer())
+	handler := newRouter(testHandler())
 
 	cases := []struct {
 		name   string
@@ -107,25 +112,11 @@ func TestGitHubCallbackRejectsBadState(t *testing.T) {
 	}
 }
 
-// TestHealthStillRoutes guards the sub-router mounted at "/" against the
-// addition of sibling routes.
-func TestHealthStillRoutes(t *testing.T) {
-	handler := NewRouter(testServer())
-
-	req := httptest.NewRequest(http.MethodGet, "/", nil)
-	rec := httptest.NewRecorder()
-	handler.ServeHTTP(rec, req)
-
-	if rec.Code != http.StatusOK {
-		t.Fatalf("expected 200, got %d", rec.Code)
-	}
-}
-
 // TestExchangeRejectsMalformedCodes covers the paths that must fail before any
 // database query. A nil DB proves it: if one of these reached the lookup, the
 // test would panic rather than pass.
 func TestExchangeRejectsMalformedCodes(t *testing.T) {
-	handler := NewRouter(testServer())
+	handler := newRouter(testHandler())
 
 	cases := map[string]string{
 		"empty body":        ``,
@@ -155,9 +146,10 @@ func TestExchangeRejectsMalformedCodes(t *testing.T) {
 // TestExchangeIsPublic: the SPA has no token yet when it calls this, so the
 // endpoint must not sit behind RequireAuth.
 func TestExchangeIsPublic(t *testing.T) {
-	handler := NewRouter(testServer())
+	handler := newRouter(testHandler())
 
-	req := httptest.NewRequest(http.MethodPost, "/auth/exchange", strings.NewReader(`{"handoff":"ngp_wrong-kind"}`))
+	req := httptest.NewRequest(http.MethodPost, "/auth/exchange",
+		strings.NewReader(`{"handoff":"ngp_wrong-kind"}`))
 	req.Header.Set("Content-Type", "application/json")
 	rec := httptest.NewRecorder()
 
@@ -167,5 +159,35 @@ func TestExchangeIsPublic(t *testing.T) {
 	// challenge header is sent, unlike RequireAuth's rejection.
 	if rec.Header().Get("WWW-Authenticate") != "" {
 		t.Error("exchange should not issue an auth challenge; it must be public")
+	}
+}
+
+// TestProtectedRoutesAreRegistered pins which /auth endpoints require a token.
+// Adding a route to the protected group without a test is easy to miss.
+func TestProtectedRoutesAreRegistered(t *testing.T) {
+	handler := newRouter(testHandler())
+
+	cases := []struct {
+		method string
+		path   string
+	}{
+		{http.MethodGet, "/auth/me"},
+		{http.MethodPost, "/auth/logout"},
+		{http.MethodGet, "/auth/tokens"},
+		{http.MethodPost, "/auth/tokens"},
+		{http.MethodDelete, "/auth/tokens/6ba7b810-9dad-11d1-80b4-00c04fd430c8"},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.method+" "+tc.path, func(t *testing.T) {
+			req := httptest.NewRequest(tc.method, tc.path, nil)
+			rec := httptest.NewRecorder()
+
+			handler.ServeHTTP(rec, req)
+
+			if rec.Code != http.StatusUnauthorized {
+				t.Fatalf("expected %s %s to require auth (401), got %d", tc.method, tc.path, rec.Code)
+			}
+		})
 	}
 }

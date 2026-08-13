@@ -5,12 +5,13 @@
 - Module path is `github.com/JAAAACCCCCCKKKK/nograph` (Go 1.25). Stack is `chi/v5` for routing, GORM over Postgres for persistence, and `godotenv` for local env loading.
 - The request path starts in `cmd/server/main.go`: it loads config, opens the GORM connection, builds the router, and runs an HTTP server with graceful shutdown on `SIGINT`/`SIGTERM`.
 
-> **Status note:** GitHub OAuth login and token authentication are implemented (`internal/auth`, `internal/api/auth.go`, `internal/api/middleware.go`). Protect a new route by putting it in a `r.Group` with `r.Use(s.RequireAuth)`.
+> **Status note:** GitHub OAuth login and token authentication are implemented (`internal/srv/auth`, `internal/api/auth`, `internal/api/authz`). Protect a new route by putting it in a `r.Group` with `r.Use(authz.RequireAuth(db))`.
 
 ## Architecture you should preserve
-- **Dependency injection through `api.Server`.** `internal/api/router.go` defines `Server` with a `DB *gorm.DB` field. Handlers are methods on `*Server`. Add new shared dependencies as fields there rather than package-level globals.
-- **Sub-routers per feature area.** `NewRouter` registers global middleware, then delegates to one registration method per area — currently `s.healthRoutes(r)`. A new feature adds `internal/api/<feature>.go` with a `func (s *Server) <feature>Routes(r chi.Router)` that calls `r.Route(...)`, and one line in `NewRouter`. Do not hang handlers directly off `NewRouter`.
-- **JSON responses go through `writeJSON(w, status, payload)`** in `router.go`. It sets the content type and encodes in one step.
+- **One package per feature area, under `internal/api/`.** Each exposes a `Handler` struct holding only the dependencies it needs, a `New(...)` constructor, and a `Routes(r chi.Router)` method. Handlers are methods on `*Handler`. `internal/api` itself owns only the root router and cross-cutting middleware.
+- **Adding a feature area:** create `internal/api/<feature>/`, give it `Handler` + `New(...)` + `Routes(r chi.Router)` calling `r.Route(...)`, then construct and mount it with one line in `NewRouter`. Do not hang handlers directly off `NewRouter`.
+- **`api.Server` is the composition root**, carrying `DB` and `Cfg`. `NewRouter` reads it to construct each feature Handler. It is not passed into feature packages, so a package cannot reach a dependency it did not declare.
+- **JSON responses go through `httpx.WriteJSON(w, status, payload)`** and errors through `httpx.WriteError(w, status, message)`, so every failure has the same `{"error": "..."}` shape.
 - **Middleware order in `NewRouter`** is `RequestID` → `RealIP` → `Logger` → `Recoverer`. Keep `Recoverer` last so it wraps the handlers.
 - **Graceful shutdown.** `main.go` runs `ListenAndServe` in a goroutine and selects on a server-error channel vs. `ctx.Done()`, then calls `Shutdown` with a 10s timeout. Preserve this when adding background workers.
 
@@ -33,8 +34,9 @@
 - **Not yet wired:** there is no golang-migrate CLI dependency or embedded runner checked in. Migrations currently have to be applied by hand (`psql -f`). Wiring this up is an open task — ask before picking an approach.
 
 ## Auth conventions
-- **Package split.** `internal/auth` owns OAuth mechanics and token signing and has no HTTP dependencies; `internal/api/auth.go` owns routes, cookies, and the user lookup. Keep provider details out of the handler layer.
-- **Routes:** `GET /auth/github/login`, `GET /auth/github/callback`, and `POST /auth/exchange` are public. Behind `s.RequireAuth`: `GET /auth/me`, `POST /auth/logout`, and the token management group `GET|POST /auth/tokens` and `DELETE /auth/tokens/{tokenID}`. `/auth/exchange` *must* stay public — the SPA has no token yet when it calls it.
+- **Three-way split.** `internal/srv/auth` owns OAuth mechanics and token primitives with no HTTP dependencies; `internal/api/auth` owns routes, cookies, and the user lookup; `internal/api/authz` owns token *verification* and is imported by every package with protected routes. authz does not depend on the auth handlers, so the dependency runs one way only.
+- **Import alias:** `internal/api/auth` imports `internal/srv/auth` as `srvauth`, since both are package `auth`.
+- **Routes:** `GET /auth/github/login`, `GET /auth/github/callback`, and `POST /auth/exchange` are public. Behind `authz.RequireAuth(h.DB)`: `GET /auth/me`, `POST /auth/logout`, and the token management group `GET|POST /auth/tokens` and `DELETE /auth/tokens/{tokenID}`. `/auth/exchange` *must* stay public — the SPA has no token yet when it calls it.
 - **Token management is bootstrap-only-by-OAuth.** Every `/auth/tokens` route requires an existing token, so a user's first credential must come from the browser login flow. That is intentional: it is what stops the endpoints from being a token-minting oracle.
 - **Ownership is enforced in the WHERE clause**, never by loading a row and comparing afterwards — see `handleRevokeToken`. Revoking someone else's token returns 404 rather than 403, since 403 would confirm the ID exists and let a caller enumerate other users' tokens.
 - **`tokenSummary` in `tokens.go` is deliberately a separate type from `models.APIToken`.** Listing tokens must never risk serializing a hash, so the response type is built field by field rather than reflecting the model. Tests pin both that and the model's `json:"-"`.
@@ -80,13 +82,32 @@
 - Run: `go run ./cmd/server`
 - Build: `go build ./...`
 - Test: `go test ./...` (add `-race` when touching concurrent paths)
+- Coverage, the way CI measures it: `go test ./... -race -covermode=atomic -coverpkg=./... -coverprofile=coverage.out && go tool cover -func=coverage.out | tail -1`
 - Vet: `go vet ./...`
-- Tests are standard-library `testing` plus `net/http/httptest`; see `internal/api/router_test.go` for the handler-level pattern (`NewRouter(&Server{})` with no database).
+- Tests are standard-library `testing` plus `net/http/httptest`. Each feature package tests its own routes against a local `chi` router; `internal/api/router_test.go` is the one place that asserts the packages compose on the real router.
+
+## CI
+- `.github/workflows/ci.yml` runs on pushes to `master` and every pull request: gofmt check, `go build`, `go vet`, then the full suite with `-race` and coverage.
+- **CI runs a real Postgres 17 service container**, with `TEST_DATABASE_URL` pointed at a `nograph_test` database, so the database-backed tests execute rather than skip.
+- **A skipped test fails the build.** If `TEST_DATABASE_URL` ever stops reaching the suite, the database tests would skip and CI would still go green while covering far less — the skip check exists to make that loud.
+- **`-coverpkg=./...` is deliberate.** The auth tests exercise `authz` and `httpx`, which per-package coverage would not attribute. Total is currently ~56%.
+- Coverage is uploaded as a build artifact and summarised on the job page. There is no external coverage service, so no token is needed.
+
+## Dependency updates
+- `renovate.json` configures Renovate for `gomod` and `github-actions`, weekly, with `gomodTidy` after each update.
+- Minor and patch bumps are grouped into one PR and automerge once CI passes; **major bumps land alone and stay manual**, since that is where behavioural changes hide.
+- `gorm.io/gorm` and `gorm.io/driver/postgres` are grouped: a version mismatch between them fails in confusing ways.
+- The `go` directive in `go.mod` is pinned — Renovate will not bump the toolchain, because CI derives its Go version from that line.
+- Renovate requires the GitHub App to be installed on the repository; the config file alone does nothing.
 
 ## Repo boundaries
 - `cmd/server/` — entrypoint and process lifecycle only.
-- `internal/api/` — routing, handlers, request/response types.
-- `internal/auth/` — OAuth2 providers and session tokens; no HTTP routing.
+- `internal/api/` — root router and cross-cutting middleware (CORS) only.
+- `internal/api/httpx/` — shared JSON response helpers; no business logic.
+- `internal/api/authz/` — token verification middleware and the authenticated-user context.
+- `internal/api/health/` — healthcheck.
+- `internal/api/auth/` — login, handoff exchange, and token management routes.
+- `internal/srv/auth/` — OAuth2 providers and session tokens; no HTTP routing.
 - `internal/config/` — environment loading and validation.
 - `internal/db/` — connection lifecycle.
 - `internal/models/` — GORM entities.

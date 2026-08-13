@@ -1,10 +1,14 @@
+// Package api assembles the HTTP surface. It owns the root router and the
+// cross-cutting middleware, and delegates every endpoint to a feature package
+// under internal/api/.
 package api
 
 import (
-	"encoding/json"
-	"github.com/JAAAACCCCCCKKKK/nograph/internal/config"
 	"net/http"
 
+	"github.com/JAAAACCCCCCKKKK/nograph/internal/api/auth"
+	"github.com/JAAAACCCCCCKKKK/nograph/internal/api/health"
+	"github.com/JAAAACCCCCCKKKK/nograph/internal/config"
 	"github.com/go-chi/chi/v5"
 	"github.com/go-chi/chi/v5/middleware"
 	"gorm.io/gorm"
@@ -16,7 +20,11 @@ type Server struct {
 	Cfg *config.Config
 }
 
-// NewRouter builds the application router and registers all API endpoints.
+// NewRouter builds the application router and mounts every feature package.
+//
+// Feature packages each expose a Handler with a Routes(chi.Router) method, so
+// adding an area means constructing it here and adding one line — the same
+// sub-router-per-area convention as before, now enforced by package boundaries.
 func NewRouter(s *Server) http.Handler {
 	r := chi.NewRouter()
 
@@ -27,17 +35,8 @@ func NewRouter(s *Server) http.Handler {
 	r.Use(middleware.Logger)
 	r.Use(middleware.Recoverer)
 
-	// Healthcheck sub-router (see health.go)
-	s.healthRoutes(r)
-
-	// Authentication sub-router (see auth.go)
-	s.authRoutes(r)
+	health.New().Routes(r)
+	auth.New(s.DB, s.Cfg).Routes(r)
 
 	return r
-}
-
-func writeJSON(w http.ResponseWriter, status int, payload any) {
-	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(status)
-	_ = json.NewEncoder(w).Encode(payload)
 }
