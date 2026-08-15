@@ -111,3 +111,10 @@ jobs:
           name: coverage
           path: coverage.out
           retention-days: 14
+
+      - name: GG Security Check
+        uses: GitGuardian/ggshield-action@v1
+        env:
+          GITHUB_PUSH_BEFORE_SHA: ${{ github.event.before }}
+          GITHUB_PUSH_BASE_SHA: ${{ github.event.base }}
+          GITGUARDIAN_API_KEY: ${{ secrets.GITGUARDIAN_API_KEY }}
