@@ -23,7 +23,7 @@ func TestRouterMountsEveryPackage(t *testing.T) {
 		want   int
 	}{
 		{"health", http.MethodGet, "/", http.StatusOK},
-		{"public auth route", http.MethodGet, "/auth/github/login", http.StatusTemporaryRedirect},
+		{"public auth route", http.MethodGet, "/auth/github/issue", http.StatusTemporaryRedirect},
 		{"protected auth route", http.MethodGet, "/auth/me", http.StatusUnauthorized},
 		{"protected token route", http.MethodGet, "/auth/tokens", http.StatusUnauthorized},
 		{"unknown path", http.MethodGet, "/nope", http.StatusNotFound},

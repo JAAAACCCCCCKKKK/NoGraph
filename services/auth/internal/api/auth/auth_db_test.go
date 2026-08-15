@@ -18,7 +18,7 @@ import (
 func TestResolveUserIsIdempotent(t *testing.T) {
 	s, db := dbServer(t)
 
-	profile := &srvauth.Profile{ProviderUserID: "12345", Email: "repeat@example.com", Name: "Repeat"}
+	profile := &srvauth.Profile{ProviderUserID: "12345"}
 
 	first, err := s.resolveUser(t.Context(), profile)
 	if err != nil {
@@ -46,7 +46,7 @@ func TestResolveUserIsIdempotent(t *testing.T) {
 func TestResolveUserSurvivesConcurrentFirstLogin(t *testing.T) {
 	s, db := dbServer(t)
 
-	profile := &srvauth.Profile{ProviderUserID: "99999", Email: "race@example.com", Name: "Race"}
+	profile := &srvauth.Profile{ProviderUserID: "99999"}
 
 	const attempts = 8
 	var (
@@ -92,7 +92,7 @@ func TestResolveUserSurvivesConcurrentFirstLogin(t *testing.T) {
 func TestOAuthIdentityUniqueConstraintIsEnforced(t *testing.T) {
 	_, db := dbServer(t)
 
-	user := seedUser(t, db, "constraint@example.com")
+	user := seedUser(t, db, 5)
 	identity := models.OAuthIdentity{UserID: user.ID, Provider: "github", ProviderUserID: "555"}
 	if err := db.Create(&identity).Error; err != nil {
 		t.Fatalf("first insert: %v", err)
@@ -120,9 +120,9 @@ func TestOAuthIdentityUniqueConstraintIsEnforced(t *testing.T) {
 func TestHandoffExchangeIsSingleUse(t *testing.T) {
 	s, db := dbServer(t)
 	handler := newRouter(s)
-	user := seedUser(t, db, "handoff@example.com")
+	user := seedUser(t, db, 5)
 
-	handoff, err := s.issueHandoff(t.Context(), user)
+	handoff, err := s.issueHandoff(t.Context(), user, issueIntent{Name: "handoff token"})
 	if err != nil {
 		t.Fatalf("issuing handoff: %v", err)
 	}
@@ -170,10 +170,10 @@ func TestHandoffExchangeIsSingleUse(t *testing.T) {
 func TestHandoffExchangeRejectsReuseAndExpiry(t *testing.T) {
 	s, db := dbServer(t)
 	handler := newRouter(s)
-	user := seedUser(t, db, "reuse@example.com")
+	user := seedUser(t, db, 5)
 
 	t.Run("a second exchange is rejected", func(t *testing.T) {
-		handoff, err := s.issueHandoff(t.Context(), user)
+		handoff, err := s.issueHandoff(t.Context(), user, issueIntent{Name: "handoff token"})
 		if err != nil {
 			t.Fatalf("issuing handoff: %v", err)
 		}
@@ -195,7 +195,7 @@ func TestHandoffExchangeRejectsReuseAndExpiry(t *testing.T) {
 	})
 
 	t.Run("an expired code is rejected", func(t *testing.T) {
-		handoff, err := s.issueHandoff(t.Context(), user)
+		handoff, err := s.issueHandoff(t.Context(), user, issueIntent{Name: "handoff token"})
 		if err != nil {
 			t.Fatalf("issuing handoff: %v", err)
 		}
@@ -221,10 +221,10 @@ func TestExchangeMintsTokenForTheRightUser(t *testing.T) {
 	s, db := dbServer(t)
 	handler := newRouter(s)
 
-	seedUser(t, db, "decoy@example.com")
-	target := seedUser(t, db, "target@example.com")
+	seedUser(t, db, 5)
+	target := seedUser(t, db, 5)
 
-	handoff, err := s.issueHandoff(t.Context(), target)
+	handoff, err := s.issueHandoff(t.Context(), target, issueIntent{Name: "handoff token"})
 	if err != nil {
 		t.Fatalf("issuing handoff: %v", err)
 	}
@@ -244,7 +244,7 @@ func TestExchangeMintsTokenForTheRightUser(t *testing.T) {
 
 	rec = httptest.NewRecorder()
 	handler.ServeHTTP(rec, authedRequest(http.MethodGet, "/auth/me", minted, ""))
-	if !strings.Contains(rec.Body.String(), target.Email) {
+	if !strings.Contains(rec.Body.String(), target.ID.String()) {
 		t.Errorf("token belongs to the wrong user: %s", rec.Body.String())
 	}
 }

@@ -165,6 +165,15 @@ func repoRoot() (string, error) {
 
 // truncateAll empties every table, leaving the schema in place. CASCADE follows
 // the foreign keys, so order does not matter.
+// seededTables hold reference data written by migrations rather than by tests.
+// Truncating them would empty a catalog that nothing re-populates, since
+// migrations run once per test binary — so they are left alone, exactly as the
+// schema itself is. Rows tests insert here would leak between tests, so treat
+// these as read-only from a test's point of view.
+var seededTables = map[string]bool{
+	"permissions": true,
+}
+
 func truncateAll(t *testing.T, db *gorm.DB) {
 	t.Helper()
 
@@ -174,13 +183,16 @@ func truncateAll(t *testing.T, db *gorm.DB) {
 	).Scan(&tables).Error; err != nil {
 		t.Fatalf("listing tables: %v", err)
 	}
-	if len(tables) == 0 {
-		return
-	}
 
 	quoted := make([]string, 0, len(tables))
 	for _, table := range tables {
+		if seededTables[table] {
+			continue
+		}
 		quoted = append(quoted, `"`+table+`"`)
+	}
+	if len(quoted) == 0 {
+		return
 	}
 
 	stmt := fmt.Sprintf("TRUNCATE %s RESTART IDENTITY CASCADE", strings.Join(quoted, ", "))

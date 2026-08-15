@@ -13,7 +13,6 @@ import (
 // GET /auth/tokens returns, and it must be impossible for a hash to reach a
 // client through it.
 func TestTokenSummaryNeverCarriesSecret(t *testing.T) {
-	expires := time.Now().UTC().Add(time.Hour)
 	record := models.APIToken{
 		ID:        uuid.New(),
 		UserID:    uuid.New(),
@@ -21,10 +20,9 @@ func TestTokenSummaryNeverCarriesSecret(t *testing.T) {
 		Prefix:    "ngp_A1b2C3d4",
 		TokenHash: "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
 		CreatedAt: time.Now().UTC(),
-		ExpiresAt: &expires,
 	}
 
-	encoded, err := json.Marshal(summarize(record))
+	encoded, err := json.Marshal(summarize(record, []string{models.PermTokensRevoke}))
 	if err != nil {
 		t.Fatalf("marshalling summary: %v", err)
 	}
@@ -70,27 +68,24 @@ func TestAPITokenModelExcludesHash(t *testing.T) {
 	}
 }
 
+// TestIsUsable: revocation is the only reason a token stops working. Age is
+// deliberately not a factor.
 func TestIsUsable(t *testing.T) {
-	now := time.Now().UTC()
-	past := now.Add(-time.Hour)
-	future := now.Add(time.Hour)
+	past := time.Now().UTC().Add(-time.Hour)
 
 	cases := []struct {
 		name  string
 		token models.APIToken
 		want  bool
 	}{
-		{"live, no expiry", models.APIToken{}, true},
-		{"live, future expiry", models.APIToken{ExpiresAt: &future}, true},
-		{"expired", models.APIToken{ExpiresAt: &past}, false},
+		{"live", models.APIToken{}, true},
+		{"ancient but live", models.APIToken{CreatedAt: time.Now().UTC().AddDate(-10, 0, 0)}, true},
 		{"revoked", models.APIToken{RevokedAt: &past}, false},
-		{"revoked and expired", models.APIToken{RevokedAt: &past, ExpiresAt: &past}, false},
-		{"expiring exactly now", models.APIToken{ExpiresAt: &now}, false},
 	}
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			if got := tc.token.IsUsable(now); got != tc.want {
+			if got := tc.token.IsUsable(); got != tc.want {
 				t.Errorf("IsUsable = %v, want %v", got, tc.want)
 			}
 		})

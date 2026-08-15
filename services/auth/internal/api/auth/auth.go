@@ -23,7 +23,9 @@ import (
 	"github.com/JAAAACCCCCCKKKK/nograph/internal/models"
 	srvauth "github.com/JAAAACCCCCCKKKK/nograph/internal/srv/auth"
 	"github.com/go-chi/chi/v5"
+	"github.com/google/uuid"
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 )
 
 const (
@@ -45,19 +47,25 @@ func New(db *gorm.DB, cfg *config.Config) *Handler {
 }
 
 // Routes mounts the authentication sub-router.
+//
+// There is no login and no session. GitHub is contacted for exactly one
+// purpose — issuing a new token — so /github/issue is the only entrance and the
+// callback is the only place a token is ever created. There is no authenticated
+// "create another token" endpoint either, because holding a token is not
+// evidence of anything the provider has not already been asked. That makes
+// every credential traceable to one consent screen, and makes the quota in
+// issueToken the single choke point on how many can exist.
 func (h *Handler) Routes(r chi.Router) {
 	r.Route("/auth", func(r chi.Router) {
 		// Public: these are how a caller obtains a token in the first place.
-		r.Get("/github/login", h.handleGitHubLogin)
+		r.Get("/github/issue", h.handleGitHubIssue)
 		r.Get("/github/callback", h.handleGitHubCallback)
 		r.Post("/exchange", h.handleExchange)
 
-		// Protected: revoking or inspecting a token requires holding one.
+		// Protected: listing or deleting a token requires holding one.
 		r.Group(func(r chi.Router) {
 			r.Use(authz.RequireAuth(h.DB))
 			r.Get("/me", h.handleMe)
-			r.Post("/logout", h.handleLogout)
-
 			// Token management sub-router (see tokens.go)
 			h.tokenRoutes(r)
 		})
@@ -74,19 +82,56 @@ func (h *Handler) github() *srvauth.GitHub {
 	)
 }
 
-// handleGitHubLogin starts the flow: mint a state token, remember it in a
-// cookie, and bounce the browser to GitHub.
-func (h *Handler) handleGitHubLogin(w http.ResponseWriter, r *http.Request) {
+// issueIntent is what the caller asked for at /github/issue, carried across the
+// provider round trip so the callback can honour it.
+type issueIntent struct {
+	Name string `json:"n"`
+
+	// Permissions are *requested*, not granted. issueToken intersects them with
+	// the account's ceiling, so a cookie a user has tampered with can only ever
+	// ask for less than the database already permits.
+	Permissions []string `json:"p,omitempty"`
+}
+
+// handleGitHubIssue starts token issuance: mint a state token, remember the
+// request in a cookie, and bounce the browser to GitHub.
+//
+// This is not a login. Nothing about the provider account is kept beyond the
+// identifier, no session begins, and the only outcome is one new token.
+//
+// An optional ?name= labels the token, and an optional ?permissions= (comma
+// separated) asks for powers beyond the general ones. Both ride in the state
+// cookie rather than through GitHub's state parameter, so neither leaves this
+// origin; base64 keeps arbitrary user text out of a header where a ';' would
+// truncate the cookie.
+func (h *Handler) handleGitHubIssue(w http.ResponseWriter, r *http.Request) {
+	name := strings.TrimSpace(r.URL.Query().Get("name"))
+	if name == "" {
+		name = defaultTokenName
+	}
+	if len(name) > maxTokenNameLen {
+		httpx.WriteError(w, http.StatusBadRequest, "name is too long")
+		return
+	}
+
+	intent := issueIntent{Name: name, Permissions: splitPermissions(r.URL.Query().Get("permissions"))}
+	encoded, err := json.Marshal(intent)
+	if err != nil {
+		log.Printf("auth: encoding issue intent: %v", err)
+		httpx.WriteError(w, http.StatusInternalServerError, "could not start token issuance")
+		return
+	}
+
 	state, err := randomToken()
 	if err != nil {
 		log.Printf("auth: generating state: %v", err)
-		httpx.WriteError(w, http.StatusInternalServerError, "could not start login")
+		httpx.WriteError(w, http.StatusInternalServerError, "could not start token issuance")
 		return
 	}
 
 	http.SetCookie(w, &http.Cookie{
 		Name:     stateCookie,
-		Value:    state,
+		Value:    state + "|" + base64.RawURLEncoding.EncodeToString(encoded),
 		Path:     "/auth",
 		MaxAge:   int(stateTTL.Seconds()),
 		HttpOnly: true,
@@ -97,19 +142,61 @@ func (h *Handler) handleGitHubLogin(w http.ResponseWriter, r *http.Request) {
 	http.Redirect(w, r, h.github().AuthCodeURL(state), http.StatusTemporaryRedirect)
 }
 
-// tokenResponse is the one and only time a token's plaintext is transmitted.
-type tokenResponse struct {
-	Token     string     `json:"token"`
-	TokenType string     `json:"token_type"`
-	Prefix    string     `json:"prefix"`
-	ExpiresAt *time.Time `json:"expires_at"`
-	Warning   string     `json:"warning"`
+// splitPermissions parses the comma-separated ?permissions= list. Unknown names
+// are not rejected here: issueToken resolves them against the catalog and the
+// account's ceiling, which is the only place that decision is safe to make.
+func splitPermissions(raw string) []string {
+	var out []string
+	for _, part := range strings.Split(raw, ",") {
+		if trimmed := strings.TrimSpace(part); trimmed != "" {
+			out = append(out, trimmed)
+		}
+	}
+	return out
 }
 
-// handleGitHubCallback verifies state, trades the code for a profile, resolves
-// it to a local User, mints an API token, and returns it exactly once.
+// parseStateCookie splits the value written by handleGitHubIssue back into the
+// CSRF state and the issuance request.
+func parseStateCookie(value string) (state string, intent issueIntent) {
+	state, encoded, found := strings.Cut(value, "|")
+	if !found {
+		return state, issueIntent{Name: defaultTokenName}
+	}
+
+	raw, err := base64.RawURLEncoding.DecodeString(encoded)
+	if err != nil {
+		// A cookie we cannot read is not worth failing issuance over; the
+		// state check below is what actually matters.
+		return state, issueIntent{Name: defaultTokenName}
+	}
+	if err := json.Unmarshal(raw, &intent); err != nil {
+		return state, issueIntent{Name: defaultTokenName}
+	}
+	if intent.Name == "" || len(intent.Name) > maxTokenNameLen {
+		intent.Name = defaultTokenName
+	}
+	return state, intent
+}
+
+// tokenResponse is the one and only time a token's plaintext is transmitted.
+type tokenResponse struct {
+	Token     string `json:"token"`
+	TokenType string `json:"token_type"`
+	Prefix    string `json:"prefix"`
+
+	// Permissions is what the token actually received, which may be less than
+	// was requested: anything above the account's ceiling is dropped rather
+	// than refused. Reporting the result is how a caller finds that out.
+	Permissions []string `json:"permissions"`
+
+	Warning string `json:"warning"`
+}
+
+// handleGitHubCallback verifies state, trades the code for a provider
+// identifier, resolves it to a local User, mints one API token, and returns it
+// exactly once.
 //
-// This responds with the token rather than redirecting to /home on purpose: a
+// This responds with the token rather than redirecting anywhere on purpose: a
 // redirect can only carry the secret in a query string or a fragment, and query
 // strings are written to access logs, browser history, and Referer headers.
 func (h *Handler) handleGitHubCallback(w http.ResponseWriter, r *http.Request) {
@@ -119,12 +206,13 @@ func (h *Handler) handleGitHubCallback(w http.ResponseWriter, r *http.Request) {
 	cookie, err := r.Cookie(stateCookie)
 	h.clearCookie(w, stateCookie, "/auth")
 	if err != nil {
-		httpx.WriteError(w, http.StatusBadRequest, "login session expired, please try again")
+		httpx.WriteError(w, http.StatusBadRequest, "token request expired, please try again")
 		return
 	}
+	state, intent := parseStateCookie(cookie.Value)
 
 	// Constant-time: state is a CSRF defence, so don't leak it through timing.
-	if subtle.ConstantTimeCompare([]byte(cookie.Value), []byte(r.URL.Query().Get("state"))) != 1 {
+	if subtle.ConstantTimeCompare([]byte(state), []byte(r.URL.Query().Get("state"))) != 1 {
 		httpx.WriteError(w, http.StatusBadRequest, "invalid OAuth state")
 		return
 	}
@@ -145,14 +233,14 @@ func (h *Handler) handleGitHubCallback(w http.ResponseWriter, r *http.Request) {
 	profile, err := h.github().Authenticate(ctx, code)
 	if err != nil {
 		log.Printf("auth: authenticating with github: %v", err)
-		httpx.WriteError(w, http.StatusBadGateway, "could not complete GitHub login")
+		httpx.WriteError(w, http.StatusBadGateway, "could not reach GitHub to issue a token")
 		return
 	}
 
 	user, err := h.resolveUser(ctx, profile)
 	if err != nil {
 		log.Printf("auth: resolving user: %v", err)
-		httpx.WriteError(w, http.StatusInternalServerError, "could not sign you in")
+		httpx.WriteError(w, http.StatusInternalServerError, "could not issue a token")
 		return
 	}
 
@@ -160,10 +248,18 @@ func (h *Handler) handleGitHubCallback(w http.ResponseWriter, r *http.Request) {
 	// a fetch it can actually read. No token exists yet, so nothing secret
 	// travels in this redirect.
 	if h.Cfg.SPARedirectURL != "" {
-		handoff, err := h.issueHandoff(ctx, user)
+		// Check the quota before sending the browser away. handleExchange
+		// re-checks it authoritatively; this only exists so an exhausted user
+		// is told so here, instead of bouncing into the app to fail there.
+		if err := h.checkQuota(ctx, user.ID); err != nil {
+			h.writeIssueError(w, err, "could not issue a token")
+			return
+		}
+
+		handoff, err := h.issueHandoff(ctx, user, intent)
 		if err != nil {
 			log.Printf("auth: issuing handoff: %v", err)
-			httpx.WriteError(w, http.StatusInternalServerError, "could not sign you in")
+			httpx.WriteError(w, http.StatusInternalServerError, "could not issue a token")
 			return
 		}
 
@@ -172,77 +268,178 @@ func (h *Handler) handleGitHubCallback(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	pat, expiresAt, err := h.issueToken(ctx, user, "GitHub login", h.Cfg.TokenExpireSeconds)
+	pat, granted, err := h.issueToken(ctx, user.ID, intent)
 	if err != nil {
-		log.Printf("auth: issuing token: %v", err)
-		httpx.WriteError(w, http.StatusInternalServerError, "could not sign you in")
+		h.writeIssueError(w, err, "could not issue a token")
 		return
 	}
 
-	// The cookie keeps browser navigation working; the body serves curl,
-	// Postman, and apifox. Both carry the same token.
-	http.SetCookie(w, &http.Cookie{
-		Name:     authz.SessionCookie,
-		Value:    pat.Plaintext,
-		Path:     "/",
-		MaxAge:   h.Cfg.TokenExpireSeconds,
-		HttpOnly: true,
-		Secure:   h.secureCookies(),
-		SameSite: http.SameSiteLaxMode,
-	})
-
+	// No session cookie is set. The token travels in this body and nowhere
+	// else, so the client decides where it lives and when it stops being sent.
 	httpx.WriteJSON(w, http.StatusOK, tokenResponse{
-		Token:     pat.Plaintext,
-		TokenType: "Bearer",
-		Prefix:    pat.Prefix,
-		ExpiresAt: expiresAt,
-		Warning:   "Copy this token now. It is stored only as a hash and cannot be shown again.",
+		Token:       pat.Plaintext,
+		TokenType:   "Bearer",
+		Prefix:      pat.Prefix,
+		Permissions: granted,
+		Warning:     "Copy this token now. It is stored only as a hash and cannot be shown again.",
 	})
 }
 
-// issueToken mints a PAT for a user and persists its hash.
-// ttlSeconds of zero or less mints a token that never expires.
-func (h *Handler) issueToken(ctx context.Context, user *models.User, name string, ttlSeconds int) (*srvauth.Secret, *time.Time, error) {
+// writeIssueError maps a minting failure to a response. An exhausted quota is
+// the user's own doing and says so plainly; everything else is opaque.
+func (h *Handler) writeIssueError(w http.ResponseWriter, err error, generic string) {
+	if errors.Is(err, errQuotaExhausted) {
+		httpx.WriteError(w, http.StatusForbidden,
+			"token quota reached: delete an existing token, or contact an administrator if yours were revoked")
+		return
+	}
+	log.Printf("auth: issuing token: %v", err)
+	httpx.WriteError(w, http.StatusInternalServerError, generic)
+}
+
+// errQuotaExhausted means the user already owns MaxTokens tokens.
+var errQuotaExhausted = errors.New("token quota exhausted")
+
+// countTokens returns how many token rows a user owns.
+//
+// Revoked rows are counted. That is the entire moderation design: a revoked
+// token is a tombstone its owner cannot delete, so revoking someone's tokens
+// fills their quota permanently and they can never mint another. Excluding
+// revoked rows here would silently turn every ban into a brief inconvenience.
+func countTokens(tx *gorm.DB, userID uuid.UUID) (int64, error) {
+	var count int64
+	err := tx.Model(&models.APIToken{}).Where("user_id = ?", userID).Count(&count).Error
+	return count, err
+}
+
+// checkQuota reports whether a user could mint a token right now. It is
+// advisory only — it takes no lock, so anything that actually mints must rely
+// on issueToken's own check rather than this one.
+func (h *Handler) checkQuota(ctx context.Context, userID uuid.UUID) error {
+	var user models.User
+	if err := h.DB.WithContext(ctx).First(&user, "id = ?", userID).Error; err != nil {
+		return err
+	}
+	count, err := countTokens(h.DB.WithContext(ctx), userID)
+	if err != nil {
+		return err
+	}
+	if count >= int64(user.MaxTokens) {
+		return errQuotaExhausted
+	}
+	return nil
+}
+
+// grantablePermissions resolves the permissions a user actually gets, given
+// what they asked for: the intersection of the request, the catalog, and the
+// account's ceiling in user_permissions. It returns the rows' IDs and names.
+//
+// The intersection is done in SQL rather than in Go so the ceiling is applied
+// by the same query that resolves the names. A requested permission the account
+// does not hold simply does not come back — there is no branch that could be
+// made to skip the check.
+func grantablePermissions(tx *gorm.DB, userID uuid.UUID, requested []string) ([]models.Permission, error) {
+	if len(requested) == 0 {
+		return nil, nil
+	}
+
+	var rows []models.Permission
+	err := tx.Model(&models.Permission{}).
+		Joins("JOIN user_permissions ON user_permissions.permission_id = permissions.id").
+		Where("user_permissions.user_id = ? AND permissions.name IN ?", userID, requested).
+		Order("permissions.name").
+		Find(&rows).Error
+	return rows, err
+}
+
+// issueToken mints a PAT for a user, persists its hash, and grants it the
+// permissions it may have. Tokens never expire; revocation is the only thing
+// that stops one working.
+//
+// This is the only place in the service that creates a token, and therefore the
+// only place the quota and the permission ceiling have to be enforced. All of
+// it shares one transaction that locks the user row first: without the lock,
+// two concurrent issuances both read count == MaxTokens-1 and both insert,
+// putting the user over quota with nothing left afterwards to notice or repair
+// it. The permission rows are written in that same transaction, so a token can
+// never briefly exist with the wrong powers.
+//
+// Requested permissions above the ceiling are dropped, not refused. The granted
+// set is returned so the caller can be told what it actually received.
+func (h *Handler) issueToken(ctx context.Context, userID uuid.UUID, intent issueIntent) (*srvauth.Secret, []string, error) {
 	pat, err := srvauth.NewPAT()
 	if err != nil {
 		return nil, nil, err
 	}
 
-	var expiresAt *time.Time
-	if ttlSeconds > 0 {
-		t := time.Now().UTC().Add(time.Duration(ttlSeconds) * time.Second)
-		expiresAt = &t
-	}
+	granted := []string{}
+	err = h.DB.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		var user models.User
+		if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).
+			First(&user, "id = ?", userID).Error; err != nil {
+			return err
+		}
 
-	record := models.APIToken{
-		UserID:    user.ID,
-		Name:      name,
-		Prefix:    pat.Prefix,
-		TokenHash: pat.Hash,
-		ExpiresAt: expiresAt,
-	}
-	if err := h.DB.WithContext(ctx).Create(&record).Error; err != nil {
+		count, err := countTokens(tx, userID)
+		if err != nil {
+			return err
+		}
+		if count >= int64(user.MaxTokens) {
+			return errQuotaExhausted
+		}
+
+		record := models.APIToken{
+			UserID:    userID,
+			Name:      intent.Name,
+			Prefix:    pat.Prefix,
+			TokenHash: pat.Hash,
+		}
+		if err := tx.Create(&record).Error; err != nil {
+			return err
+		}
+
+		permissions, err := grantablePermissions(tx, userID, intent.Permissions)
+		if err != nil {
+			return err
+		}
+
+		granted = granted[:0]
+		for _, permission := range permissions {
+			if err := tx.Create(&models.TokenPermission{
+				TokenID:      record.ID,
+				PermissionID: permission.ID,
+			}).Error; err != nil {
+				return err
+			}
+			granted = append(granted, permission.Name)
+		}
+		return nil
+	})
+	if err != nil {
 		return nil, nil, err
 	}
 
-	return pat, expiresAt, nil
+	return pat, granted, nil
 }
 
 // handoffTTL is deliberately short. The code is exchanged by the SPA within a
 // page load of being issued, so a minute is generous.
 const handoffTTL = time.Minute
 
-// issueHandoff mints a single-use code tied to a user.
-func (h *Handler) issueHandoff(ctx context.Context, user *models.User) (*srvauth.Secret, error) {
+// issueHandoff mints a single-use code tied to a user, carrying the issuance
+// request through to the exchange that will mint the token.
+func (h *Handler) issueHandoff(ctx context.Context, user *models.User, intent issueIntent) (*srvauth.Secret, error) {
 	handoff, err := srvauth.NewHandoff()
 	if err != nil {
 		return nil, err
 	}
 
 	record := models.AuthHandoff{
-		UserID:    user.ID,
-		CodeHash:  handoff.Hash,
-		ExpiresAt: time.Now().UTC().Add(handoffTTL),
+		UserID:               user.ID,
+		CodeHash:             handoff.Hash,
+		TokenName:            intent.Name,
+		RequestedPermissions: strings.Join(intent.Permissions, ","),
+		ExpiresAt:            time.Now().UTC().Add(handoffTTL),
 	}
 	if err := h.DB.WithContext(ctx).Create(&record).Error; err != nil {
 		return nil, err
@@ -300,7 +497,7 @@ func (h *Handler) handleExchange(w http.ResponseWriter, r *http.Request) {
 	var handoff models.AuthHandoff
 	if err := h.DB.WithContext(ctx).Where("code_hash = ?", codeHash).First(&handoff).Error; err != nil {
 		log.Printf("auth: loading claimed handoff: %v", err)
-		httpx.WriteError(w, http.StatusInternalServerError, "could not complete login")
+		httpx.WriteError(w, http.StatusInternalServerError, "could not issue a token")
 		return
 	}
 
@@ -310,19 +507,24 @@ func (h *Handler) handleExchange(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	pat, expiresAt, err := h.issueToken(ctx, &user, "SPA login", h.Cfg.TokenExpireSeconds)
+	// The quota and the permission ceiling are enforced here rather than at the
+	// callback that issued the handoff: this is where the token actually comes
+	// into existence, and the callback's earlier check took no lock.
+	pat, granted, err := h.issueToken(ctx, user.ID, issueIntent{
+		Name:        handoff.TokenName,
+		Permissions: splitPermissions(handoff.RequestedPermissions),
+	})
 	if err != nil {
-		log.Printf("auth: issuing token: %v", err)
-		httpx.WriteError(w, http.StatusInternalServerError, "could not complete login")
+		h.writeIssueError(w, err, "could not issue a token")
 		return
 	}
 
 	httpx.WriteJSON(w, http.StatusOK, tokenResponse{
-		Token:     pat.Plaintext,
-		TokenType: "Bearer",
-		Prefix:    pat.Prefix,
-		ExpiresAt: expiresAt,
-		Warning:   "Store this token. It is kept only as a hash and cannot be retrieved again.",
+		Token:       pat.Plaintext,
+		TokenType:   "Bearer",
+		Prefix:      pat.Prefix,
+		Permissions: granted,
+		Warning:     "Store this token. It is kept only as a hash and cannot be retrieved again.",
 	})
 }
 
@@ -330,50 +532,97 @@ func writeExchangeRejected(w http.ResponseWriter) {
 	httpx.WriteError(w, http.StatusUnauthorized, "invalid or expired handoff code")
 }
 
-// handleMe returns the authenticated user. It exists mainly so a client can
-// confirm a token works.
+// meResponse is what a caller can learn about itself, which is only what it
+// needs to manage its own tokens. There is nothing here identifying a person
+// because the service does not know anything identifying about a person.
+type meResponse struct {
+	ID         uuid.UUID `json:"id"`
+	CreatedAt  time.Time `json:"created_at"`
+	MaxTokens  int       `json:"max_tokens"`
+	TokensUsed int64     `json:"tokens_used"`
+
+	// TokenPermissions is what the presenting token may do. Empty is ordinary
+	// and not a lesser state: it still carries the general powers every token
+	// has, which is reading this response and managing its owner's tokens.
+	TokenPermissions []string `json:"token_permissions"`
+
+	// AccountPermissions is the ceiling — what a *future* token could request.
+	// A holder needs this to know which ?permissions= values are worth asking
+	// for, since anything above it is silently dropped at issuance.
+	AccountPermissions []string `json:"account_permissions"`
+}
+
+// handleMe returns the authenticated account and what this token may do. It
+// exists so a client can confirm a token works, see how much of its quota is
+// left — including the revoked tokens still holding quota, which is how a
+// moderated user finds out why they cannot get another — and see the gap
+// between what this token carries and what the account could request.
+//
+// There is no logout counterpart, because there is no session. Tokens do not
+// expire and no cookie is set, so discarding the token is all a client does;
+// ending one server-side is DELETE /auth/tokens/{tokenID}.
 func (h *Handler) handleMe(w http.ResponseWriter, r *http.Request) {
-	user, ok := authz.UserFromContext(r.Context())
+	principal, ok := authz.PrincipalFromContext(r.Context())
 	if !ok {
 		// Unreachable behind RequireAuth; treated as a failure rather than a
 		// nil dereference if the middleware is ever detached.
 		authz.WriteUnauthorized(w)
 		return
 	}
-	httpx.WriteJSON(w, http.StatusOK, user)
-}
 
-// handleLogout revokes the token that authenticated this request, so logging
-// out actually invalidates the credential server-side.
-func (h *Handler) handleLogout(w http.ResponseWriter, r *http.Request) {
-	h.clearCookie(w, authz.SessionCookie, "/")
-
-	token, err := authz.TokenFromRequest(r)
+	used, err := countTokens(h.DB.WithContext(r.Context()), principal.User.ID)
 	if err != nil {
-		// RequireAuth already validated it, so this cannot normally happen.
-		httpx.WriteJSON(w, http.StatusOK, map[string]string{"message": "Logged out"})
+		log.Printf("auth: counting tokens: %v", err)
+		httpx.WriteError(w, http.StatusInternalServerError, "could not load account")
 		return
 	}
 
-	now := time.Now().UTC()
-	if err := h.DB.WithContext(r.Context()).
-		Model(&models.APIToken{}).
-		Where("token_hash = ? AND revoked_at IS NULL", srvauth.HashToken(token)).
-		UpdateColumn("revoked_at", now).Error; err != nil {
-		log.Printf("auth: revoking token: %v", err)
-		httpx.WriteError(w, http.StatusInternalServerError, "could not log out")
+	ceiling, err := h.accountPermissions(r.Context(), principal.User.ID)
+	if err != nil {
+		log.Printf("auth: loading account permissions: %v", err)
+		httpx.WriteError(w, http.StatusInternalServerError, "could not load account")
 		return
 	}
 
-	httpx.WriteJSON(w, http.StatusOK, map[string]string{"message": "Logged out"})
+	httpx.WriteJSON(w, http.StatusOK, meResponse{
+		ID:                 principal.User.ID,
+		CreatedAt:          principal.User.CreatedAt,
+		MaxTokens:          principal.User.MaxTokens,
+		TokensUsed:         used,
+		TokenPermissions:   principal.PermissionNames(),
+		AccountPermissions: ceiling,
+	})
 }
 
-// resolveUser maps an external profile to a local User, creating one on first
-// login. The (provider, provider_user_id) unique index is the authority on
-// identity, so a repeat login always finds the existing row.
+// accountPermissions returns the names in a user's ceiling, sorted.
+func (h *Handler) accountPermissions(ctx context.Context, userID uuid.UUID) ([]string, error) {
+	names := []string{}
+	err := h.DB.WithContext(ctx).
+		Model(&models.UserPermission{}).
+		Joins("JOIN permissions ON permissions.id = user_permissions.permission_id").
+		Where("user_permissions.user_id = ?", userID).
+		Order("permissions.name").
+		Pluck("permissions.name", &names).Error
+	if err != nil {
+		return nil, err
+	}
+	if names == nil {
+		names = []string{}
+	}
+	return names, nil
+}
+
+// resolveUser maps an external identifier to a local User, creating one the
+// first time that provider account asks for a token. The (provider,
+// provider_user_id) unique index is the authority on identity, so a later
+// request always finds the existing row — which is what makes a quota, and
+// therefore a ban, stick to a person rather than to a credential.
+//
+// Nothing here touches permissions. An account's ceiling is written only in the
+// database, so a request cannot widen it no matter how the provider responds.
 func (h *Handler) resolveUser(ctx context.Context, profile *srvauth.Profile) (*models.User, error) {
-	// Two concurrent first-logins for the same account can race between the
-	// lookup and the insert. The loser hits the unique index, and the retry
+	// Two concurrent first-time requests for the same account can race between
+	// the lookup and the insert. The loser hits the unique index, and the retry
 	// falls into the lookup path.
 	for attempt := 0; attempt < 2; attempt++ {
 		var user models.User
@@ -389,7 +638,10 @@ func (h *Handler) resolveUser(ctx context.Context, profile *srvauth.Profile) (*m
 				return err
 			}
 
-			user = models.User{Email: profile.Email, Name: profile.Name}
+			// A new account holds no attributes at all: the row exists to own
+			// tokens and carry a quota. MaxTokens comes from the column default,
+			// and the permission ceiling starts empty.
+			user = models.User{}
 			if err := tx.Create(&user).Error; err != nil {
 				return err
 			}

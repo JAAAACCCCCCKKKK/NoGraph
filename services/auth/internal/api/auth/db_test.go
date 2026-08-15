@@ -9,6 +9,7 @@ import (
 	"github.com/JAAAACCCCCCKKKK/nograph/internal/models"
 	srvauth "github.com/JAAAACCCCCCKKKK/nograph/internal/srv/auth"
 	"github.com/JAAAACCCCCCKKKK/nograph/internal/testdb"
+	"github.com/google/uuid"
 	"gorm.io/gorm"
 )
 
@@ -24,21 +25,59 @@ func dbServer(t *testing.T) (*Handler, *gorm.DB) {
 }
 
 // seedUser inserts a user directly, standing in for a completed OAuth login.
-func seedUser(t *testing.T, db *gorm.DB, email string) *models.User {
+// There is nothing to identify them with any more, so the quota is the only
+// thing worth varying between tests.
+func seedUser(t *testing.T, db *gorm.DB, maxTokens int) *models.User {
 	t.Helper()
 
-	user := models.User{Email: email, Name: strings.SplitN(email, "@", 2)[0]}
+	user := models.User{MaxTokens: maxTokens}
 	if err := db.Create(&user).Error; err != nil {
 		t.Fatalf("seeding user: %v", err)
 	}
 	return &user
 }
 
-// seedToken mints a live token for a user and returns its plaintext.
-func seedToken(t *testing.T, s *Handler, user *models.User) string {
+// permissionID looks up a permission in the catalog seeded by migration.
+func permissionID(t *testing.T, db *gorm.DB, name string) uuid.UUID {
 	t.Helper()
 
-	pat, _, err := s.issueToken(t.Context(), user, "test token", 3600)
+	var permission models.Permission
+	if err := db.Where("name = ?", name).First(&permission).Error; err != nil {
+		t.Fatalf("looking up permission %q: %v", name, err)
+	}
+	return permission.ID
+}
+
+// grantToAccount raises a user's ceiling, standing in for the DB-side grant
+// that is the only way privilege enters the system.
+func grantToAccount(t *testing.T, db *gorm.DB, user *models.User, names ...string) {
+	t.Helper()
+
+	for _, name := range names {
+		row := models.UserPermission{UserID: user.ID, PermissionID: permissionID(t, db, name)}
+		if err := db.Create(&row).Error; err != nil {
+			t.Fatalf("granting %q: %v", name, err)
+		}
+	}
+}
+
+// seedMinter returns a user whose ceiling already holds the named permissions.
+func seedMinter(t *testing.T, db *gorm.DB, names ...string) *models.User {
+	t.Helper()
+
+	user := seedUser(t, db, 5)
+	grantToAccount(t, db, user, names...)
+	return user
+}
+
+// seedToken mints a live token for a user, requesting the named permissions.
+// Anything above the user's ceiling is dropped by issueToken, exactly as it
+// would be for a real request.
+func seedToken(t *testing.T, s *Handler, user *models.User, permissions ...string) string {
+	t.Helper()
+
+	pat, _, err := s.issueToken(t.Context(), user.ID,
+		issueIntent{Name: "test token", Permissions: permissions})
 	if err != nil {
 		t.Fatalf("seeding token: %v", err)
 	}
@@ -61,14 +100,11 @@ func authedRequest(method, path, token, body string) *http.Request {
 // plaintext must exist nowhere in the database.
 func TestIssueTokenPersistsOnlyTheHash(t *testing.T) {
 	s, db := dbServer(t)
-	user := seedUser(t, db, "hash@example.com")
+	user := seedUser(t, db, 5)
 
-	pat, expiresAt, err := s.issueToken(t.Context(), user, "laptop", 3600)
+	pat, _, err := s.issueToken(t.Context(), user.ID, issueIntent{Name: "laptop"})
 	if err != nil {
 		t.Fatalf("issuing token: %v", err)
-	}
-	if expiresAt == nil {
-		t.Fatal("expected an expiry for a positive TTL")
 	}
 
 	var stored models.APIToken
@@ -99,11 +135,34 @@ func TestIssueTokenPersistsOnlyTheHash(t *testing.T) {
 	}
 }
 
+// TestUsersTableHoldsNoPersonalData guards the anonymity property at the
+// schema level, where it actually lives. A future migration that reintroduces
+// an email or name column should fail here rather than in review.
+func TestUsersTableHoldsNoPersonalData(t *testing.T) {
+	_, db := dbServer(t)
+
+	var columns []string
+	if err := db.Raw(
+		`SELECT column_name FROM information_schema.columns WHERE table_name = 'users'`,
+	).Scan(&columns).Error; err != nil {
+		t.Fatalf("reading users columns: %v", err)
+	}
+
+	allowed := map[string]bool{
+		"id": true, "max_tokens": true, "created_at": true,
+	}
+	for _, column := range columns {
+		if !allowed[column] {
+			t.Errorf("users has an unexpected column %q: this table must hold nothing identifying", column)
+		}
+	}
+}
+
 // TestRequireAuthAcceptsAndRejects exercises the full lookup path, which no
 // database-free test can reach.
 func TestRequireAuthAcceptsAndRejects(t *testing.T) {
 	s, db := dbServer(t)
-	user := seedUser(t, db, "auth@example.com")
+	user := seedUser(t, db, 20)
 	handler := newRouter(s)
 
 	t.Run("accepts a live token", func(t *testing.T) {
@@ -114,7 +173,7 @@ func TestRequireAuthAcceptsAndRejects(t *testing.T) {
 		if rec.Code != http.StatusOK {
 			t.Fatalf("expected 200, got %d (%s)", rec.Code, rec.Body.String())
 		}
-		if !strings.Contains(rec.Body.String(), user.Email) {
+		if !strings.Contains(rec.Body.String(), user.ID.String()) {
 			t.Errorf("expected the authenticated user, got %s", rec.Body.String())
 		}
 	})
@@ -131,21 +190,6 @@ func TestRequireAuthAcceptsAndRejects(t *testing.T) {
 		handler.ServeHTTP(rec, authedRequest(http.MethodGet, "/auth/me", token, ""))
 		if rec.Code != http.StatusUnauthorized {
 			t.Fatalf("expected 401 for revoked token, got %d", rec.Code)
-		}
-	})
-
-	t.Run("rejects an expired token", func(t *testing.T) {
-		token := seedToken(t, s, user)
-		if err := db.Model(&models.APIToken{}).
-			Where("token_hash = ?", srvauth.HashToken(token)).
-			UpdateColumn("expires_at", gorm.Expr("now() - interval '1 second'")).Error; err != nil {
-			t.Fatalf("expiring: %v", err)
-		}
-
-		rec := httptest.NewRecorder()
-		handler.ServeHTTP(rec, authedRequest(http.MethodGet, "/auth/me", token, ""))
-		if rec.Code != http.StatusUnauthorized {
-			t.Fatalf("expected 401 for expired token, got %d", rec.Code)
 		}
 	})
 
@@ -189,23 +233,47 @@ func TestRequireAuthAcceptsAndRejects(t *testing.T) {
 	})
 }
 
-// TestLogoutRevokesServerSide proves logout is not merely cookie-clearing.
-func TestLogoutRevokesServerSide(t *testing.T) {
+// TestTokensDoNotExpire pins the decision that revocation is the only thing
+// that ends a token, so a token minted long ago still authenticates.
+func TestTokensDoNotExpire(t *testing.T) {
 	s, db := dbServer(t)
-	user := seedUser(t, db, "logout@example.com")
+	user := seedUser(t, db, 5)
 	handler := newRouter(s)
 	token := seedToken(t, s, user)
 
-	rec := httptest.NewRecorder()
-	handler.ServeHTTP(rec, authedRequest(http.MethodPost, "/auth/logout", token, ""))
-	if rec.Code != http.StatusOK {
-		t.Fatalf("expected 200 from logout, got %d", rec.Code)
+	if err := db.Model(&models.APIToken{}).
+		Where("token_hash = ?", srvauth.HashToken(token)).
+		UpdateColumn("created_at", gorm.Expr("now() - interval '10 years'")).Error; err != nil {
+		t.Fatalf("ageing token: %v", err)
 	}
 
-	// The same token must now be dead.
-	rec = httptest.NewRecorder()
+	rec := httptest.NewRecorder()
 	handler.ServeHTTP(rec, authedRequest(http.MethodGet, "/auth/me", token, ""))
-	if rec.Code != http.StatusUnauthorized {
-		t.Fatalf("expected the token to be revoked, got %d", rec.Code)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("a ten-year-old token should still work, got %d", rec.Code)
+	}
+}
+
+// TestNoLoginOrLogoutRoutes documents that there is no session concept: the
+// provider is contacted only to issue a token, so neither verb exists.
+func TestNoLoginOrLogoutRoutes(t *testing.T) {
+	s, db := dbServer(t)
+	user := seedUser(t, db, 5)
+	handler := newRouter(s)
+	token := seedToken(t, s, user)
+
+	for _, path := range []string{"/auth/logout", "/auth/github/login"} {
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, authedRequest(http.MethodPost, path, token, ""))
+		if rec.Code != http.StatusNotFound && rec.Code != http.StatusMethodNotAllowed {
+			t.Fatalf("expected %s to be gone, got %d", path, rec.Code)
+		}
+	}
+
+	// And the token is untouched by the attempts.
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, authedRequest(http.MethodGet, "/auth/me", token, ""))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("token should still be live, got %d", rec.Code)
 	}
 }

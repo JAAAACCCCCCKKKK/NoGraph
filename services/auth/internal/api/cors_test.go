@@ -18,7 +18,6 @@ func testServer() *Server {
 			GitHubClientID:     "test-client-id",
 			GitHubClientSecret: "test-client-secret",
 			PublicBaseURL:      "http://127.0.0.1:8080",
-			TokenExpireSeconds: 3600,
 		},
 	}
 }

@@ -6,12 +6,19 @@ import (
 	"github.com/google/uuid"
 )
 
-// User is a registered account. Credentials live entirely in the linked
-// OAuthIdentity rows; NoGraph never stores a password.
+// User is an account, and deliberately holds nothing that identifies a person:
+// no name, no email, no password. Who the account belongs to is knowable only
+// through the linked OAuthIdentity rows, and only to whoever can read the
+// provider's own records. What remains is what the service needs to run: a
+// stable ID to own tokens and a quota. Authorization is not here either — it
+// hangs off individual tokens, via UserPermission and TokenPermission.
 type User struct {
-	ID        uuid.UUID `json:"id" gorm:"type:uuid;primaryKey;default:gen_random_uuid()"`
-	Email     string    `json:"email" gorm:"size:255;not null"`
-	Name      string    `json:"name" gorm:"size:255;not null"`
+	ID uuid.UUID `json:"id" gorm:"type:uuid;primaryKey;default:gen_random_uuid()"`
+
+	// MaxTokens caps how many APIToken rows this user may own. The count it
+	// caps includes revoked tokens — see the RevokedAt comment on APIToken.
+	MaxTokens int `json:"max_tokens" gorm:"not null;default:5"`
+
 	CreatedAt time.Time `json:"created_at" gorm:"not null;default:now()"`
 }
 
@@ -20,12 +27,15 @@ type User struct {
 func (User) TableName() string { return "users" }
 
 // OAuthIdentity links a User to an account at an external identity provider.
+// It is the only place an external identifier is stored, which makes it the
+// single thing to look at when asking "is this the same person as before?".
 //
 // Provider and ProviderUserID share the uniqueIndex name
 // idx_oauth_identities_provider_user, which makes it a single composite
 // UNIQUE (provider, provider_user_id) rather than two separate indices. A
 // given provider account therefore maps to at most one User, so the login
-// upsert can safely key on that pair.
+// upsert can safely key on that pair — and so a banned user cannot escape the
+// ban by logging in again with the same GitHub account.
 type OAuthIdentity struct {
 	ID             uuid.UUID `json:"id" gorm:"type:uuid;primaryKey;default:gen_random_uuid()"`
 	UserID         uuid.UUID `json:"user_id" gorm:"type:uuid;not null;index:idx_oauth_identities_user_id"`

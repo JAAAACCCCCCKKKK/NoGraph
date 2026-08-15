@@ -18,7 +18,6 @@ func testHandler() *Handler {
 			GitHubClientID:     "test-client-id",
 			GitHubClientSecret: "test-client-secret",
 			PublicBaseURL:      "http://127.0.0.1:8080",
-			TokenExpireSeconds: 3600,
 		},
 	}
 }
@@ -30,10 +29,10 @@ func newRouter(h *Handler) http.Handler {
 	return r
 }
 
-func TestGitHubLoginRedirects(t *testing.T) {
+func TestGitHubIssueRedirects(t *testing.T) {
 	handler := newRouter(testHandler())
 
-	req := httptest.NewRequest(http.MethodGet, "/auth/github/login", nil)
+	req := httptest.NewRequest(http.MethodGet, "/auth/github/issue", nil)
 	rec := httptest.NewRecorder()
 	handler.ServeHTTP(rec, req)
 
@@ -56,8 +55,10 @@ func TestGitHubLoginRedirects(t *testing.T) {
 	if got := q.Get("redirect_uri"); got != "http://127.0.0.1:8080/auth/github/callback" {
 		t.Errorf("unexpected redirect_uri %q", got)
 	}
-	if !strings.Contains(q.Get("scope"), "user:email") {
-		t.Errorf("expected user:email scope, got %q", q.Get("scope"))
+	// No scopes are requested: only the public numeric account ID is needed,
+	// so the consent screen asks for nothing beyond identification.
+	if scope := q.Get("scope"); scope != "" {
+		t.Errorf("expected no OAuth scopes, got %q", scope)
 	}
 
 	// The state in the URL must match the state cookie, or the callback can
@@ -72,8 +73,15 @@ func TestGitHubLoginRedirects(t *testing.T) {
 			continue
 		}
 		found = true
-		if c.Value != state {
-			t.Errorf("state cookie %q does not match URL state %q", c.Value, state)
+		gotState, gotIntent := parseStateCookie(c.Value)
+		if gotState != state {
+			t.Errorf("state cookie %q does not match URL state %q", gotState, state)
+		}
+		if gotIntent.Name != defaultTokenName {
+			t.Errorf("expected the default token name, got %q", gotIntent.Name)
+		}
+		if len(gotIntent.Permissions) != 0 {
+			t.Errorf("expected no permissions requested, got %v", gotIntent.Permissions)
 		}
 		if !c.HttpOnly {
 			t.Error("expected state cookie to be HttpOnly")
@@ -172,10 +180,9 @@ func TestProtectedRoutesAreRegistered(t *testing.T) {
 		path   string
 	}{
 		{http.MethodGet, "/auth/me"},
-		{http.MethodPost, "/auth/logout"},
 		{http.MethodGet, "/auth/tokens"},
-		{http.MethodPost, "/auth/tokens"},
 		{http.MethodDelete, "/auth/tokens/6ba7b810-9dad-11d1-80b4-00c04fd430c8"},
+		{http.MethodPost, "/auth/tokens/6ba7b810-9dad-11d1-80b4-00c04fd430c8/revoke"},
 	}
 
 	for _, tc := range cases {

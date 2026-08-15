@@ -25,6 +25,17 @@ type AuthHandoff struct {
 	// tokens are: a database leak must not yield usable credentials.
 	CodeHash string `json:"-" gorm:"size:64;not null;uniqueIndex:idx_auth_handoffs_code_hash"`
 
+	// TokenName carries the ?name= label from /auth/{provider}/issue through to
+	// the token the exchange mints, so the SPA flow labels tokens the same way
+	// the direct flow does.
+	TokenName string `json:"token_name" gorm:"size:255;not null;default:'API token'"`
+
+	// RequestedPermissions carries ?permissions= across the handoff, comma
+	// separated. These are requested, not granted: the exchange still
+	// intersects them with the account's ceiling, so a tampered handoff row
+	// could only ever ask for something the database already permits.
+	RequestedPermissions string `json:"requested_permissions" gorm:"not null;default:''"`
+
 	ExpiresAt time.Time `json:"expires_at" gorm:"not null"`
 
 	// ConsumedAt enforces single use. It is set by a conditional UPDATE so two

@@ -42,8 +42,10 @@ func TestRequireAuthRejectsBeforeTouchingDB(t *testing.T) {
 		{"scheme with no token", func(r *http.Request) {
 			r.Header.Set("Authorization", "Bearer ")
 		}},
-		{"empty session cookie", func(r *http.Request) {
-			r.AddCookie(&http.Cookie{Name: SessionCookie, Value: ""})
+		// There is no cookie fallback any more. A request carrying what used
+		// to be the session cookie, and nothing else, must be rejected.
+		{"session cookie is not a credential", func(r *http.Request) {
+			r.AddCookie(&http.Cookie{Name: "nograph_session", Value: "ngp_looks_real"})
 		}},
 	}
 
