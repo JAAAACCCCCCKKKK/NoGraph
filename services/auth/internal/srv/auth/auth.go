@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"strings"
 
 	"golang.org/x/oauth2"
 	"golang.org/x/oauth2/github"
@@ -18,38 +19,77 @@ import (
 const ProviderGitHub = "github"
 
 // Profile is the provider-agnostic subset of an external account that NoGraph
-// persists — which is now the identifier and nothing else. ProviderUserID is
-// the provider's own stable identifier, never a username, since usernames can
-// be changed and reused.
+// reads. ProviderUserID is the provider's own stable identifier, never a
+// username, since usernames can be changed and reused. It is the only field
+// that is ever persisted.
 //
-// Names and email addresses are deliberately not read from the provider. The
-// service authenticates accounts, not people, so anything beyond "this is the
-// same account as last time" would be data it has no use for and would have to
-// protect.
+// Names are deliberately never read. The service authenticates accounts, not
+// people, so anything beyond "this is the same account as last time" would be
+// data it has no use for and would have to protect.
 type Profile struct {
 	ProviderUserID string
+
+	// VerifiedEmails is populated only when the caller asked for emails, and
+	// holds only addresses GitHub reports as verified. It exists for one
+	// purpose — recognising the configured bootstrap superuser — and is never
+	// written to the database. Nothing downstream may persist it.
+	//
+	// Unverified addresses are dropped rather than returned. Anyone can add any
+	// address to a GitHub account; only control of the mailbox verifies it, so
+	// verification is the whole reason matching on an address is safe at all.
+	VerifiedEmails []string
+}
+
+// HasVerifiedEmail reports whether the account holds a given address, verified,
+// comparing case-insensitively as mail systems do in practice.
+func (p *Profile) HasVerifiedEmail(address string) bool {
+	address = strings.TrimSpace(address)
+	if address == "" {
+		return false
+	}
+	for _, candidate := range p.VerifiedEmails {
+		if strings.EqualFold(candidate, address) {
+			return true
+		}
+	}
+	return false
 }
 
 // GitHub drives the GitHub OAuth2 authorization-code flow.
 type GitHub struct {
 	cfg *oauth2.Config
+
+	// withEmails makes Authenticate fetch verified addresses. It is off unless
+	// something actually needs them, so the ordinary consent prompt asks for
+	// nothing and the ordinary issuance makes one fewer API call.
+	withEmails bool
 }
 
 // NewGitHub builds the provider from credentials supplied by the environment.
 // redirectURL must match the "Authorization callback URL" registered on the
 // GitHub OAuth app exactly, including scheme and port.
-func NewGitHub(clientID, clientSecret, redirectURL string) *GitHub {
+//
+// withEmails adds the user:email scope. Pass it only while the bootstrap
+// superuser is configured: it widens what the consent screen asks for, and the
+// addresses it returns must never leave the process.
+func NewGitHub(clientID, clientSecret, redirectURL string, withEmails bool) *GitHub {
+	// No scopes by default. The numeric account ID is public data on /user, so
+	// authorization needs nothing further — and asking for less is both the
+	// honest consent prompt and one fewer thing to leak.
+	var scopes []string
+	if withEmails {
+		scopes = []string{"user:email"}
+	}
+
 	return &GitHub{
 		cfg: &oauth2.Config{
 			ClientID:     clientID,
 			ClientSecret: clientSecret,
 			RedirectURL:  redirectURL,
-			// No scopes. The numeric account ID is public data on /user, so
-			// authorization needs nothing further — and asking for less is
-			// both the honest consent prompt and one fewer thing to leak.
-			Scopes:   nil,
-			Endpoint: github.Endpoint,
+			Scopes:       scopes,
+			Endpoint:     github.Endpoint,
 		},
+		withEmails: withEmails,
 	}
 }
 
@@ -65,7 +105,7 @@ func (g *GitHub) Authenticate(ctx context.Context, code string) (*Profile, error
 	if err != nil {
 		return nil, fmt.Errorf("exchange authorization code: %w", err)
 	}
-	return fetchProfile(ctx, g.cfg.Client(ctx, token))
+	return fetchProfile(ctx, g.cfg.Client(ctx, token), g.withEmails)
 }
 
 // githubUser is the subset of GitHub's /user payload that matters here, which
@@ -75,8 +115,15 @@ type githubUser struct {
 	ID int64 `json:"id"`
 }
 
-// fetchProfile reads the authenticated account's identifier.
-func fetchProfile(ctx context.Context, client *http.Client) (*Profile, error) {
+// githubEmail is one row of /user/emails.
+type githubEmail struct {
+	Email    string `json:"email"`
+	Verified bool   `json:"verified"`
+}
+
+// fetchProfile reads the authenticated account's identifier, and its verified
+// addresses when asked.
+func fetchProfile(ctx context.Context, client *http.Client, withEmails bool) (*Profile, error) {
 	var user githubUser
 	if err := getJSON(ctx, client, "https://api.github.com/user", &user); err != nil {
 		return nil, fmt.Errorf("read github profile: %w", err)
@@ -85,7 +132,25 @@ func fetchProfile(ctx context.Context, client *http.Client) (*Profile, error) {
 		return nil, errors.New("github returned a profile without an id")
 	}
 
-	return &Profile{ProviderUserID: fmt.Sprintf("%d", user.ID)}, nil
+	profile := &Profile{ProviderUserID: fmt.Sprintf("%d", user.ID)}
+	if !withEmails {
+		return profile, nil
+	}
+
+	var emails []githubEmail
+	// A refused or revoked user:email scope is not fatal: it only means no
+	// address matches, so the bootstrap does not fire and issuance continues
+	// as an ordinary one.
+	if err := getJSON(ctx, client, "https://api.github.com/user/emails", &emails); err != nil {
+		return profile, nil
+	}
+	for _, entry := range emails {
+		if entry.Verified && entry.Email != "" {
+			profile.VerifiedEmails = append(profile.VerifiedEmails, entry.Email)
+		}
+	}
+
+	return profile, nil
 }
 
 func getJSON(ctx context.Context, client *http.Client, url string, dst any) error {

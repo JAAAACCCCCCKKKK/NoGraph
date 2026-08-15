@@ -21,6 +21,20 @@ type Config struct {
 	// "Authorization callback URL" registered on the GitHub OAuth app.
 	PublicBaseURL string
 
+	// FirstSuperuserGitHubEmail bootstraps the first privileged account. When a
+	// *new* account is created and the provider reports this address among its
+	// verified ones, that account is granted the whole permission catalog and
+	// the token being issued receives it too.
+	//
+	// It fires only on account creation, so it cannot re-privilege an account
+	// that already exists, and it is the only path by which permissions are
+	// granted outside the database. Setting it also adds the user:email OAuth
+	// scope, since the address has to come from somewhere — unset it once the
+	// first superuser exists, and the consent prompt narrows back to nothing.
+	//
+	// The address is compared in memory and never stored.
+	FirstSuperuserGitHubEmail string
+
 	// SPARedirectURL is where the OAuth callback sends the browser, carrying a
 	// single-use handoff code. Leave it empty to have the callback return the
 	// token as JSON instead, which is what curl and Postman want.
@@ -46,7 +60,9 @@ func Load() (*Config, error) {
 		// 127.0.0.1 rather than localhost, deliberately and consistently:
 		// cookies are host-scoped, so mixing the two hosts silently drops the
 		// state and session cookies mid-flow.
-		PublicBaseURL:      strings.TrimRight(getenvDefault("PUBLIC_BASE_URL", "http://127.0.0.1:8080"), "/"),
+		PublicBaseURL:             strings.TrimRight(getenvDefault("PUBLIC_BASE_URL", "http://127.0.0.1:8080"), "/"),
+		FirstSuperuserGitHubEmail: strings.TrimSpace(os.Getenv("FIRST_SUPERUSER_GITHUB_EMAIL")),
+
 		SPARedirectURL:     strings.TrimRight(os.Getenv("SPA_REDIRECT_URL"), "/"),
 		CORSAllowedOrigins: splitList(os.Getenv("CORS_ALLOWED_ORIGINS")),
 	}

@@ -79,6 +79,9 @@ func (h *Handler) github() *srvauth.GitHub {
 		h.Cfg.GitHubClientID,
 		h.Cfg.GitHubClientSecret,
 		h.Cfg.PublicBaseURL+"/auth/github/callback",
+		// Verified addresses are needed only to recognise the bootstrap
+		// superuser, so the scope is requested only while that is configured.
+		h.Cfg.FirstSuperuserGitHubEmail != "",
 	)
 }
 
@@ -237,11 +240,26 @@ func (h *Handler) handleGitHubCallback(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	user, err := h.resolveUser(ctx, profile)
+	user, bootstrapped, err := h.resolveUser(ctx, profile)
 	if err != nil {
 		log.Printf("auth: resolving user: %v", err)
 		httpx.WriteError(w, http.StatusInternalServerError, "could not issue a token")
 		return
+	}
+
+	// The bootstrap superuser's very first token carries everything its new
+	// ceiling allows, without having to ask: the account was created by this
+	// same request, so there was no earlier opportunity to pass ?permissions=.
+	// issueToken still caps against the ceiling, so this widens the *request*
+	// and never the limit.
+	if bootstrapped {
+		ceiling, err := h.accountPermissions(ctx, user.ID)
+		if err != nil {
+			log.Printf("auth: loading bootstrap permissions: %v", err)
+			httpx.WriteError(w, http.StatusInternalServerError, "could not issue a token")
+			return
+		}
+		intent.Permissions = ceiling
 	}
 
 	// SPA flow: hand back a single-use code the app can trade for a token over
@@ -618,14 +636,19 @@ func (h *Handler) accountPermissions(ctx context.Context, userID uuid.UUID) ([]s
 // request always finds the existing row — which is what makes a quota, and
 // therefore a ban, stick to a person rather than to a credential.
 //
-// Nothing here touches permissions. An account's ceiling is written only in the
-// database, so a request cannot widen it no matter how the provider responds.
-func (h *Handler) resolveUser(ctx context.Context, profile *srvauth.Profile) (*models.User, error) {
+// The one exception to "permissions are granted only in the database" lives
+// here: FIRST_SUPERUSER_GITHUB_EMAIL. It fires only in the branch that *creates*
+// an account, so it cannot re-privilege an existing one, and it matches only a
+// verified address. It returns bootstrapped so the caller knows to hand the
+// resulting token the powers it just granted.
+func (h *Handler) resolveUser(ctx context.Context, profile *srvauth.Profile) (user *models.User, bootstrapped bool, err error) {
 	// Two concurrent first-time requests for the same account can race between
 	// the lookup and the insert. The loser hits the unique index, and the retry
 	// falls into the lookup path.
 	for attempt := 0; attempt < 2; attempt++ {
-		var user models.User
+		var resolved models.User
+		isFirstSuperuser := false
+
 		err := h.DB.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 			var identity models.OAuthIdentity
 			err := tx.Where("provider = ? AND provider_user_id = ?",
@@ -633,7 +656,7 @@ func (h *Handler) resolveUser(ctx context.Context, profile *srvauth.Profile) (*m
 
 			switch {
 			case err == nil:
-				return tx.First(&user, "id = ?", identity.UserID).Error
+				return tx.First(&resolved, "id = ?", identity.UserID).Error
 			case !errors.Is(err, gorm.ErrRecordNotFound):
 				return err
 			}
@@ -641,26 +664,67 @@ func (h *Handler) resolveUser(ctx context.Context, profile *srvauth.Profile) (*m
 			// A new account holds no attributes at all: the row exists to own
 			// tokens and carry a quota. MaxTokens comes from the column default,
 			// and the permission ceiling starts empty.
-			user = models.User{}
-			if err := tx.Create(&user).Error; err != nil {
+			resolved = models.User{}
+			if err := tx.Create(&resolved).Error; err != nil {
 				return err
 			}
-			return tx.Create(&models.OAuthIdentity{
-				UserID:         user.ID,
+			if err := tx.Create(&models.OAuthIdentity{
+				UserID:         resolved.ID,
 				Provider:       srvauth.ProviderGitHub,
 				ProviderUserID: profile.ProviderUserID,
-			}).Error
+			}).Error; err != nil {
+				return err
+			}
+
+			// Bootstrap. Deliberately inside the creation branch and inside this
+			// transaction: the account either comes into existence already
+			// privileged or not at all.
+			if h.Cfg.FirstSuperuserGitHubEmail == "" ||
+				!profile.HasVerifiedEmail(h.Cfg.FirstSuperuserGitHubEmail) {
+				return nil
+			}
+			granted, err := grantWholeCatalog(tx, resolved.ID)
+			if err != nil {
+				return err
+			}
+			isFirstSuperuser = true
+			log.Printf("auth: bootstrapped first superuser %s with %v "+
+				"(FIRST_SUPERUSER_GITHUB_EMAIL matched a verified address)", resolved.ID, granted)
+			return nil
 		})
 
 		if err == nil {
-			return &user, nil
+			return &resolved, isFirstSuperuser, nil
 		}
 		if !isUniqueViolation(err) {
-			return nil, err
+			return nil, false, err
 		}
 	}
 
-	return nil, errors.New("could not resolve user after unique-violation retry")
+	return nil, false, errors.New("could not resolve user after unique-violation retry")
+}
+
+// grantWholeCatalog raises a user's ceiling to every permission that exists,
+// returning the names granted. Used only by the bootstrap: the first superuser
+// has to be able to hand out powers it holds, so a partial grant would leave
+// the service with permissions nobody could ever exercise.
+func grantWholeCatalog(tx *gorm.DB, userID uuid.UUID) ([]string, error) {
+	var catalog []models.Permission
+	if err := tx.Order("name").Find(&catalog).Error; err != nil {
+		return nil, err
+	}
+
+	names := make([]string, 0, len(catalog))
+	for _, permission := range catalog {
+		if err := tx.Create(&models.UserPermission{
+			UserID:       userID,
+			PermissionID: permission.ID,
+		}).Error; err != nil {
+			return nil, err
+		}
+		names = append(names, permission.Name)
+	}
+	return names, nil
 }
 
 // isUniqueViolation reports whether err is a Postgres unique-constraint
