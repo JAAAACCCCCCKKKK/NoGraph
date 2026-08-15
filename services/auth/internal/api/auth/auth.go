@@ -527,7 +527,7 @@ func (h *Handler) handleExchange(w http.ResponseWriter, r *http.Request) {
 		UpdateColumn("consumed_at", now)
 	if res.Error != nil {
 		log.Printf("auth: claiming handoff: %v", res.Error)
-		httpx.WriteError(w, http.StatusInternalServerError, "could not complete login")
+		httpx.WriteError(w, http.StatusInternalServerError, "could not issue a token")
 		return
 	}
 	if res.RowsAffected != 1 {

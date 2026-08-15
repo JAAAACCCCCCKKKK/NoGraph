@@ -1,0 +1,394 @@
+# NoGraph API reference
+
+The single source of truth for NoGraph's HTTP surface. Every endpoint, request
+body, and response shape lives here; nothing else in the repo restates them.
+
+Base URL defaults to `PUBLIC_BASE_URL` in .env. See [README.md](README.md) for
+configuration and setup.
+
+`internal/api/routes_doc_test.go` walks the live router and fails if a mounted
+route is missing from this file, so a new endpoint cannot ship undocumented.
+
+---
+
+## Contents
+
+- [Conventions](#conventions)
+- [Shared response objects](#shared-response-objects)
+- [Endpoints](#endpoints)
+- [Rules worth knowing before integrating](#rules-worth-knowing-before-integrating)
+
+---
+
+## Conventions
+
+**Authentication** is a bearer token, and only that — there is no session, no
+cookie, and no login. Tokens never expire; revocation is the only thing that
+stops one working.
+
+```
+Authorization: Bearer ngp_<43 url-safe base64 chars>
+```
+
+There is no cookie fallback. If an `Authorization` header is present it is
+parsed and a failure is final — an empty or malformed header will not fall
+through to anything else.
+
+**Errors** all share one shape, whatever the status:
+
+```json
+{ "error": "a valid API token is required" }
+```
+
+**401 is deliberately opaque.** Unknown, revoked, and orphaned-user tokens all
+return the same body, with a `WWW-Authenticate: Bearer realm="nograph"` header.
+Do not parse it to distinguish cases; the distinction is withheld on purpose.
+
+**403 vs 404.** A 403 means "you are authenticated and this is refused"
+(missing permission, protected token, quota exhausted). A 404 on a token route
+means "not found, not yours, or not in a deletable state" — deliberately
+indistinguishable, so token IDs cannot be enumerated.
+
+**Credential prefixes** are distinct so the three can never be confused:
+
+| Prefix | What it is | Where it appears |
+| --- | --- | --- |
+| `ngp_` | API token | `Authorization` header |
+| `ngh_` | Single-use SPA handoff code | `POST /auth/exchange` |
+| `ngr_` | Single-use recovery code | `POST /auth/recovery/*` |
+
+---
+
+## Shared response objects
+
+### `TokenResponse`
+
+The only time a token's plaintext is ever transmitted.
+
+| Field | Type | Notes |
+| --- | --- | --- |
+| `token` | string | Full secret, `ngp_…`. Stored only as a hash — never retrievable again. |
+| `token_type` | string | Always `"Bearer"`. |
+| `prefix` | string | First 12 chars, non-secret, for display. |
+| `permissions` | string[] | What the token **actually** got. May be shorter than requested. |
+| `recovery_codes` | string[] | Present **only** in the response that creates an account. Omitted otherwise. |
+| `warning` | string | Human-readable "save this now" caveat. |
+
+### `TokenSummary`
+
+Non-secret metadata. Deliberately a separate type from the token model so a
+hash can never leak through it.
+
+| Field | Type | Notes |
+| --- | --- | --- |
+| `id` | uuid | Use this in delete/revoke paths. |
+| `name` | string | User-chosen label. Untrusted text — escape on display. |
+| `prefix` | string | e.g. `ngp_A1b2C3d4`. |
+| `created_at` | timestamp | |
+| `last_used_at` | timestamp \| null | Best-effort; null until first use. |
+| `revoked_at` | timestamp \| null | Non-null means revoked. Still consumes quota. |
+| `permissions` | string[] | `[]` for an ordinary token. |
+
+### Permissions
+
+| Name | Effect |
+| --- | --- |
+| *(empty set)* | Not a lesser token. Reads its own account and manages its owner's tokens. |
+| `tokens.revoke` | May revoke **any** user's token. |
+| `tokens.immune` | Grants its holder nothing. Marks the token as unrevokable by anyone else. |
+
+---
+
+## Endpoints
+
+| Method & path | Auth | Purpose |
+| --- | --- | --- |
+| [`GET /`](#get--health) | — | Liveness |
+| [`GET /auth/github/issue`](#get-authgithubissue--request-a-token) | — | Request a token |
+| [`GET /auth/github/callback`](#get-authgithubcallback--issuance-completes) | — | Issuance completes |
+| [`POST /auth/exchange`](#post-authexchange--trade-a-handoff-code-for-a-token) | — | Trade a handoff code |
+| [`GET /auth/me`](#get-authme--this-account-and-this-token) | token | Account + this token |
+| [`GET /auth/tokens`](#get-authtokens--list-your-own-tokens) | token | List your own |
+| [`DELETE /auth/tokens/{tokenID}`](#delete-authtokenstokenid--delete-your-own-token) | token | Delete your own |
+| [`POST /auth/tokens/{tokenID}/revoke`](#post-authtokenstokenidrevoke--revoke-any-users-token) | `tokens.revoke` | Revoke anyone's |
+| [`POST /auth/recovery/tokens`](#post-authrecoverytokens--list-tokens-with-a-recovery-code) | recovery code | List when locked out |
+| [`POST /auth/recovery/tokens/{tokenID}/delete`](#post-authrecoverytokenstokeniddelete--spend-a-code-to-free-a-slot) | recovery code | Free a quota slot |
+
+---
+
+### `GET /` — health
+
+Liveness only; deliberately does not touch the database.
+
+**200**
+```json
+{ "status": "ok" }
+```
+
+---
+
+### `GET /auth/github/issue` — request a token
+
+Public. **This is the only way a token is ever created** — there is no
+authenticated "create another token" endpoint, so holding a token is never
+sufficient to mint one. Redirects the browser to GitHub.
+
+| Query param | Required | Notes |
+| --- | --- | --- |
+| `name` | no | Token label, ≤255 chars. Defaults to `"API token"`. |
+| `permissions` | no | Comma-separated names to **request**, e.g. `tokens.revoke`. Silently capped by the account's ceiling. |
+
+Both are stored in a short-lived `HttpOnly` state cookie scoped to `/auth`, so
+neither leaves this origin.
+
+| Status | Body |
+| --- | --- |
+| **307** | Redirect to `github.com/login/oauth/authorize`. |
+| **400** | `name is too long` |
+| **500** | `could not start token issuance` |
+
+---
+
+### `GET /auth/github/callback` — issuance completes
+
+Public. GitHub redirects here; not called directly. Requires the state cookie
+set by `/auth/github/issue`, which is consumed whatever the outcome.
+
+Query params are supplied by GitHub: `code`, `state`, and `error` when consent
+was declined.
+
+Two outcomes, selected by whether `SPA_REDIRECT_URL` is configured:
+
+- **Unset** (curl / Postman / apifox) → **200** with a `TokenResponse`.
+- **Set** (SPA) → **302** to `<SPA_REDIRECT_URL>?handoff=ngh_…`. No secret is in
+  that URL; the handoff is traded at `POST /auth/exchange`.
+
+The token is returned in a body rather than a redirect on purpose: a redirect
+could only carry the secret in a query string or fragment, and those land in
+access logs, browser history, and `Referer` headers.
+
+| Status | Body |
+| --- | --- |
+| **200** | `TokenResponse` |
+| **302** | Redirect to the SPA, carrying a handoff code |
+| **400** | `token request expired, please try again` · `invalid OAuth state` · `GitHub authorization was denied` · `missing authorization code` |
+| **403** | `token quota reached: delete an existing token, or contact an administrator if yours were revoked` |
+| **502** | `could not reach GitHub to issue a token` |
+| **500** | `could not issue a token` |
+
+---
+
+### `POST /auth/exchange` — trade a handoff code for a token
+
+Public, and **must stay public** — the SPA has no token yet when it calls this.
+
+**Request**
+```json
+{ "handoff": "ngh_..." }
+```
+
+Single use, enforced by a conditional `UPDATE`: two concurrent exchanges of one
+code both run it, and exactly one wins. Codes expire after one minute.
+
+| Status | Body |
+| --- | --- |
+| **200** | `TokenResponse` |
+| **400** | `invalid request body` |
+| **401** | `invalid or expired handoff code` — same body for unknown, already used, and expired |
+| **403** | quota exhausted (see above) |
+| **500** | `could not issue a token` |
+
+---
+
+### `GET /auth/me` — this account and this token
+
+Requires a token. Confirms a token works and shows the quota, including revoked
+tokens still holding slots — which is how a moderated user discovers why they
+cannot get another.
+
+**200**
+```json
+{
+  "id": "24ebefaf-beac-45d4-b694-4f4500ef72f1",
+  "created_at": "2026-08-15T06:37:55.498Z",
+  "max_tokens": 5,
+  "tokens_used": 2,
+  "token_permissions": [],
+  "account_permissions": ["tokens.revoke"]
+}
+```
+
+| Field | Notes |
+| --- | --- |
+| `tokens_used` | Counts **revoked** tokens too. |
+| `token_permissions` | What the presenting token may do. |
+| `account_permissions` | The ceiling — what a *future* token could request via `?permissions=`. |
+
+| Status | Body |
+| --- | --- |
+| **200** | as above |
+| **401** | `a valid API token is required` |
+| **500** | `could not load account` |
+
+---
+
+### `GET /auth/tokens` — list your own tokens
+
+Requires a token. No permission needed — this is a general power. Newest first.
+
+**200**
+```json
+{
+  "tokens": [
+    {
+      "id": "…", "name": "laptop", "prefix": "ngp_A1b2C3d4",
+      "created_at": "…", "last_used_at": null, "revoked_at": null,
+      "permissions": []
+    }
+  ],
+  "max_tokens": 5
+}
+```
+
+Revoked tokens **are** included, and must be: they still consume quota, so
+hiding them would leave a user blocked with no visible reason.
+
+| Status | Body |
+| --- | --- |
+| **200** | as above |
+| **401** | `a valid API token is required` |
+| **500** | `could not list tokens` |
+
+---
+
+### `DELETE /auth/tokens/{tokenID}` — delete your own token
+
+Requires a token. No permission needed. A **hard delete** — this is what frees
+a quota slot.
+
+**Only unrevoked tokens can be deleted.** A revoked token is a moderation
+tombstone its owner cannot clear; being able to would hand back the quota slot
+the revocation took and undo the ban.
+
+| Status | Body |
+| --- | --- |
+| **200** | `{ "message": "Token deleted" }` |
+| **400** | `invalid token id` |
+| **401** | `a valid API token is required` |
+| **404** | `token not found` — also returned for someone else's token, and for an already-revoked one |
+| **500** | `could not delete token` |
+
+---
+
+### `POST /auth/tokens/{tokenID}/revoke` — revoke any user's token
+
+Requires a token carrying **`tokens.revoke`**. No request body.
+
+Revocation is a soft delete and is not reversible through the API. The row
+stays, keeps consuming its owner's quota, and cannot be deleted by them — so
+revoking a user's tokens up to their `max_tokens` is a durable ban rather than
+a speed bump. Undoing one means editing the database.
+
+Unlike every other token route this is **not** scoped to the caller's own
+tokens; acting across users is the entire purpose.
+
+A target carrying `tokens.immune` is refused, and no permission overrides that.
+
+| Status | Body |
+| --- | --- |
+| **200** | `{ "message": "Token revoked" }` |
+| **400** | `invalid token id` |
+| **401** | `a valid API token is required` |
+| **403** | `this token does not carry the tokens.revoke permission` · `this token carries tokens.immune and cannot be revoked` |
+| **404** | `token not found or already revoked` |
+| **500** | `could not revoke token` |
+
+---
+
+### `POST /auth/recovery/tokens` — list tokens with a recovery code
+
+**Public by necessity.** Recovery exists for a caller holding no usable token,
+so requiring one would defeat it.
+
+Use when every live token is lost *and* the quota is full, leaving no way to be
+issued another.
+
+**Request**
+```json
+{ "recovery_code": "ngr_..." }
+```
+
+**Does not spend the code** — you need this list to choose what to delete, and
+charging a code per look would strand you with codes you cannot use.
+
+**200**
+```json
+{
+  "tokens": [ /* TokenSummary[] */ ],
+  "max_tokens": 5,
+  "recovery_codes_left": 10,
+  "deleting_one_frees_up": "Deleting an unrevoked token frees a quota slot so a new token can be issued."
+}
+```
+
+| Status | Body |
+| --- | --- |
+| **200** | as above |
+| **400** | `invalid request body` |
+| **401** | `invalid or already used recovery code` — identical for malformed, unknown, and spent |
+| **500** | `could not list tokens` |
+
+---
+
+### `POST /auth/recovery/tokens/{tokenID}/delete` — spend a code to free a slot
+
+Public. Deletes one unrevoked token and **consumes the recovery code**.
+
+**Request**
+```json
+{ "recovery_code": "ngr_..." }
+```
+
+The lookup, delete and consumption share one transaction with the account row
+locked, so two concurrent uses of one code cannot both delete a token. A
+rejected target rolls back without costing you a code.
+
+Revoked tokens are out of reach here for the same reason as
+`DELETE /auth/tokens/{tokenID}`.
+
+**200**
+```json
+{
+  "message": "Token deleted. A quota slot is now free; request a new token from the provider.",
+  "recovery_codes_left": 9
+}
+```
+
+| Status | Body |
+| --- | --- |
+| **200** | as above |
+| **400** | `invalid request body` · `invalid token id` |
+| **401** | `invalid or already used recovery code` |
+| **404** | `token not found, already revoked, or not yours` |
+
+---
+
+## Rules worth knowing before integrating
+
+**Tokens are quota-bound, not time-bound.** `max_tokens` (default 5) caps how
+many token rows an account may own. The count **includes revoked tokens**, which
+is what makes revocation a durable ban. Free a slot by deleting a live token.
+
+**A token's permissions are fixed when it is minted** and never widen under it.
+`?permissions=` is a *request*, intersected with the account's ceiling in SQL;
+anything above is silently dropped, and the granted set is reported back in
+`TokenResponse.permissions`.
+
+**Permissions are granted only in the database.** There is no endpoint that
+widens an account's ceiling. The single exception is
+`FIRST_SUPERUSER_GITHUB_EMAIL`, which fires once, when an account is *created*,
+for a verified matching address.
+
+**Recovery codes are shown exactly once**, ten per account, at creation. They
+are stored as hashes and are never reissued, so ten is the total number of times
+an account can be recovered.
