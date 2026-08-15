@@ -62,6 +62,10 @@ func (h *Handler) Routes(r chi.Router) {
 		r.Get("/github/callback", h.handleGitHubCallback)
 		r.Post("/exchange", h.handleExchange)
 
+		// Public by necessity: recovery exists for a caller with no usable
+		// token, so requiring one would defeat it (see recovery.go).
+		h.recoveryRoutes(r)
+
 		// Protected: listing or deleting a token requires holding one.
 		r.Group(func(r chi.Router) {
 			r.Use(authz.RequireAuth(h.DB))
@@ -192,7 +196,22 @@ type tokenResponse struct {
 	// than refused. Reporting the result is how a caller finds that out.
 	Permissions []string `json:"permissions"`
 
+	// RecoveryCodes is present only in the response that creates an account,
+	// and only that once. The database keeps hashes, so these cannot be shown
+	// again by anything.
+	RecoveryCodes []string `json:"recovery_codes,omitempty"`
+
 	Warning string `json:"warning"`
+}
+
+// warnNewToken is the standard caveat, extended when recovery codes ride along.
+func warnNewToken(recoveryCodes []string) string {
+	warning := "Copy this token now. It is stored only as a hash and cannot be shown again."
+	if len(recoveryCodes) > 0 {
+		warning += " Save the recovery codes somewhere separate: they are the only way back" +
+			" into this account if you lose every token, and they are shown exactly once."
+	}
+	return warning
 }
 
 // handleGitHubCallback verifies state, trades the code for a provider
@@ -240,19 +259,20 @@ func (h *Handler) handleGitHubCallback(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	user, bootstrapped, err := h.resolveUser(ctx, profile)
+	resolved, err := h.resolveUser(ctx, profile)
 	if err != nil {
 		log.Printf("auth: resolving user: %v", err)
 		httpx.WriteError(w, http.StatusInternalServerError, "could not issue a token")
 		return
 	}
+	user := resolved.User
 
 	// The bootstrap superuser's very first token carries everything its new
 	// ceiling allows, without having to ask: the account was created by this
 	// same request, so there was no earlier opportunity to pass ?permissions=.
 	// issueToken still caps against the ceiling, so this widens the *request*
 	// and never the limit.
-	if bootstrapped {
+	if resolved.Bootstrapped {
 		ceiling, err := h.accountPermissions(ctx, user.ID)
 		if err != nil {
 			log.Printf("auth: loading bootstrap permissions: %v", err)
@@ -274,7 +294,7 @@ func (h *Handler) handleGitHubCallback(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 
-		handoff, err := h.issueHandoff(ctx, user, intent)
+		handoff, err := h.issueHandoff(ctx, user, intent, resolved.RecoveryCodes)
 		if err != nil {
 			log.Printf("auth: issuing handoff: %v", err)
 			httpx.WriteError(w, http.StatusInternalServerError, "could not issue a token")
@@ -295,11 +315,12 @@ func (h *Handler) handleGitHubCallback(w http.ResponseWriter, r *http.Request) {
 	// No session cookie is set. The token travels in this body and nowhere
 	// else, so the client decides where it lives and when it stops being sent.
 	httpx.WriteJSON(w, http.StatusOK, tokenResponse{
-		Token:       pat.Plaintext,
-		TokenType:   "Bearer",
-		Prefix:      pat.Prefix,
-		Permissions: granted,
-		Warning:     "Copy this token now. It is stored only as a hash and cannot be shown again.",
+		Token:         pat.Plaintext,
+		TokenType:     "Bearer",
+		Prefix:        pat.Prefix,
+		Permissions:   granted,
+		RecoveryCodes: resolved.RecoveryCodes,
+		Warning:       warnNewToken(resolved.RecoveryCodes),
 	})
 }
 
@@ -446,7 +467,9 @@ const handoffTTL = time.Minute
 
 // issueHandoff mints a single-use code tied to a user, carrying the issuance
 // request through to the exchange that will mint the token.
-func (h *Handler) issueHandoff(ctx context.Context, user *models.User, intent issueIntent) (*srvauth.Secret, error) {
+// recoveryCodes are carried in the clear only when this handoff was created
+// alongside a brand new account; see the field comment on models.AuthHandoff.
+func (h *Handler) issueHandoff(ctx context.Context, user *models.User, intent issueIntent, recoveryCodes []string) (*srvauth.Secret, error) {
 	handoff, err := srvauth.NewHandoff()
 	if err != nil {
 		return nil, err
@@ -457,6 +480,7 @@ func (h *Handler) issueHandoff(ctx context.Context, user *models.User, intent is
 		CodeHash:             handoff.Hash,
 		TokenName:            intent.Name,
 		RequestedPermissions: strings.Join(intent.Permissions, ","),
+		RecoveryCodes:        strings.Join(recoveryCodes, recoveryCodeSeparator),
 		ExpiresAt:            time.Now().UTC().Add(handoffTTL),
 	}
 	if err := h.DB.WithContext(ctx).Create(&record).Error; err != nil {
@@ -537,12 +561,20 @@ func (h *Handler) handleExchange(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// Read once, then blank the column: this is the only place recovery codes
+	// exist unhashed at rest, and they have now been delivered.
+	recoveryCodes := splitRecoveryHashes(handoff.RecoveryCodes)
+	if len(recoveryCodes) > 0 {
+		h.clearHandoffRecoveryCodes(ctx, handoff.ID)
+	}
+
 	httpx.WriteJSON(w, http.StatusOK, tokenResponse{
-		Token:       pat.Plaintext,
-		TokenType:   "Bearer",
-		Prefix:      pat.Prefix,
-		Permissions: granted,
-		Warning:     "Store this token. It is kept only as a hash and cannot be retrieved again.",
+		Token:         pat.Plaintext,
+		TokenType:     "Bearer",
+		Prefix:        pat.Prefix,
+		Permissions:   granted,
+		RecoveryCodes: recoveryCodes,
+		Warning:       warnNewToken(recoveryCodes),
 	})
 }
 
@@ -639,17 +671,36 @@ func (h *Handler) accountPermissions(ctx context.Context, userID uuid.UUID) ([]s
 // The one exception to "permissions are granted only in the database" lives
 // here: FIRST_SUPERUSER_GITHUB_EMAIL. It fires only in the branch that *creates*
 // an account, so it cannot re-privilege an existing one, and it matches only a
-// verified address. It returns bootstrapped so the caller knows to hand the
-// resulting token the powers it just granted.
-func (h *Handler) resolveUser(ctx context.Context, profile *srvauth.Profile) (user *models.User, bootstrapped bool, err error) {
+// verified address.
+//
+// Account creation also mints recovery codes. Both live in the creation branch
+// and in the account's own transaction, so an account is never half-made: it
+// comes into existence with its codes, its privileges, and its identity row, or
+// not at all.
+type resolvedUser struct {
+	User         *models.User
+	Bootstrapped bool
+
+	// RecoveryCodes is non-empty only when this call created the account. The
+	// plaintexts exist here and in the response that returns them, nowhere
+	// else — the database holds only their hashes.
+	RecoveryCodes []string
+}
+
+func (h *Handler) resolveUser(ctx context.Context, profile *srvauth.Profile) (*resolvedUser, error) {
 	// Two concurrent first-time requests for the same account can race between
 	// the lookup and the insert. The loser hits the unique index, and the retry
 	// falls into the lookup path.
 	for attempt := 0; attempt < 2; attempt++ {
 		var resolved models.User
-		isFirstSuperuser := false
+		out := &resolvedUser{}
 
 		err := h.DB.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+			// Reset per attempt: a retry after a unique violation must not
+			// report codes from the attempt that lost the race.
+			out.Bootstrapped = false
+			out.RecoveryCodes = nil
+
 			var identity models.OAuthIdentity
 			err := tx.Where("provider = ? AND provider_user_id = ?",
 				srvauth.ProviderGitHub, profile.ProviderUserID).First(&identity).Error
@@ -664,7 +715,12 @@ func (h *Handler) resolveUser(ctx context.Context, profile *srvauth.Profile) (us
 			// A new account holds no attributes at all: the row exists to own
 			// tokens and carry a quota. MaxTokens comes from the column default,
 			// and the permission ceiling starts empty.
-			resolved = models.User{}
+			plaintexts, stored, err := newRecoveryCodes()
+			if err != nil {
+				return err
+			}
+
+			resolved = models.User{RecoveryCodes: stored}
 			if err := tx.Create(&resolved).Error; err != nil {
 				return err
 			}
@@ -675,6 +731,7 @@ func (h *Handler) resolveUser(ctx context.Context, profile *srvauth.Profile) (us
 			}).Error; err != nil {
 				return err
 			}
+			out.RecoveryCodes = plaintexts
 
 			// Bootstrap. Deliberately inside the creation branch and inside this
 			// transaction: the account either comes into existence already
@@ -687,21 +744,22 @@ func (h *Handler) resolveUser(ctx context.Context, profile *srvauth.Profile) (us
 			if err != nil {
 				return err
 			}
-			isFirstSuperuser = true
+			out.Bootstrapped = true
 			log.Printf("auth: bootstrapped first superuser %s with %v "+
 				"(FIRST_SUPERUSER_GITHUB_EMAIL matched a verified address)", resolved.ID, granted)
 			return nil
 		})
 
 		if err == nil {
-			return &resolved, isFirstSuperuser, nil
+			out.User = &resolved
+			return out, nil
 		}
 		if !isUniqueViolation(err) {
-			return nil, false, err
+			return nil, err
 		}
 	}
 
-	return nil, false, errors.New("could not resolve user after unique-violation retry")
+	return nil, errors.New("could not resolve user after unique-violation retry")
 }
 
 // grantWholeCatalog raises a user's ceiling to every permission that exists,

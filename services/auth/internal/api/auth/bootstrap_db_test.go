@@ -32,21 +32,21 @@ func TestBootstrapGrantsFirstSuperuser(t *testing.T) {
 		VerifiedEmails: []string{"other@example.com", bootstrapEmail},
 	}
 
-	user, bootstrapped, err := s.resolveUser(t.Context(), profile)
+	resolved, err := s.resolveUser(t.Context(), profile)
 	if err != nil {
 		t.Fatalf("resolving user: %v", err)
 	}
-	if !bootstrapped {
+	if !resolved.Bootstrapped {
 		t.Fatal("expected the bootstrap to fire for a matching verified address")
 	}
 
-	got := ceilingOf(t, s, user)
+	got := ceilingOf(t, s, resolved.User)
 	if len(got) != 2 {
 		t.Fatalf("expected the whole catalog on the ceiling, got %v", got)
 	}
 
 	// The token issued by that same request carries what was granted.
-	_, granted, err := s.issueToken(t.Context(), user.ID, issueIntent{
+	_, granted, err := s.issueToken(t.Context(), resolved.User.ID, issueIntent{
 		Name: "bootstrap", Permissions: got,
 	})
 	if err != nil {
@@ -69,14 +69,14 @@ func TestBootstrapIgnoresUnverifiedEmail(t *testing.T) {
 	// impostor's profile simply does not carry the address at all.
 	impostor := &srvauth.Profile{ProviderUserID: "500002"}
 
-	user, bootstrapped, err := s.resolveUser(t.Context(), impostor)
+	resolved, err := s.resolveUser(t.Context(), impostor)
 	if err != nil {
 		t.Fatalf("resolving user: %v", err)
 	}
-	if bootstrapped {
+	if resolved.Bootstrapped {
 		t.Fatal("an unverified address must not bootstrap a superuser")
 	}
-	if got := ceilingOf(t, s, user); len(got) != 0 {
+	if got := ceilingOf(t, s, resolved.User); len(got) != 0 {
 		t.Fatalf("expected an empty ceiling, got %v", got)
 	}
 }
@@ -93,27 +93,30 @@ func TestBootstrapFiresOnlyOnAccountCreation(t *testing.T) {
 
 	// First request: bootstrap disabled, so an ordinary account is created.
 	s.Cfg.FirstSuperuserGitHubEmail = ""
-	user, bootstrapped, err := s.resolveUser(t.Context(), profile)
+	first, err := s.resolveUser(t.Context(), profile)
 	if err != nil {
 		t.Fatalf("resolving user: %v", err)
 	}
-	if bootstrapped {
+	if first.Bootstrapped {
 		t.Fatal("bootstrap fired while unconfigured")
 	}
 
 	// Now configure it and come back with the same provider account.
 	s.Cfg.FirstSuperuserGitHubEmail = bootstrapEmail
-	again, bootstrapped, err := s.resolveUser(t.Context(), profile)
+	again, err := s.resolveUser(t.Context(), profile)
 	if err != nil {
 		t.Fatalf("resolving user again: %v", err)
 	}
-	if again.ID != user.ID {
-		t.Fatalf("expected the same account, got %s then %s", user.ID, again.ID)
+	if again.User.ID != first.User.ID {
+		t.Fatalf("expected the same account, got %s then %s", first.User.ID, again.User.ID)
 	}
-	if bootstrapped {
+	if again.Bootstrapped {
 		t.Fatal("bootstrap must fire only when the account is created")
 	}
-	if got := ceilingOf(t, s, again); len(got) != 0 {
+	if len(again.RecoveryCodes) != 0 {
+		t.Error("recovery codes must be minted only when the account is created")
+	}
+	if got := ceilingOf(t, s, again.User); len(got) != 0 {
 		t.Fatalf("an existing account must not be re-privileged, got %v", got)
 	}
 
@@ -138,14 +141,14 @@ func TestBootstrapIsInertWhenUnset(t *testing.T) {
 		VerifiedEmails: []string{bootstrapEmail},
 	}
 
-	user, bootstrapped, err := s.resolveUser(t.Context(), profile)
+	resolved, err := s.resolveUser(t.Context(), profile)
 	if err != nil {
 		t.Fatalf("resolving user: %v", err)
 	}
-	if bootstrapped {
+	if resolved.Bootstrapped {
 		t.Fatal("bootstrap fired with no address configured")
 	}
-	if got := ceilingOf(t, s, user); len(got) != 0 {
+	if got := ceilingOf(t, s, resolved.User); len(got) != 0 {
 		t.Fatalf("expected an empty ceiling, got %v", got)
 	}
 }
@@ -160,7 +163,7 @@ func TestBootstrapStoresNoEmail(t *testing.T) {
 		ProviderUserID: "500005",
 		VerifiedEmails: []string{bootstrapEmail},
 	}
-	if _, _, err := s.resolveUser(t.Context(), profile); err != nil {
+	if _, err := s.resolveUser(t.Context(), profile); err != nil {
 		t.Fatalf("resolving user: %v", err)
 	}
 
@@ -204,7 +207,7 @@ func TestBootstrapSurvivesConcurrentCreation(t *testing.T) {
 	results := make(chan error, attempts)
 	for i := 0; i < attempts; i++ {
 		go func() {
-			_, _, err := s.resolveUser(t.Context(), profile)
+			_, err := s.resolveUser(t.Context(), profile)
 			results <- err
 		}()
 	}

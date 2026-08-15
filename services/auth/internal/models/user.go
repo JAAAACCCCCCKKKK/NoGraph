@@ -19,6 +19,17 @@ type User struct {
 	// caps includes revoked tokens — see the RevokedAt comment on APIToken.
 	MaxTokens int `json:"max_tokens" gorm:"not null;default:5"`
 
+	// RecoveryCodes holds the SHA-256 hashes of this account's unused recovery
+	// codes, joined by RecoveryCodeSeparator. Hashes, never the codes: a
+	// recovery code authorizes deleting a token, so it is a credential and
+	// follows the same storage rule as APIToken.TokenHash.
+	//
+	// Never serialized — the json:"-" tag is load-bearing, exactly as it is on
+	// TokenHash. Codes are consumed as they are used, so this shrinks over the
+	// life of an account and an empty string means recovery is no longer
+	// possible.
+	RecoveryCodes string `json:"-" gorm:"not null;default:''"`
+
 	CreatedAt time.Time `json:"created_at" gorm:"not null;default:now()"`
 }
 

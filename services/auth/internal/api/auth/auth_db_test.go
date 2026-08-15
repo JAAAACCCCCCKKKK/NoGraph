@@ -20,17 +20,17 @@ func TestResolveUserIsIdempotent(t *testing.T) {
 
 	profile := &srvauth.Profile{ProviderUserID: "12345"}
 
-	first, _, err := s.resolveUser(t.Context(), profile)
+	first, err := s.resolveUser(t.Context(), profile)
 	if err != nil {
 		t.Fatalf("first login: %v", err)
 	}
-	second, _, err := s.resolveUser(t.Context(), profile)
+	second, err := s.resolveUser(t.Context(), profile)
 	if err != nil {
 		t.Fatalf("second login: %v", err)
 	}
 
-	if first.ID != second.ID {
-		t.Errorf("repeat login created a second user: %s vs %s", first.ID, second.ID)
+	if first.User.ID != second.User.ID {
+		t.Errorf("a repeat request created a second user: %s vs %s", first.User.ID, second.User.ID)
 	}
 
 	var users int64
@@ -60,7 +60,7 @@ func TestResolveUserSurvivesConcurrentFirstLogin(t *testing.T) {
 	for i := 0; i < attempts; i++ {
 		go func() {
 			defer wg.Done()
-			user, _, err := s.resolveUser(t.Context(), profile)
+			resolved, err := s.resolveUser(t.Context(), profile)
 
 			mu.Lock()
 			defer mu.Unlock()
@@ -68,7 +68,7 @@ func TestResolveUserSurvivesConcurrentFirstLogin(t *testing.T) {
 				failure = err
 				return
 			}
-			ids[user.ID.String()] = true
+			ids[resolved.User.ID.String()] = true
 		}()
 	}
 	wg.Wait()
@@ -122,7 +122,7 @@ func TestHandoffExchangeIsSingleUse(t *testing.T) {
 	handler := newRouter(s)
 	user := seedUser(t, db, 5)
 
-	handoff, err := s.issueHandoff(t.Context(), user, issueIntent{Name: "handoff token"})
+	handoff, err := s.issueHandoff(t.Context(), user, issueIntent{Name: "handoff token"}, nil)
 	if err != nil {
 		t.Fatalf("issuing handoff: %v", err)
 	}
@@ -173,7 +173,7 @@ func TestHandoffExchangeRejectsReuseAndExpiry(t *testing.T) {
 	user := seedUser(t, db, 5)
 
 	t.Run("a second exchange is rejected", func(t *testing.T) {
-		handoff, err := s.issueHandoff(t.Context(), user, issueIntent{Name: "handoff token"})
+		handoff, err := s.issueHandoff(t.Context(), user, issueIntent{Name: "handoff token"}, nil)
 		if err != nil {
 			t.Fatalf("issuing handoff: %v", err)
 		}
@@ -195,7 +195,7 @@ func TestHandoffExchangeRejectsReuseAndExpiry(t *testing.T) {
 	})
 
 	t.Run("an expired code is rejected", func(t *testing.T) {
-		handoff, err := s.issueHandoff(t.Context(), user, issueIntent{Name: "handoff token"})
+		handoff, err := s.issueHandoff(t.Context(), user, issueIntent{Name: "handoff token"}, nil)
 		if err != nil {
 			t.Fatalf("issuing handoff: %v", err)
 		}
@@ -224,7 +224,7 @@ func TestExchangeMintsTokenForTheRightUser(t *testing.T) {
 	seedUser(t, db, 5)
 	target := seedUser(t, db, 5)
 
-	handoff, err := s.issueHandoff(t.Context(), target, issueIntent{Name: "handoff token"})
+	handoff, err := s.issueHandoff(t.Context(), target, issueIntent{Name: "handoff token"}, nil)
 	if err != nil {
 		t.Fatalf("issuing handoff: %v", err)
 	}

@@ -36,6 +36,15 @@ type AuthHandoff struct {
 	// could only ever ask for something the database already permits.
 	RequestedPermissions string `json:"requested_permissions" gorm:"not null;default:''"`
 
+	// RecoveryCodes carries freshly minted codes, in the clear, from the
+	// callback that created an account to the exchange that returns them. This
+	// is the only place a recovery code exists unhashed at rest; the row lives
+	// at most handoffTTL and handleExchange blanks this the moment it reads it.
+	//
+	// Never serialized, for the same reason the codes are hashed everywhere
+	// else.
+	RecoveryCodes string `json:"-" gorm:"not null;default:''"`
+
 	ExpiresAt time.Time `json:"expires_at" gorm:"not null"`
 
 	// ConsumedAt enforces single use. It is set by a conditional UPDATE so two

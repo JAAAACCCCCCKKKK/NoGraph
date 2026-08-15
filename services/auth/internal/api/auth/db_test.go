@@ -148,8 +148,10 @@ func TestUsersTableHoldsNoPersonalData(t *testing.T) {
 		t.Fatalf("reading users columns: %v", err)
 	}
 
+	// recovery_codes is allowed because it holds SHA-256 hashes, which identify
+	// nobody. Anything added here must clear the same bar.
 	allowed := map[string]bool{
-		"id": true, "max_tokens": true, "created_at": true,
+		"id": true, "max_tokens": true, "created_at": true, "recovery_codes": true,
 	}
 	for _, column := range columns {
 		if !allowed[column] {
