@@ -8,10 +8,14 @@ account belongs to is knowable only through its linked provider identity.
 
 ## API
 
-**[API.md](API.md)** is the single source of truth for the HTTP surface — every
+**[docs/API.md](docs/API.md)** is the single source of truth for the HTTP surface — every
 endpoint, request body, response shape, and status code. It is kept honest by
 `internal/api/routes_doc_test.go`, which walks the live router and fails if a
 mounted route is missing from it.
+
+A running server serves that same file at **`/docs`** — embedded in the binary,
+so it always matches the version you are actually talking to. Browsers get a
+rendered page; `curl` gets the markdown source.
 
 In short: authentication is a bearer token and nothing else. There is no login,
 no logout, and no session — GitHub is contacted for exactly one purpose, issuing

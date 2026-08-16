@@ -13,7 +13,7 @@ import (
 // apiDocPath is the single source of truth for the HTTP surface. Nothing else
 // in the repo restates endpoint shapes, so this is the only file to keep in
 // step with the router.
-const apiDocPath = "../../API.md"
+const apiDocPath = "../../docs/API.md"
 
 // TestAPIDocDocumentsEveryRoute keeps API.md honest. A route added without a
 // matching entry, or an entry left behind after a route is renamed, fails here

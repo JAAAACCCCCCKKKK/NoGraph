@@ -103,7 +103,8 @@ hash can never leak through it.
 
 | Method & path | Auth | Purpose |
 | --- | --- | --- |
-| [`GET /`](#get--health) | — | Liveness |
+| [`GET /`](#get---health) | — | Liveness |
+| [`GET /docs`](#get-docs--this-document) | — | This document |
 | [`GET /auth/github/issue`](#get-authgithubissue--request-a-token) | — | Request a token |
 | [`GET /auth/github/callback`](#get-authgithubcallback--issuance-completes) | — | Issuance completes |
 | [`POST /auth/exchange`](#post-authexchange--trade-a-handoff-code-for-a-token) | — | Trade a handoff code |
@@ -124,6 +125,34 @@ Liveness only; deliberately does not touch the database.
 ```json
 { "status": "ok" }
 ```
+
+---
+
+### `GET /docs` — this document
+
+Serves this reference. The content is embedded in the binary at build time, so
+it matches the running version exactly and cannot be missing at runtime.
+
+The representation is negotiated on `Accept`:
+
+| `Accept` contains | Response |
+| --- | --- |
+| `text/html` | Rendered HTML page, self-contained (no external CSS, fonts, or scripts) |
+| anything else | `text/markdown; charset=utf-8` — byte-identical to `docs/API.md` |
+
+```sh
+curl http://127.0.0.1:8080/docs                      # markdown source
+curl -H 'Accept: text/html' http://127.0.0.1:8080/docs   # rendered page
+```
+
+Responses carry a content-derived `ETag` and honour `If-None-Match` with a
+**304**. `Vary: Accept` is set, so a cache in front of this cannot serve one
+representation to a client that asked for the other.
+
+| Status | Body |
+| --- | --- |
+| **200** | The document, in the negotiated form |
+| **304** | Empty, when `If-None-Match` matches |
 
 ---
 

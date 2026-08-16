@@ -7,6 +7,7 @@ import (
 	"net/http"
 
 	"github.com/JAAAACCCCCCKKKK/nograph/internal/api/auth"
+	"github.com/JAAAACCCCCCKKKK/nograph/internal/api/docs"
 	"github.com/JAAAACCCCCCKKKK/nograph/internal/api/health"
 	"github.com/JAAAACCCCCCKKKK/nograph/internal/config"
 	"github.com/go-chi/chi/v5"
@@ -36,6 +37,7 @@ func NewRouter(s *Server) http.Handler {
 	r.Use(middleware.Recoverer)
 
 	health.New().Routes(r)
+	docs.New().Routes(r)
 	auth.New(s.DB, s.Cfg).Routes(r)
 
 	return r

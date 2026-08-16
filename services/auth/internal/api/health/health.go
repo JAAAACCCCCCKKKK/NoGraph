@@ -28,5 +28,10 @@ func (h *Handler) Routes(r chi.Router) {
 
 // handleHealth is the healthcheck endpoint: GET / -> 200 {"status":"ok"}.
 func (h *Handler) handleHealth(w http.ResponseWriter, r *http.Request) {
-	httpx.WriteJSON(w, http.StatusOK, map[string]string{"status": "ok"})
+	httpx.WriteJSON(w, http.StatusOK, map[string]string{
+		"status": "ok",
+		"name":   "nograph",
+		"auth":   "/auth/{provider}/issue",
+		"doc":    "/docs",
+	})
 }
