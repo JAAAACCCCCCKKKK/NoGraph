@@ -20,18 +20,24 @@ func TestRouterMountsEveryPackage(t *testing.T) {
 		name   string
 		method string
 		path   string
-		want   int
+		// browser marks a route that only serves a top-level navigation.
+		browser bool
+		want    int
 	}{
-		{"health", http.MethodGet, "/", http.StatusOK},
-		{"public auth route", http.MethodGet, "/auth/github/issue", http.StatusTemporaryRedirect},
-		{"protected auth route", http.MethodGet, "/auth/me", http.StatusUnauthorized},
-		{"protected token route", http.MethodGet, "/auth/tokens", http.StatusUnauthorized},
-		{"unknown path", http.MethodGet, "/nope", http.StatusNotFound},
+		{"health", http.MethodGet, "/", false, http.StatusOK},
+		{"public auth route", http.MethodGet, "/auth/github/issue", true, http.StatusTemporaryRedirect},
+		{"protected auth route", http.MethodGet, "/auth/me", false, http.StatusUnauthorized},
+		{"protected token route", http.MethodGet, "/auth/tokens", false, http.StatusUnauthorized},
+		{"unknown path", http.MethodGet, "/nope", false, http.StatusNotFound},
 	}
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			req := httptest.NewRequest(tc.method, tc.path, nil)
+			if tc.browser {
+				req.Header.Set("Sec-Fetch-Dest", "document")
+				req.Header.Set("Sec-Fetch-Mode", "navigate")
+			}
 			rec := httptest.NewRecorder()
 
 			handler.ServeHTTP(rec, req)

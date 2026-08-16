@@ -22,6 +22,60 @@ func testHandler() *Handler {
 	}
 }
 
+// browserRequest builds a request that looks like a top-level navigation, which
+// is what requireBrowserNavigation demands of every provider issue endpoint.
+func browserRequest(method, path string) *http.Request {
+	req := httptest.NewRequest(method, path, nil)
+	req.Header.Set("Sec-Fetch-Dest", "document")
+	req.Header.Set("Sec-Fetch-Mode", "navigate")
+	return req
+}
+
+// TestIssueRequiresBrowserNavigation covers the guard shared by every
+// provider's issue endpoint. The flow ends in a consent page only a browser can
+// render, so a fetch/XHR or API client is turned away with an explanation
+// rather than being left with an opaque redirect.
+func TestIssueRequiresBrowserNavigation(t *testing.T) {
+	handler := newRouter(testHandler())
+
+	cases := []struct {
+		name    string
+		headers map[string]string
+	}{
+		{"no fetch metadata at all", nil},
+		{"fetch/XHR", map[string]string{"Sec-Fetch-Mode": "cors", "Sec-Fetch-Dest": "empty"}},
+		{"XHR dest only", map[string]string{"Sec-Fetch-Dest": "empty"}},
+		{"cors mode only", map[string]string{"Sec-Fetch-Mode": "cors"}},
+		{"subresource navigation", map[string]string{"Sec-Fetch-Dest": "iframe", "Sec-Fetch-Mode": "navigate"}},
+		{"document but not navigating", map[string]string{"Sec-Fetch-Dest": "document", "Sec-Fetch-Mode": "no-cors"}},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodGet, "/auth/github/issue", nil)
+			for name, value := range tc.headers {
+				req.Header.Set(name, value)
+			}
+			rec := httptest.NewRecorder()
+
+			handler.ServeHTTP(rec, req)
+
+			if rec.Code != http.StatusBadRequest {
+				t.Fatalf("expected 400, got %d (%s)", rec.Code, rec.Body.String())
+			}
+			// The guard must stop the handler, not merely write alongside it.
+			if loc := rec.Header().Get("Location"); loc != "" {
+				t.Errorf("rejected request still got a redirect to %q", loc)
+			}
+			for _, c := range rec.Result().Cookies() {
+				if c.Name == stateCookie && c.Value != "" {
+					t.Error("rejected request still set a state cookie")
+				}
+			}
+		})
+	}
+}
+
 // newRouter mounts only this package's routes, which is all these tests need.
 func newRouter(h *Handler) http.Handler {
 	r := chi.NewRouter()
@@ -32,7 +86,7 @@ func newRouter(h *Handler) http.Handler {
 func TestGitHubIssueRedirects(t *testing.T) {
 	handler := newRouter(testHandler())
 
-	req := httptest.NewRequest(http.MethodGet, "/auth/github/issue", nil)
+	req := browserRequest(http.MethodGet, "/auth/github/issue")
 	rec := httptest.NewRecorder()
 	handler.ServeHTTP(rec, req)
 

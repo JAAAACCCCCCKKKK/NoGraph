@@ -112,6 +112,10 @@ type issueIntent struct {
 // origin; base64 keeps arbitrary user text out of a header where a ';' would
 // truncate the cookie.
 func (h *Handler) handleGitHubIssue(w http.ResponseWriter, r *http.Request) {
+	if !requireBrowserNavigation(w, r) {
+		return
+	}
+
 	name := strings.TrimSpace(r.URL.Query().Get("name"))
 	if name == "" {
 		name = defaultTokenName
@@ -147,6 +151,32 @@ func (h *Handler) handleGitHubIssue(w http.ResponseWriter, r *http.Request) {
 	})
 
 	http.Redirect(w, r, h.github().AuthCodeURL(state), http.StatusTemporaryRedirect)
+}
+
+// requireBrowserNavigation rejects anything that is not a top-level browser
+// navigation, reporting whether the caller may proceed. Every provider's issue
+// endpoint should call it first.
+//
+// This is a usability guard, not a security control. The headers are
+// unforgeable from page JavaScript but trivially set by any non-browser client,
+// so nothing downstream may rely on it: CSRF protection remains the state
+// cookie compared in the callback.
+func requireBrowserNavigation(w http.ResponseWriter, r *http.Request) bool {
+	dest := r.Header.Get("Sec-Fetch-Dest")
+	mode := r.Header.Get("Sec-Fetch-Mode")
+
+	if mode == "cors" || dest == "empty" {
+		httpx.WriteError(w, http.StatusBadRequest,
+			"This endpoint starts an OAuth redirect flow and cannot be called via fetch/XHR.")
+		return false
+	}
+	if dest != "document" || mode != "navigate" {
+		httpx.WriteError(w, http.StatusBadRequest,
+			"Open this URL in a browser. The flow redirects to the provider's consent page, which an API client cannot render.")
+		return false
+	}
+
+	return true
 }
 
 // splitPermissions parses the comma-separated ?permissions= list. Unknown names
@@ -211,6 +241,7 @@ func warnNewToken(recoveryCodes []string) string {
 		warning += " Save the recovery codes somewhere separate: they are the only way back" +
 			" into this account if you lose every token, and they are shown exactly once."
 	}
+	warning += "Do not call /issue again unless you REALLY want a new token"
 	return warning
 }
 

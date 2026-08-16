@@ -215,5 +215,5 @@ func touch(db *gorm.DB, record *models.APIToken) {
 // WriteUnauthorized emits the single, opaque 401 used for every rejection.
 func WriteUnauthorized(w http.ResponseWriter) {
 	w.Header().Set("WWW-Authenticate", `Bearer realm="nograph"`)
-	httpx.WriteError(w, http.StatusUnauthorized, "a valid API token is required")
+	httpx.WriteError(w, http.StatusUnauthorized, "a valid API token is required, call 'GET /auth/{provider}/issue' via browser to mint one")
 }

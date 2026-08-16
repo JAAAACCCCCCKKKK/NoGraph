@@ -133,6 +133,14 @@ Public. **This is the only way a token is ever created** — there is no
 authenticated "create another token" endpoint, so holding a token is never
 sufficient to mint one. Redirects the browser to GitHub.
 
+**Must be opened as a top-level browser navigation.** The response is a redirect
+to a consent page only a browser can render, so a `fetch`/XHR call or an API
+client is refused with a 400 explaining why, rather than being left with an
+opaque redirect or a CORS error. The check is on fetch metadata — it needs
+`Sec-Fetch-Mode: navigate` with `Sec-Fetch-Dest: document`, and a request
+sending no fetch metadata at all is refused too. It is a usability guard, not a
+security control: CSRF protection is the state cookie verified at the callback.
+
 | Query param | Required | Notes |
 | --- | --- | --- |
 | `name` | no | Token label, ≤255 chars. Defaults to `"API token"`. |
@@ -144,7 +152,7 @@ neither leaves this origin.
 | Status | Body |
 | --- | --- |
 | **307** | Redirect to `github.com/login/oauth/authorize`. |
-| **400** | `name is too long` |
+| **400** | `name is too long` · `This endpoint starts an OAuth redirect flow and cannot be called via fetch/XHR.` · `Open this URL in a browser. The flow redirects to the provider's consent page, which an API client cannot render.` |
 | **500** | `could not start token issuance` |
 
 ---
