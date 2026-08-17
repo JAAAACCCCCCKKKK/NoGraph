@@ -19,7 +19,7 @@ func dbServer(t *testing.T) (*Handler, *gorm.DB) {
 	t.Helper()
 
 	db := testdb.New(t)
-	s := testHandler()
+	s := testHandler(t)
 	s.DB = db
 	return s, db
 }

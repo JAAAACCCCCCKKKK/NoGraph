@@ -21,8 +21,9 @@ import (
 type Server struct {
 	DB  *gorm.DB
 	Cfg *config.Config
-	// Redis backs rate-limit state when set (see internal/config's
-	// RedisURL); nil falls back to per-process in-memory limiting.
+	// Redis backs rate-limit and auth-cache state (see internal/config's
+	// RedisURL, which is required). Must be non-nil: neither has an
+	// in-process fallback.
 	Redis redis.Cmdable
 }
 

@@ -7,11 +7,23 @@ import (
 	"testing"
 
 	"github.com/JAAAACCCCCCKKKK/nograph/internal/config"
+	"github.com/alicebob/miniredis/v2"
+	"github.com/redis/go-redis/v9"
 )
 
 const spaOrigin = "http://127.0.0.1:5173"
 
-func testServer() *Server {
+// testRedis spins up an in-memory Redis stand-in for tests, since the router
+// mounts a global rate limiter that requires a live Redis client.
+func testRedis(t *testing.T) redis.Cmdable {
+	t.Helper()
+	mr := miniredis.RunT(t)
+	client := redis.NewClient(&redis.Options{Addr: mr.Addr()})
+	t.Cleanup(func() { _ = client.Close() })
+	return client
+}
+
+func testServer(t *testing.T) *Server {
 	return &Server{
 		Cfg: &config.Config{
 			AppEnv:             "test",
@@ -19,17 +31,18 @@ func testServer() *Server {
 			GitHubClientSecret: "test-client-secret",
 			PublicBaseURL:      "http://127.0.0.1:8080",
 		},
+		Redis: testRedis(t),
 	}
 }
 
-func corsServer() *Server {
-	s := testServer()
+func corsServer(t *testing.T) *Server {
+	s := testServer(t)
 	s.Cfg.CORSAllowedOrigins = []string{spaOrigin}
 	return s
 }
 
 func TestCORSAllowsConfiguredOrigin(t *testing.T) {
-	handler := NewRouter(corsServer())
+	handler := NewRouter(corsServer(t))
 
 	req := httptest.NewRequest(http.MethodGet, "/", nil)
 	req.Header.Set("Origin", spaOrigin)
@@ -51,7 +64,7 @@ func TestCORSAllowsConfiguredOrigin(t *testing.T) {
 // with a header, not a cookie. Turning credentials on would let a hostile page
 // ride a logged-in user's cookies.
 func TestCORSNeverAllowsCredentials(t *testing.T) {
-	handler := NewRouter(corsServer())
+	handler := NewRouter(corsServer(t))
 
 	req := httptest.NewRequest(http.MethodGet, "/", nil)
 	req.Header.Set("Origin", spaOrigin)
@@ -64,7 +77,7 @@ func TestCORSNeverAllowsCredentials(t *testing.T) {
 }
 
 func TestCORSRejectsUnknownOrigins(t *testing.T) {
-	handler := NewRouter(corsServer())
+	handler := NewRouter(corsServer(t))
 
 	// Origins that a prefix or suffix match would wrongly admit.
 	hostile := []string{
@@ -90,7 +103,7 @@ func TestCORSRejectsUnknownOrigins(t *testing.T) {
 }
 
 func TestCORSPreflightShortCircuits(t *testing.T) {
-	handler := NewRouter(corsServer())
+	handler := NewRouter(corsServer(t))
 
 	req := httptest.NewRequest(http.MethodOptions, "/auth/exchange", nil)
 	req.Header.Set("Origin", spaOrigin)
@@ -109,7 +122,10 @@ func TestCORSPreflightShortCircuits(t *testing.T) {
 // TestCORSDisabledByDefault: with no configured origins, no CORS headers are
 // emitted at all.
 func TestCORSDisabledByDefault(t *testing.T) {
-	handler := NewRouter(&Server{Cfg: &config.Config{PublicBaseURL: "http://127.0.0.1:8080"}})
+	handler := NewRouter(&Server{
+		Cfg:   &config.Config{PublicBaseURL: "http://127.0.0.1:8080"},
+		Redis: testRedis(t),
+	})
 
 	req := httptest.NewRequest(http.MethodGet, "/", nil)
 	req.Header.Set("Origin", spaOrigin)

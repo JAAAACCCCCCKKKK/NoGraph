@@ -44,34 +44,27 @@ func run() error {
 	}()
 	log.Println("connected to database")
 
-	// redisCmd stays a nil interface (not a nil *redis.Client boxed in an
-	// interface, which would be non-nil and break ratelimit's Redis-set
-	// check) unless REDIS_URL is configured.
-	var redisCmd redis.Cmdable
-	if cfg.RedisURL != "" {
-		opts, err := redis.ParseURL(cfg.RedisURL)
-		if err != nil {
-			return fmt.Errorf("parsing REDIS_URL: %w", err)
-		}
-		redisClient := redis.NewClient(opts)
-		if err := redisClient.Ping(ctx).Err(); err != nil {
-			return fmt.Errorf("connecting to redis: %w", err)
-		}
-		if err := requireMinRedisVersion(ctx, redisClient, 5); err != nil {
-			return err
-		}
-		defer func() {
-			if err := redisClient.Close(); err != nil {
-				log.Printf("closing redis client: %v", err)
-			}
-		}()
-		redisCmd = redisClient
-		log.Println("connected to redis; rate limiting is shared across replicas")
-	} else {
-		log.Println("REDIS_URL not set; rate limiting is per-process in-memory")
+	// REDIS_URL is required (see internal/config), so this always connects -
+	// there is no in-process fallback for rate limiting or the auth cache.
+	opts, err := redis.ParseURL(cfg.RedisURL)
+	if err != nil {
+		return fmt.Errorf("parsing REDIS_URL: %w", err)
 	}
+	redisClient := redis.NewClient(opts)
+	if err := redisClient.Ping(ctx).Err(); err != nil {
+		return fmt.Errorf("connecting to redis: %w", err)
+	}
+	if err := requireMinRedisVersion(ctx, redisClient, 5); err != nil {
+		return err
+	}
+	defer func() {
+		if err := redisClient.Close(); err != nil {
+			log.Printf("closing redis client: %v", err)
+		}
+	}()
+	log.Println("connected to redis")
 
-	srv := &api.Server{DB: gormDB, Cfg: cfg, Redis: redisCmd}
+	srv := &api.Server{DB: gormDB, Cfg: cfg, Redis: redisClient}
 	handler := api.NewRouter(srv)
 
 	httpServer := &http.Server{

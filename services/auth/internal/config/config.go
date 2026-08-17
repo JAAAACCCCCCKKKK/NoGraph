@@ -54,17 +54,17 @@ type Config struct {
 	// before being throttled. Optional; defaults to 20 if unset or unparsable.
 	RateLimitBurst int
 
-	// RedisURL, if set, points the rate limiter at a Redis instance so its
-	// state is shared across replicas instead of held in process memory. A
-	// standard redis:// or rediss:// URL, e.g. "redis://localhost:6379/0".
-	// Empty keeps the in-memory rate limiter.
+	// RedisURL points the rate limiter and the auth cache at a Redis
+	// instance so their state is shared across replicas. A standard
+	// redis:// or rediss:// URL, e.g. "redis://localhost:6379/0". Required:
+	// this service has no in-process fallback for either.
 	RedisURL string
 
 	// AuthCacheTTL bounds how long RequireAuth trusts a cached token lookup
 	// (see internal/api/authcache) before re-verifying it against the
-	// database. Only takes effect when RedisURL is set. Optional; defaults
-	// to 60 seconds if unset or unparsable. Revocation does not wait on this
-	// - it is applied to the cache immediately, regardless of TTL.
+	// database. Optional; defaults to 60 seconds if unset or unparsable.
+	// Revocation does not wait on this - it is applied to the cache
+	// immediately, regardless of TTL.
 	AuthCacheTTL time.Duration
 }
 
@@ -100,6 +100,7 @@ func Load() (*Config, error) {
 		"DATABASE_URL":         cfg.DatabaseURL,
 		"GITHUB_CLIENT_ID":     cfg.GitHubClientID,
 		"GITHUB_CLIENT_SECRET": cfg.GitHubClientSecret,
+		"REDIS_URL":            cfg.RedisURL,
 	}
 	for name, val := range required {
 		if val == "" {

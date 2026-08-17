@@ -29,12 +29,15 @@ func TestAPIDocDocumentsEveryRoute(t *testing.T) {
 	}
 	doc := string(raw)
 
-	router := NewRouter(&Server{Cfg: &config.Config{
-		AppEnv:             "test",
-		GitHubClientID:     "id",
-		GitHubClientSecret: "secret",
-		PublicBaseURL:      "http://127.0.0.1:8080",
-	}})
+	router := NewRouter(&Server{
+		Cfg: &config.Config{
+			AppEnv:             "test",
+			GitHubClientID:     "id",
+			GitHubClientSecret: "secret",
+			PublicBaseURL:      "http://127.0.0.1:8080",
+		},
+		Redis: testRedis(t),
+	})
 
 	mounted := map[string]bool{}
 	err = chi.Walk(router.(chi.Routes),

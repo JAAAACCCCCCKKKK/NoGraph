@@ -6,10 +6,26 @@ import (
 	"testing"
 	"time"
 
+	"github.com/alicebob/miniredis/v2"
 	"github.com/go-chi/chi/v5"
+	"github.com/redis/go-redis/v9"
 )
 
-func limitedRouter(cfg Config) http.Handler {
+// testRedis spins up an in-memory Redis stand-in for tests, since Config.Redis
+// is required and there is no in-process store to fall back to.
+func testRedis(t *testing.T) redis.Cmdable {
+	t.Helper()
+	mr := miniredis.RunT(t)
+	client := redis.NewClient(&redis.Options{Addr: mr.Addr()})
+	t.Cleanup(func() { _ = client.Close() })
+	return client
+}
+
+func limitedRouter(t *testing.T, cfg Config) http.Handler {
+	t.Helper()
+	if cfg.Redis == nil {
+		cfg.Redis = testRedis(t)
+	}
 	r := chi.NewRouter()
 	r.Use(Limit(cfg))
 	r.Get("/ping", func(w http.ResponseWriter, r *http.Request) {
@@ -19,7 +35,7 @@ func limitedRouter(cfg Config) http.Handler {
 }
 
 func TestLimitAllowsUpToBurstThenRejects(t *testing.T) {
-	handler := limitedRouter(Config{RequestsPerSecond: 1, Burst: 3})
+	handler := limitedRouter(t, Config{RequestsPerSecond: 1, Burst: 3})
 
 	for i := 0; i < 3; i++ {
 		req := httptest.NewRequest(http.MethodGet, "/ping", nil)
@@ -43,7 +59,7 @@ func TestLimitAllowsUpToBurstThenRejects(t *testing.T) {
 }
 
 func TestLimitKeysByIPIndependently(t *testing.T) {
-	handler := limitedRouter(Config{RequestsPerSecond: 1, Burst: 1})
+	handler := limitedRouter(t, Config{RequestsPerSecond: 1, Burst: 1})
 
 	for _, addr := range []string{"10.0.0.1:1", "10.0.0.2:1"} {
 		req := httptest.NewRequest(http.MethodGet, "/ping", nil)
@@ -65,21 +81,5 @@ func TestWriteRateLimitedSetsRetryAfter(t *testing.T) {
 	}
 	if got := rec.Header().Get("Retry-After"); got != "3" {
 		t.Errorf("expected Retry-After rounded up to 3, got %q", got)
-	}
-}
-
-func TestStoreSweepEvictsIdleKeys(t *testing.T) {
-	s := newMemoryStore(Config{RequestsPerSecond: 1, Burst: 1, IdleTTL: time.Minute})
-	s.allow("stale")
-	s.entries["stale"].lastSeen = time.Now().Add(-2 * time.Minute)
-	s.allow("fresh")
-
-	s.sweep(time.Now())
-
-	if _, ok := s.entries["stale"]; ok {
-		t.Error("expected stale key to be evicted")
-	}
-	if _, ok := s.entries["fresh"]; !ok {
-		t.Error("expected fresh key to survive sweep")
 	}
 }

@@ -14,11 +14,11 @@ import (
 // there.
 const keyPrefix = "ratelimit:"
 
-// tokenBucketScript implements the same continuous token-bucket algorithm as
-// memoryStore, but atomically inside Redis so concurrent requests for the
-// same key across every replica see one consistent bucket. It reads the
-// bucket's state, refills it for elapsed time, and (if a token is available)
-// debits one, all in a single round trip - no separate GET/SET race window.
+// tokenBucketScript implements a continuous token-bucket algorithm
+// atomically inside Redis so concurrent requests for the same key across
+// every replica see one consistent bucket. It reads the bucket's state,
+// refills it for elapsed time, and (if a token is available) debits one, all
+// in a single round trip - no separate GET/SET race window.
 //
 // KEYS[1] = bucket key
 // ARGV[1] = requests per second (rate)
@@ -64,11 +64,10 @@ redis.call('EXPIRE', key, ttl)
 return {allowed, tostring(retry_after)}
 `)
 
-// redisStore is the shared-state counterpart to memoryStore: it keeps bucket
-// state in Redis (via tokenBucketScript) instead of an in-process map, so a
-// key's budget is enforced consistently across every replica of this
-// service. Eviction of idle keys is handled by Redis's own key TTL rather
-// than a sweep goroutine.
+// redisStore keeps bucket state in Redis (via tokenBucketScript), so a key's
+// budget is enforced consistently across every replica of this service.
+// Eviction of idle keys is handled by Redis's own key TTL rather than a
+// sweep goroutine.
 type redisStore struct {
 	client redis.Cmdable
 	cfg    Config

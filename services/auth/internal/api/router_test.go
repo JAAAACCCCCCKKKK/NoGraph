@@ -14,7 +14,7 @@ import (
 // it does not swallow sibling prefixes, and that the auth routes it sits beside
 // stay reachable.
 func TestRouterMountsEveryPackage(t *testing.T) {
-	handler := NewRouter(testServer())
+	handler := NewRouter(testServer(t))
 
 	cases := []struct {
 		name   string

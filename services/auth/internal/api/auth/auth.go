@@ -42,11 +42,9 @@ const (
 type Handler struct {
 	DB    *gorm.DB
 	Cfg   *config.Config
-	Redis redis.Cmdable // nil falls back to in-memory rate limiting
+	Redis redis.Cmdable // required: no in-process fallback for rate limiting
 
-	// AuthCache caches RequireAuth's token lookups. Built from Redis in New,
-	// so it is nil exactly when Redis is - a no-op cache in that case, never
-	// a nil-pointer hazard (see package authcache).
+	// AuthCache caches RequireAuth's token lookups, built from Redis in New.
 	AuthCache *authcache.Cache
 }
 

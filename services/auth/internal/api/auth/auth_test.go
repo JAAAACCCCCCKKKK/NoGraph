@@ -8,10 +8,22 @@ import (
 	"testing"
 
 	"github.com/JAAAACCCCCCKKKK/nograph/internal/config"
+	"github.com/alicebob/miniredis/v2"
 	"github.com/go-chi/chi/v5"
+	"github.com/redis/go-redis/v9"
 )
 
-func testHandler() *Handler {
+// testRedis spins up an in-memory Redis stand-in for tests, since Routes
+// mounts a rate limiter that requires a live Redis client.
+func testRedis(t *testing.T) redis.Cmdable {
+	t.Helper()
+	mr := miniredis.RunT(t)
+	client := redis.NewClient(&redis.Options{Addr: mr.Addr()})
+	t.Cleanup(func() { _ = client.Close() })
+	return client
+}
+
+func testHandler(t *testing.T) *Handler {
 	return &Handler{
 		Cfg: &config.Config{
 			AppEnv:             "test",
@@ -19,6 +31,7 @@ func testHandler() *Handler {
 			GitHubClientSecret: "test-client-secret",
 			PublicBaseURL:      "http://127.0.0.1:8080",
 		},
+		Redis: testRedis(t),
 	}
 }
 
@@ -36,7 +49,7 @@ func browserRequest(method, path string) *http.Request {
 // render, so a fetch/XHR or API client is turned away with an explanation
 // rather than being left with an opaque redirect.
 func TestIssueRequiresBrowserNavigation(t *testing.T) {
-	handler := newRouter(testHandler())
+	handler := newRouter(testHandler(t))
 
 	cases := []struct {
 		name    string
@@ -84,7 +97,7 @@ func newRouter(h *Handler) http.Handler {
 }
 
 func TestGitHubIssueRedirects(t *testing.T) {
-	handler := newRouter(testHandler())
+	handler := newRouter(testHandler(t))
 
 	req := browserRequest(http.MethodGet, "/auth/github/issue")
 	rec := httptest.NewRecorder()
@@ -147,7 +160,7 @@ func TestGitHubIssueRedirects(t *testing.T) {
 }
 
 func TestGitHubCallbackRejectsBadState(t *testing.T) {
-	handler := newRouter(testHandler())
+	handler := newRouter(testHandler(t))
 
 	cases := []struct {
 		name   string
@@ -178,7 +191,7 @@ func TestGitHubCallbackRejectsBadState(t *testing.T) {
 // database query. A nil DB proves it: if one of these reached the lookup, the
 // test would panic rather than pass.
 func TestExchangeRejectsMalformedCodes(t *testing.T) {
-	handler := newRouter(testHandler())
+	handler := newRouter(testHandler(t))
 
 	cases := map[string]string{
 		"empty body":        ``,
@@ -208,7 +221,7 @@ func TestExchangeRejectsMalformedCodes(t *testing.T) {
 // TestExchangeIsPublic: the SPA has no token yet when it calls this, so the
 // endpoint must not sit behind RequireAuth.
 func TestExchangeIsPublic(t *testing.T) {
-	handler := newRouter(testHandler())
+	handler := newRouter(testHandler(t))
 
 	req := httptest.NewRequest(http.MethodPost, "/auth/exchange",
 		strings.NewReader(`{"handoff":"ngp_wrong-kind"}`))
@@ -227,7 +240,7 @@ func TestExchangeIsPublic(t *testing.T) {
 // TestProtectedRoutesAreRegistered pins which /auth endpoints require a token.
 // Adding a route to the protected group without a test is easy to miss.
 func TestProtectedRoutesAreRegistered(t *testing.T) {
-	handler := newRouter(testHandler())
+	handler := newRouter(testHandler(t))
 
 	cases := []struct {
 		method string

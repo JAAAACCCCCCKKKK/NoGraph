@@ -4,11 +4,11 @@
 // middleware, so it can be mounted globally in router.go or nested inside a
 // specific route group for a different budget.
 //
-// Limits are held in memory, per process, by default - which means they
-// reset on restart and are NOT shared across replicas. Setting Config.Redis
-// switches to a Redis-backed store instead (see redis_store.go), so the
-// budget is enforced consistently across every replica; the Config/Limit
-// surface is unchanged either way.
+// State always lives in Redis (see redis_store.go), so the budget is
+// enforced consistently across every replica of this service. Redis is a
+// hard dependency of this package - there is no in-process fallback - so
+// Config.Redis must be set; see internal/config's RedisURL, which is a
+// required variable for exactly this reason.
 package ratelimit
 
 import (
@@ -23,8 +23,9 @@ import (
 	"github.com/redis/go-redis/v9"
 )
 
-// store is the bucket backend a Limit middleware draws on. memoryStore
-// (default) and redisStore are the two implementations.
+// store is the bucket backend a Limit middleware draws on. redisStore is the
+// only implementation; the interface exists to keep Limit's wiring separate
+// from redisStore's Redis-specific details.
 type store interface {
 	// allow reports whether the request for key may proceed, and if not, how
 	// long the caller should wait before retrying.
@@ -40,12 +41,12 @@ type Config struct {
 	Burst int
 	// IdleTTL is how long a key's limiter is kept after its last request
 	// before being evicted, bounding memory from many distinct IPs/users.
-	// Zero uses a 10-minute default. With Redis it becomes that key's TTL.
+	// Zero uses a 10-minute default. Becomes that key's Redis TTL.
 	IdleTTL time.Duration
 
-	// Redis, if set, backs this Limit's state with Redis instead of an
-	// in-process map, so the budget is shared across every replica of this
-	// service. Nil (the default) keeps state in process memory.
+	// Redis backs this Limit's state, so the budget is shared across every
+	// replica of this service. Required: Limit panics if it is nil, since
+	// this package has no in-process fallback to fall back to.
 	Redis redis.Cmdable
 }
 
@@ -69,21 +70,16 @@ func (c Config) withDefaults() Config {
 // independent bucket of state; call it once per desired budget (e.g. once
 // globally in router.go, optionally again inside a stricter route group).
 //
-// With cfg.Redis unset, that state is an in-process map plus a background
-// sweep goroutine for the life of the process. With cfg.Redis set, state
-// lives in Redis instead and is shared by every replica using the same
-// client/keyspace.
+// State lives in Redis, shared by every replica using the same
+// client/keyspace. Limit panics if cfg.Redis is nil - a missing Redis client
+// is a wiring/config bug, not a condition to silently degrade from.
 func Limit(cfg Config) func(http.Handler) http.Handler {
 	cfg = cfg.withDefaults()
 
-	var st store
-	if cfg.Redis != nil {
-		st = newRedisStore(cfg.Redis, cfg)
-	} else {
-		ms := newMemoryStore(cfg)
-		go ms.sweepLoop(sweepInterval(cfg))
-		st = ms
+	if cfg.Redis == nil {
+		panic("ratelimit: Config.Redis is required; there is no in-process fallback")
 	}
+	st := newRedisStore(cfg.Redis, cfg)
 
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
