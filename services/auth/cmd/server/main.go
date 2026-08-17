@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"errors"
+	"fmt"
 	"log"
 	"net/http"
 	"os"
@@ -13,6 +14,7 @@ import (
 	"github.com/JAAAACCCCCCKKKK/nograph/internal/api"
 	"github.com/JAAAACCCCCCKKKK/nograph/internal/config"
 	"github.com/JAAAACCCCCCKKKK/nograph/internal/db"
+	"github.com/redis/go-redis/v9"
 )
 
 func main() {
@@ -41,7 +43,31 @@ func run() error {
 	}()
 	log.Println("connected to database")
 
-	srv := &api.Server{DB: gormDB, Cfg: cfg}
+	// redisCmd stays a nil interface (not a nil *redis.Client boxed in an
+	// interface, which would be non-nil and break ratelimit's Redis-set
+	// check) unless REDIS_URL is configured.
+	var redisCmd redis.Cmdable
+	if cfg.RedisURL != "" {
+		opts, err := redis.ParseURL(cfg.RedisURL)
+		if err != nil {
+			return fmt.Errorf("parsing REDIS_URL: %w", err)
+		}
+		redisClient := redis.NewClient(opts)
+		if err := redisClient.Ping(ctx).Err(); err != nil {
+			return fmt.Errorf("connecting to redis: %w", err)
+		}
+		defer func() {
+			if err := redisClient.Close(); err != nil {
+				log.Printf("closing redis client: %v", err)
+			}
+		}()
+		redisCmd = redisClient
+		log.Println("connected to redis; rate limiting is shared across replicas")
+	} else {
+		log.Println("REDIS_URL not set; rate limiting is per-process in-memory")
+	}
+
+	srv := &api.Server{DB: gormDB, Cfg: cfg, Redis: redisCmd}
 	handler := api.NewRouter(srv)
 
 	httpServer := &http.Server{

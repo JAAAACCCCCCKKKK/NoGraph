@@ -69,7 +69,7 @@ func TestWriteRateLimitedSetsRetryAfter(t *testing.T) {
 }
 
 func TestStoreSweepEvictsIdleKeys(t *testing.T) {
-	s := newStore(Config{RequestsPerSecond: 1, Burst: 1, IdleTTL: time.Minute})
+	s := newMemoryStore(Config{RequestsPerSecond: 1, Burst: 1, IdleTTL: time.Minute})
 	s.allow("stale")
 	s.entries["stale"].lastSeen = time.Now().Add(-2 * time.Minute)
 	s.allow("fresh")

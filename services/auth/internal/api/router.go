@@ -13,6 +13,7 @@ import (
 	"github.com/JAAAACCCCCCKKKK/nograph/internal/config"
 	"github.com/go-chi/chi/v5"
 	"github.com/go-chi/chi/v5/middleware"
+	"github.com/redis/go-redis/v9"
 	"gorm.io/gorm"
 )
 
@@ -20,6 +21,9 @@ import (
 type Server struct {
 	DB  *gorm.DB
 	Cfg *config.Config
+	// Redis backs rate-limit state when set (see internal/config's
+	// RedisURL); nil falls back to per-process in-memory limiting.
+	Redis redis.Cmdable
 }
 
 // NewRouter builds the application router and mounts every feature package.
@@ -39,11 +43,12 @@ func NewRouter(s *Server) http.Handler {
 	r.Use(ratelimit.Limit(ratelimit.Config{
 		RequestsPerSecond: s.Cfg.RateLimitRPS,
 		Burst:             s.Cfg.RateLimitBurst,
+		Redis:             s.Redis,
 	}))
 
 	health.New().Routes(r)
 	docs.New().Routes(r)
-	auth.New(s.DB, s.Cfg).Routes(r)
+	auth.New(s.DB, s.Cfg, s.Redis).Routes(r)
 
 	return r
 }

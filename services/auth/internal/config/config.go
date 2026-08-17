@@ -52,6 +52,12 @@ type Config struct {
 	// RateLimitBurst is the number of requests a key may make instantaneously
 	// before being throttled. Optional; defaults to 20 if unset or unparsable.
 	RateLimitBurst int
+
+	// RedisURL, if set, points the rate limiter at a Redis instance so its
+	// state is shared across replicas instead of held in process memory. A
+	// standard redis:// or rediss:// URL, e.g. "redis://localhost:6379/0".
+	// Empty keeps the in-memory rate limiter.
+	RedisURL string
 }
 
 // Load reads variables from a .env file (if present) and the process
@@ -77,6 +83,7 @@ func Load() (*Config, error) {
 
 		RateLimitRPS:   getenvFloatDefault("RATE_LIMIT_RPS", 5),
 		RateLimitBurst: getenvIntDefault("RATE_LIMIT_BURST", 20),
+		RedisURL:       os.Getenv("REDIS_URL"),
 	}
 
 	required := map[string]string{

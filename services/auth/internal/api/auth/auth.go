@@ -25,6 +25,7 @@ import (
 	srvauth "github.com/JAAAACCCCCCKKKK/nograph/internal/srv/auth"
 	"github.com/go-chi/chi/v5"
 	"github.com/google/uuid"
+	"github.com/redis/go-redis/v9"
 	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
 )
@@ -38,13 +39,14 @@ const (
 
 // Handler serves the /auth routes.
 type Handler struct {
-	DB  *gorm.DB
-	Cfg *config.Config
+	DB    *gorm.DB
+	Cfg   *config.Config
+	Redis redis.Cmdable // nil falls back to in-memory rate limiting
 }
 
 // New builds the handler from the dependencies it needs.
-func New(db *gorm.DB, cfg *config.Config) *Handler {
-	return &Handler{DB: db, Cfg: cfg}
+func New(db *gorm.DB, cfg *config.Config, redisClient redis.Cmdable) *Handler {
+	return &Handler{DB: db, Cfg: cfg, Redis: redisClient}
 }
 
 // Routes mounts the authentication sub-router.
@@ -74,7 +76,7 @@ func (h *Handler) Routes(r chi.Router) {
 			// rather than IP, so several accounts behind the same NAT/proxy
 			// don't compete for one shared bucket. This is on top of the
 			// global IP-based limiter in router.go, not instead of it.
-			r.Use(ratelimit.Limit(ratelimit.Config{RequestsPerSecond: 20, Burst: 50}))
+			r.Use(ratelimit.Limit(ratelimit.Config{RequestsPerSecond: 20, Burst: 50, Redis: h.Redis}))
 			r.Get("/me", h.handleMe)
 			// Token management sub-router (see tokens.go)
 			h.tokenRoutes(r)

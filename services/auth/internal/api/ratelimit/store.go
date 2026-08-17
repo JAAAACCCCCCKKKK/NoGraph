@@ -14,17 +14,19 @@ type entry struct {
 	lastSeen time.Time
 }
 
-// store holds one token-bucket limiter per key. It is safe for concurrent
-// use; every request path takes the same mutex briefly.
-type store struct {
+// memoryStore holds one token-bucket limiter per key, in process memory. It
+// is safe for concurrent use; every request path takes the same mutex
+// briefly. It implements store; see redisStore for the shared-state variant
+// used when Config.Redis is set.
+type memoryStore struct {
 	mu      sync.Mutex
 	entries map[string]*entry
 	cfg     Config
 	now     func() time.Time // overridable in tests
 }
 
-func newStore(cfg Config) *store {
-	return &store{
+func newMemoryStore(cfg Config) *memoryStore {
+	return &memoryStore{
 		entries: make(map[string]*entry),
 		cfg:     cfg,
 		now:     time.Now,
@@ -35,7 +37,7 @@ func newStore(cfg Config) *store {
 // the returned duration is how long the caller should wait before retrying,
 // computed from the limiter's own reservation so it reflects the real time
 // to the next available token rather than a rough estimate.
-func (s *store) allow(key string) (bool, time.Duration) {
+func (s *memoryStore) allow(key string) (bool, time.Duration) {
 	s.mu.Lock()
 	e, ok := s.entries[key]
 	if !ok {
@@ -64,7 +66,7 @@ func (s *store) allow(key string) (bool, time.Duration) {
 
 // sweep evicts keys idle for longer than cfg.IdleTTL, bounding memory growth
 // from many distinct IPs/users over the process's lifetime.
-func (s *store) sweep(now time.Time) {
+func (s *memoryStore) sweep(now time.Time) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	for key, e := range s.entries {
@@ -78,7 +80,7 @@ func (s *store) sweep(now time.Time) {
 // Limit(...) call, for the process's lifetime - acceptable since Limit is
 // meant to be called a small, fixed number of times at startup (router.go),
 // not per-request.
-func (s *store) sweepLoop(interval time.Duration) {
+func (s *memoryStore) sweepLoop(interval time.Duration) {
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
 	for now := range ticker.C {
