@@ -9,6 +9,7 @@ import (
 	"github.com/JAAAACCCCCCKKKK/nograph/internal/api/auth"
 	"github.com/JAAAACCCCCCKKKK/nograph/internal/api/docs"
 	"github.com/JAAAACCCCCCKKKK/nograph/internal/api/health"
+	"github.com/JAAAACCCCCCKKKK/nograph/internal/api/ratelimit"
 	"github.com/JAAAACCCCCCKKKK/nograph/internal/config"
 	"github.com/go-chi/chi/v5"
 	"github.com/go-chi/chi/v5/middleware"
@@ -35,6 +36,10 @@ func NewRouter(s *Server) http.Handler {
 	r.Use(s.cors)
 	r.Use(middleware.Logger)
 	r.Use(middleware.Recoverer)
+	r.Use(ratelimit.Limit(ratelimit.Config{
+		RequestsPerSecond: s.Cfg.RateLimitRPS,
+		Burst:             s.Cfg.RateLimitBurst,
+	}))
 
 	health.New().Routes(r)
 	docs.New().Routes(r)

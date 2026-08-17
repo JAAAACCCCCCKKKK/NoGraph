@@ -19,6 +19,7 @@ import (
 
 	"github.com/JAAAACCCCCCKKKK/nograph/internal/api/authz"
 	"github.com/JAAAACCCCCCKKKK/nograph/internal/api/httpx"
+	"github.com/JAAAACCCCCCKKKK/nograph/internal/api/ratelimit"
 	"github.com/JAAAACCCCCCKKKK/nograph/internal/config"
 	"github.com/JAAAACCCCCCKKKK/nograph/internal/models"
 	srvauth "github.com/JAAAACCCCCCKKKK/nograph/internal/srv/auth"
@@ -69,6 +70,11 @@ func (h *Handler) Routes(r chi.Router) {
 		// Protected: listing or deleting a token requires holding one.
 		r.Group(func(r chi.Router) {
 			r.Use(authz.RequireAuth(h.DB))
+			// Authenticated callers get their own budget, keyed by user ID
+			// rather than IP, so several accounts behind the same NAT/proxy
+			// don't compete for one shared bucket. This is on top of the
+			// global IP-based limiter in router.go, not instead of it.
+			r.Use(ratelimit.Limit(ratelimit.Config{RequestsPerSecond: 20, Burst: 50}))
 			r.Get("/me", h.handleMe)
 			// Token management sub-router (see tokens.go)
 			h.tokenRoutes(r)

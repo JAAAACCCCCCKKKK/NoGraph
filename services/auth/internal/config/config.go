@@ -3,6 +3,7 @@ package config
 import (
 	"fmt"
 	"os"
+	"strconv"
 	"strings"
 
 	"github.com/joho/godotenv"
@@ -43,6 +44,14 @@ type Config struct {
 	// CORSAllowedOrigins is the exact-match allowlist for cross-origin
 	// requests, e.g. "http://127.0.0.1:5173". Empty disables CORS entirely.
 	CORSAllowedOrigins []string
+
+	// RateLimitRPS is the sustained requests-per-second budget per rate-limit
+	// key (IP or user). Optional; defaults to 5 if unset or unparsable.
+	RateLimitRPS float64
+
+	// RateLimitBurst is the number of requests a key may make instantaneously
+	// before being throttled. Optional; defaults to 20 if unset or unparsable.
+	RateLimitBurst int
 }
 
 // Load reads variables from a .env file (if present) and the process
@@ -65,6 +74,9 @@ func Load() (*Config, error) {
 
 		SPARedirectURL:     strings.TrimRight(os.Getenv("SPA_REDIRECT_URL"), "/"),
 		CORSAllowedOrigins: splitList(os.Getenv("CORS_ALLOWED_ORIGINS")),
+
+		RateLimitRPS:   getenvFloatDefault("RATE_LIMIT_RPS", 5),
+		RateLimitBurst: getenvIntDefault("RATE_LIMIT_BURST", 20),
 	}
 
 	required := map[string]string{
@@ -97,6 +109,24 @@ func splitList(raw string) []string {
 func getenvDefault(key, fallback string) string {
 	if v := os.Getenv(key); v != "" {
 		return v
+	}
+	return fallback
+}
+
+func getenvIntDefault(key string, fallback int) int {
+	if v := os.Getenv(key); v != "" {
+		if n, err := strconv.Atoi(v); err == nil {
+			return n
+		}
+	}
+	return fallback
+}
+
+func getenvFloatDefault(key string, fallback float64) float64 {
+	if v := os.Getenv(key); v != "" {
+		if f, err := strconv.ParseFloat(v, 64); err == nil {
+			return f
+		}
 	}
 	return fallback
 }
