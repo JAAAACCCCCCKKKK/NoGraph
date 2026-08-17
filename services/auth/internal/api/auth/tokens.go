@@ -12,6 +12,7 @@ import (
 	"github.com/go-chi/chi/v5"
 	"github.com/google/uuid"
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 )
 
 const (
@@ -172,9 +173,13 @@ func (h *Handler) handleDeleteToken(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// Returning captures the deleted row's token_hash in this same query, so
+	// invalidating its cache entry (see below) costs no extra round trip.
+	var deleted models.APIToken
 	res := h.DB.WithContext(r.Context()).
+		Clauses(clause.Returning{}).
 		Where("id = ? AND user_id = ? AND revoked_at IS NULL", tokenID, user.ID).
-		Delete(&models.APIToken{})
+		Delete(&deleted)
 	if res.Error != nil {
 		log.Printf("tokens: deleting: %v", res.Error)
 		httpx.WriteError(w, http.StatusInternalServerError, "could not delete token")
@@ -184,6 +189,10 @@ func (h *Handler) handleDeleteToken(w http.ResponseWriter, r *http.Request) {
 		httpx.WriteError(w, http.StatusNotFound, "token not found")
 		return
 	}
+
+	// Deletion is permanent, so the cache must stop trusting this hash right
+	// away rather than waiting out its TTL - see authcache.Invalidate.
+	h.AuthCache.Invalidate(r.Context(), deleted.TokenHash)
 
 	httpx.WriteJSON(w, http.StatusOK, map[string]string{"message": "Token deleted"})
 }
@@ -232,8 +241,12 @@ func (h *Handler) handleRevokeToken(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// Returning captures the revoked row's token_hash in this same query, so
+	// invalidating its cache entry (see below) costs no extra round trip.
+	var revoked models.APIToken
 	res := h.DB.WithContext(r.Context()).
-		Model(&models.APIToken{}).
+		Clauses(clause.Returning{}).
+		Model(&revoked).
 		Where("id = ? AND revoked_at IS NULL", tokenID).
 		UpdateColumn("revoked_at", time.Now().UTC())
 	if res.Error != nil {
@@ -245,6 +258,12 @@ func (h *Handler) handleRevokeToken(w http.ResponseWriter, r *http.Request) {
 		httpx.WriteError(w, http.StatusNotFound, "token not found or already revoked")
 		return
 	}
+
+	// The revocation list: flip the cached entry's valid flag to FALSE right
+	// away, so a token that was cached as live before this call stops
+	// authenticating on its very next use instead of surviving until the
+	// cache's TTL lapses - see authcache.Invalidate.
+	h.AuthCache.Invalidate(r.Context(), revoked.TokenHash)
 
 	// The only record of who moderated what. Worth having when a ban is
 	// questioned later, and it names the acting token as well as the account,

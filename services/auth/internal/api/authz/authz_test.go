@@ -16,7 +16,7 @@ import (
 func protectedRouter() http.Handler {
 	r := chi.NewRouter()
 	r.Group(func(r chi.Router) {
-		r.Use(RequireAuth(nil))
+		r.Use(RequireAuth(nil, nil))
 		r.Get("/protected", func(w http.ResponseWriter, r *http.Request) {
 			w.WriteHeader(http.StatusOK)
 		})

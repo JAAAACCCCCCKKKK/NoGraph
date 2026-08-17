@@ -5,6 +5,7 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/joho/godotenv"
 )
@@ -58,6 +59,13 @@ type Config struct {
 	// standard redis:// or rediss:// URL, e.g. "redis://localhost:6379/0".
 	// Empty keeps the in-memory rate limiter.
 	RedisURL string
+
+	// AuthCacheTTL bounds how long RequireAuth trusts a cached token lookup
+	// (see internal/api/authcache) before re-verifying it against the
+	// database. Only takes effect when RedisURL is set. Optional; defaults
+	// to 60 seconds if unset or unparsable. Revocation does not wait on this
+	// - it is applied to the cache immediately, regardless of TTL.
+	AuthCacheTTL time.Duration
 }
 
 // Load reads variables from a .env file (if present) and the process
@@ -84,6 +92,7 @@ func Load() (*Config, error) {
 		RateLimitRPS:   getenvFloatDefault("RATE_LIMIT_RPS", 5),
 		RateLimitBurst: getenvIntDefault("RATE_LIMIT_BURST", 20),
 		RedisURL:       os.Getenv("REDIS_URL"),
+		AuthCacheTTL:   time.Duration(getenvIntDefault("AUTH_CACHE_TTL_SECONDS", 60)) * time.Second,
 	}
 
 	required := map[string]string{

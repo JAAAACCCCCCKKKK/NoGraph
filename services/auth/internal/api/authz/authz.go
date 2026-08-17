@@ -12,6 +12,7 @@ import (
 	"sort"
 	"time"
 
+	"github.com/JAAAACCCCCCKKKK/nograph/internal/api/authcache"
 	"github.com/JAAAACCCCCCKKKK/nograph/internal/api/httpx"
 	"github.com/JAAAACCCCCCKKKK/nograph/internal/models"
 	"github.com/JAAAACCCCCCKKKK/nograph/internal/srv/auth"
@@ -71,7 +72,13 @@ func (p *Principal) PermissionNames() []string {
 
 // RequireAuth builds middleware that rejects any request not carrying a live
 // API token. Handlers behind it can rely on PrincipalFromContext succeeding.
-func RequireAuth(db *gorm.DB) func(http.Handler) http.Handler {
+//
+// cache, if non-nil, is consulted before the database on every request and
+// repopulated after a database lookup succeeds - see package authcache. A nil
+// cache (or one built with a nil Redis client) is a valid, always-miss cache,
+// so every request simply falls back to the database as it did before
+// caching existed.
+func RequireAuth(db *gorm.DB, cache *authcache.Cache) func(http.Handler) http.Handler {
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			token, err := TokenFromRequest(r)
@@ -79,30 +86,69 @@ func RequireAuth(db *gorm.DB) func(http.Handler) http.Handler {
 				WriteUnauthorized(w)
 				return
 			}
+			hash := auth.HashToken(token)
 
-			user, record, err := authenticate(r.Context(), db, token)
+			user, tokenID, granted, err := resolvePrincipalFields(r.Context(), db, cache, hash)
 			if err != nil {
 				WriteUnauthorized(w)
 				return
 			}
 
-			granted, err := TokenPermissions(r.Context(), db, record.ID)
-			if err != nil {
-				// Failing open here would silently promote a token to whatever
-				// the route requires, so a permission lookup failure is a
-				// rejection rather than an empty set.
-				log.Printf("authz: loading token permissions: %v", err)
-				WriteUnauthorized(w)
-				return
-			}
+			touch(db, hash)
 
-			touch(db, record)
-
-			principal := &Principal{User: user, Token: record, permissions: granted}
+			principal := &Principal{User: user, Token: &models.APIToken{ID: tokenID}, permissions: granted}
 			ctx := context.WithValue(r.Context(), principalContextKey, principal)
 			next.ServeHTTP(w, r.WithContext(ctx))
 		})
 	}
+}
+
+// resolvePrincipalFields resolves a token hash to the fields RequireAuth
+// needs to build a Principal, trying cache first.
+//
+// A cache hit still costs one database read - the user row, by primary key -
+// because User carries fields (MaxTokens, CreatedAt) that can change after a
+// token is minted, and caching them would either go stale or need its own
+// invalidation path for every place that writes them. What the cache buys is
+// skipping the token-by-hash lookup and the token_permissions join, which
+// cannot change for a token's lifetime once minted (see TokenPermission) and
+// so are safe to trust for the cache's TTL. A cache hit reporting the token
+// invalid skips the database entirely, in both directions: no read is needed
+// to reject it.
+func resolvePrincipalFields(ctx context.Context, db *gorm.DB, cache *authcache.Cache, hash string) (*models.User, uuid.UUID, map[string]bool, error) {
+	if entry, ok := cache.Get(ctx, hash); ok {
+		if !entry.Valid {
+			return nil, uuid.Nil, nil, errUnauthenticated
+		}
+		var user models.User
+		if err := db.WithContext(ctx).First(&user, "id = ?", entry.UserID).Error; err != nil {
+			return nil, uuid.Nil, nil, errUnauthenticated
+		}
+		return &user, entry.TokenID, entry.Permissions, nil
+	}
+
+	user, record, err := authenticate(ctx, db, hash)
+	if err != nil {
+		return nil, uuid.Nil, nil, err
+	}
+
+	granted, err := TokenPermissions(ctx, db, record.ID)
+	if err != nil {
+		// Failing open here would silently promote a token to whatever the
+		// route requires, so a permission lookup failure is a rejection
+		// rather than an empty set.
+		log.Printf("authz: loading token permissions: %v", err)
+		return nil, uuid.Nil, nil, errUnauthenticated
+	}
+
+	cache.Set(ctx, hash, authcache.Entry{
+		TokenID:     record.ID,
+		UserID:      record.UserID,
+		Permissions: granted,
+		Valid:       true,
+	})
+
+	return user, record.ID, granted, nil
 }
 
 // TokenPermissions resolves the permission names granted to a token.
@@ -170,16 +216,16 @@ func TokenFromRequest(r *http.Request) (string, error) {
 	return auth.ParseBearer(r.Header.Get("Authorization"))
 }
 
-// authenticate resolves a plaintext token to its owner.
+// authenticate resolves a token's hash to its owner.
 //
-// Identity comes from the token alone: the presented secret is hashed, the hash
-// is looked up, and the row names the user. Nothing client-supplied — an email,
-// a user ID, a username — is consulted or trusted, because the token already
-// proves everything such a field could claim.
-func authenticate(ctx context.Context, db *gorm.DB, plaintext string) (*models.User, *models.APIToken, error) {
+// Identity comes from the token alone: the hash is looked up and the row
+// names the user. Nothing client-supplied — an email, a user ID, a username —
+// is consulted or trusted, because the token already proves everything such a
+// field could claim.
+func authenticate(ctx context.Context, db *gorm.DB, hash string) (*models.User, *models.APIToken, error) {
 	var record models.APIToken
 	err := db.WithContext(ctx).
-		Where("token_hash = ?", auth.HashToken(plaintext)).
+		Where("token_hash = ?", hash).
 		First(&record).Error
 	if err != nil {
 		return nil, nil, errUnauthenticated
@@ -199,12 +245,14 @@ func authenticate(ctx context.Context, db *gorm.DB, plaintext string) (*models.U
 	return &user, &record, nil
 }
 
-// touch records last use. It is best-effort: a failed bookkeeping write must
-// never reject an otherwise valid request, and it deliberately runs outside the
+// touch records last use, keyed by hash rather than the token's row ID so it
+// works identically whether this request's identity came from the database
+// or from cache. It is best-effort: a failed bookkeeping write must never
+// reject an otherwise valid request, and it deliberately runs outside the
 // request context so a client disconnect does not cancel it.
-func touch(db *gorm.DB, record *models.APIToken) {
+func touch(db *gorm.DB, hash string) {
 	if err := db.Model(&models.APIToken{}).
-		Where("id = ?", record.ID).
+		Where("token_hash = ?", hash).
 		UpdateColumn("last_used_at", time.Now().UTC()).Error; err != nil &&
 		!errors.Is(err, gorm.ErrRecordNotFound) {
 		// Intentionally silent: noisy logging here would be attacker-triggerable.

@@ -9,6 +9,16 @@ import (
 // Permission names known to the code. The database is the authority on which
 // permissions exist — these constants only name rows that must already be in
 // the catalog, and a test asserts that every one of them resolves.
+//
+// A future migration seeding a new permission must not name it "TRUE" or
+// "FALSE" (all-caps, exact): internal/api/authcache caches a token's granted
+// permissions alongside its validity flag in one Redis sorted set, and that
+// flag is written as the literal member "TRUE"/"FALSE". A permission sharing
+// that exact name would be indistinguishable from the flag once cached, so
+// authcache.ValidPermissionName refuses to write one — silently dropping it
+// from the cached entry rather than granting or corrupting anything, but a
+// permission by that name would then be effectively unusable for any request
+// served from cache.
 const (
 	// PermTokensRevoke allows revoking any user's token, which is the
 	// moderation power that users.is_superuser used to carry.

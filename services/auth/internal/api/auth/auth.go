@@ -17,6 +17,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/JAAAACCCCCCKKKK/nograph/internal/api/authcache"
 	"github.com/JAAAACCCCCCKKKK/nograph/internal/api/authz"
 	"github.com/JAAAACCCCCCKKKK/nograph/internal/api/httpx"
 	"github.com/JAAAACCCCCCKKKK/nograph/internal/api/ratelimit"
@@ -42,11 +43,21 @@ type Handler struct {
 	DB    *gorm.DB
 	Cfg   *config.Config
 	Redis redis.Cmdable // nil falls back to in-memory rate limiting
+
+	// AuthCache caches RequireAuth's token lookups. Built from Redis in New,
+	// so it is nil exactly when Redis is - a no-op cache in that case, never
+	// a nil-pointer hazard (see package authcache).
+	AuthCache *authcache.Cache
 }
 
 // New builds the handler from the dependencies it needs.
 func New(db *gorm.DB, cfg *config.Config, redisClient redis.Cmdable) *Handler {
-	return &Handler{DB: db, Cfg: cfg, Redis: redisClient}
+	return &Handler{
+		DB:        db,
+		Cfg:       cfg,
+		Redis:     redisClient,
+		AuthCache: authcache.New(redisClient, cfg.AuthCacheTTL),
+	}
 }
 
 // Routes mounts the authentication sub-router.
@@ -71,7 +82,7 @@ func (h *Handler) Routes(r chi.Router) {
 
 		// Protected: listing or deleting a token requires holding one.
 		r.Group(func(r chi.Router) {
-			r.Use(authz.RequireAuth(h.DB))
+			r.Use(authz.RequireAuth(h.DB, h.AuthCache))
 			// Authenticated callers get their own budget, keyed by user ID
 			// rather than IP, so several accounts behind the same NAT/proxy
 			// don't compete for one shared bucket. This is on top of the

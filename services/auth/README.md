@@ -49,6 +49,7 @@ present. Startup fails with a named error if a required variable is empty.
 | `FIRST_SUPERUSER_GITHUB_EMAIL` | no | — | Bootstraps the first privileged account. Also adds the `user:email` OAuth scope while set. |
 | `SPA_REDIRECT_URL` | no | — | Empty means the OAuth callback returns JSON. Set it to redirect to a single-page app with a handoff code instead. |
 | `CORS_ALLOWED_ORIGINS` | no | — | Comma-separated exact origins. Empty disables CORS. |
+| `REDIS_URL` | no | — | Redis 5.0+. Below that, the rate limiter's Lua script (which calls `TIME` before writing) fails with "Write commands not allowed after non deterministic commands". Empty keeps rate limiting and the auth cache in-process/disabled; see `internal/api/ratelimit` and `internal/api/authcache`. |
 
 ## Database
 
