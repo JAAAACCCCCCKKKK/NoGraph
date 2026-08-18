@@ -46,6 +46,13 @@ type Principal struct {
 	// without entries here, may read its own account and manage its owner's
 	// tokens. This set holds only the powers that reach further than that.
 	permissions map[string]bool
+
+	// usable mirrors APIToken.IsUsable: false once the token is suspended (or
+	// revoked, though a revoked one never gets this far). It is what
+	// RequireUsable consults, and is deliberately separate from permissions —
+	// suspension takes powers away from a token that was entitled to them,
+	// rather than being one more power it was never granted.
+	usable bool
 }
 
 // Can reports whether the token carries a named permission.
@@ -54,6 +61,15 @@ func (p *Principal) Can(name string) bool {
 		return false
 	}
 	return p.permissions[name]
+}
+
+// IsUsable reports whether the token may exercise its full powers, or is
+// held by a suspension. See RequireUsable.
+func (p *Principal) IsUsable() bool {
+	if p == nil {
+		return false
+	}
+	return p.usable
 }
 
 // PermissionNames returns the token's permissions in a stable order, for
@@ -88,7 +104,7 @@ func RequireAuth(db *gorm.DB, cache *authcache.Cache) func(http.Handler) http.Ha
 			}
 			hash := auth.HashToken(token)
 
-			user, tokenID, granted, err := resolvePrincipalFields(r.Context(), db, cache, hash)
+			user, tokenID, granted, usable, err := resolvePrincipalFields(r.Context(), db, cache, hash)
 			if err != nil {
 				WriteUnauthorized(w)
 				return
@@ -96,7 +112,7 @@ func RequireAuth(db *gorm.DB, cache *authcache.Cache) func(http.Handler) http.Ha
 
 			touch(db, hash)
 
-			principal := &Principal{User: user, Token: &models.APIToken{ID: tokenID}, permissions: granted}
+			principal := &Principal{User: user, Token: &models.APIToken{ID: tokenID}, permissions: granted, usable: usable}
 			ctx := context.WithValue(r.Context(), principalContextKey, principal)
 			next.ServeHTTP(w, r.WithContext(ctx))
 		})
@@ -115,21 +131,21 @@ func RequireAuth(db *gorm.DB, cache *authcache.Cache) func(http.Handler) http.Ha
 // so are safe to trust for the cache's TTL. A cache hit reporting the token
 // invalid skips the database entirely, in both directions: no read is needed
 // to reject it.
-func resolvePrincipalFields(ctx context.Context, db *gorm.DB, cache *authcache.Cache, hash string) (*models.User, uuid.UUID, map[string]bool, error) {
+func resolvePrincipalFields(ctx context.Context, db *gorm.DB, cache *authcache.Cache, hash string) (*models.User, uuid.UUID, map[string]bool, bool, error) {
 	if entry, ok := cache.Get(ctx, hash); ok {
 		if !entry.Valid {
-			return nil, uuid.Nil, nil, errUnauthenticated
+			return nil, uuid.Nil, nil, false, errUnauthenticated
 		}
 		var user models.User
 		if err := db.WithContext(ctx).First(&user, "id = ?", entry.UserID).Error; err != nil {
-			return nil, uuid.Nil, nil, errUnauthenticated
+			return nil, uuid.Nil, nil, false, errUnauthenticated
 		}
-		return &user, entry.TokenID, entry.Permissions, nil
+		return &user, entry.TokenID, entry.Permissions, entry.Usable, nil
 	}
 
 	user, record, err := authenticate(ctx, db, hash)
 	if err != nil {
-		return nil, uuid.Nil, nil, err
+		return nil, uuid.Nil, nil, false, err
 	}
 
 	granted, err := TokenPermissions(ctx, db, record.ID)
@@ -138,7 +154,7 @@ func resolvePrincipalFields(ctx context.Context, db *gorm.DB, cache *authcache.C
 		// route requires, so a permission lookup failure is a rejection
 		// rather than an empty set.
 		log.Printf("authz: loading token permissions: %v", err)
-		return nil, uuid.Nil, nil, errUnauthenticated
+		return nil, uuid.Nil, nil, false, errUnauthenticated
 	}
 
 	cache.Set(ctx, hash, authcache.Entry{
@@ -146,9 +162,10 @@ func resolvePrincipalFields(ctx context.Context, db *gorm.DB, cache *authcache.C
 		UserID:      record.UserID,
 		Permissions: granted,
 		Valid:       true,
+		Usable:      record.IsUsable(),
 	})
 
-	return user, record.ID, granted, nil
+	return user, record.ID, granted, record.IsUsable(), nil
 }
 
 // TokenPermissions resolves the permission names granted to a token.
@@ -184,6 +201,33 @@ func RequirePermission(name string) func(http.Handler) http.Handler {
 			if !ok || !principal.Can(name) {
 				httpx.WriteError(w, http.StatusForbidden,
 					"this token does not carry the "+name+" permission")
+				return
+			}
+			next.ServeHTTP(w, r)
+		})
+	}
+}
+
+// RequireUsable builds middleware that refuses a suspended caller. Mount it on
+// any route that is more than reading or tidying up one's own account —
+// anything that reaches other users, exports data, or acts on the world
+// outside this service. Listing and deleting one's own tokens deliberately
+// stay outside it, so a suspended user can still see their situation and free
+// their own quota.
+//
+// It must be mounted inside a RequireAuth group; on its own it rejects
+// everything, since without that middleware no principal is in context.
+//
+// Like RequirePermission this is a 403, not the opaque 401: the caller has
+// already authenticated, and a suspension they cannot see is one they cannot
+// appeal.
+func RequireUsable() func(http.Handler) http.Handler {
+	return func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			principal, ok := PrincipalFromContext(r.Context())
+			if !ok || !principal.IsUsable() {
+				httpx.WriteError(w, http.StatusForbidden,
+					"this token is suspended and may not be used for this")
 				return
 			}
 			next.ServeHTTP(w, r)
@@ -231,7 +275,11 @@ func authenticate(ctx context.Context, db *gorm.DB, hash string) (*models.User, 
 		return nil, nil, errUnauthenticated
 	}
 
-	if !record.IsUsable() {
+	// Revocation is the only thing that stops a token authenticating.
+	// Suspension is enforced further in, by RequireUsable, so a suspended
+	// caller still reaches the routes that let them see and repair their own
+	// account. See APIToken.IsMutable.
+	if !record.IsMutable() {
 		return nil, nil, errUnauthenticated
 	}
 

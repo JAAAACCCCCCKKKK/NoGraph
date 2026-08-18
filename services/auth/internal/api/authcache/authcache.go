@@ -4,8 +4,9 @@
 // not re-run the token-by-hash lookup and the permission join on every one.
 //
 // Each cached entry is a single Redis sorted set keyed by the token's hash,
-// holding three logical fields as members: the owning user, the token's
-// granted permissions, and a validity flag. The set is a plain "bag of
+// holding four logical fields as members: the owning user, the token's
+// granted permissions, a validity flag, and a usability flag (whether the
+// token is suspended - see authz.RequireUsable). The set is a plain "bag of
 // members" - the score on every member is the same fixed value - so a cache
 // hit is one ZRANGE away from every field at once, and revocation (see
 // Invalidate) can flip the validity flag with ZREM+ZADD. A hash would be no
@@ -18,6 +19,11 @@
 // from the flag once written - so ValidPermissionName rejects both, and Set
 // refuses to cache a permission set that contains one rather than silently
 // mis-storing it.
+//
+// The usability flag is written with a "usable:" prefix rather than as a bare
+// sentinel, so it needs no reservation of its own: no permission name can
+// collide with it unless it contains a colon, which is already true of the
+// "user:" and "token:" members.
 //
 // The package is nil-safe throughout: a Cache built with a nil client (i.e.
 // REDIS_URL unset, see internal/config) makes every Get a miss and every
@@ -54,6 +60,21 @@ const (
 const (
 	userPrefix  = "user:"
 	tokenPrefix = "token:"
+	// usablePrefix carries the suspension flag. Note it does not collide with
+	// userPrefix - "usable:" and "user:" diverge at the third character.
+	usablePrefix = "usable:"
+)
+
+// The three values usablePrefix takes. "true" and "false" are the ordinary
+// flag, written by Set to mirror whatever the database said at fill time.
+// "held" also means unusable, but stickily: only Suspend writes it, and
+// setScript refuses to overwrite it, so a fill that raced a suspension cannot
+// undo it. Keeping that distinct from a plain "false" is what lets an ordinary
+// Set of an already-suspended token still be replaced by a later one.
+const (
+	usableTrue  = usablePrefix + "true"
+	usableFalse = usablePrefix + "false"
+	usableHeld  = usablePrefix + "held"
 )
 
 // redisTimeout bounds every call to Redis, so an unreachable or slow cache
@@ -80,6 +101,10 @@ type Entry struct {
 	// Valid == false must be trusted and rejected without consulting the
 	// database, since Invalidate is what keeps it in sync with revocation.
 	Valid bool
+	// Usable mirrors APIToken.IsUsable() - false once the token is
+	// suspended. It is meaningful only when Valid is true: a token that
+	// cannot authenticate never reaches a usability check.
+	Usable bool
 }
 
 // Cache reads and writes cached token lookups. The zero value, and a Cache
@@ -132,13 +157,17 @@ func (c *Cache) Get(ctx context.Context, tokenHash string) (entry Entry, ok bool
 	}
 
 	entry = Entry{Permissions: make(map[string]bool)}
-	sawValid := false
+	sawValid, sawUsable := false, false
 	for _, m := range members {
 		switch {
 		case m == validTrue:
 			entry.Valid, sawValid = true, true
 		case m == validFalse:
 			entry.Valid, sawValid = false, true
+		case m == usableTrue:
+			entry.Usable, sawUsable = true, true
+		case m == usableFalse, m == usableHeld:
+			entry.Usable, sawUsable = false, true
 		case strings.HasPrefix(m, userPrefix):
 			id, err := uuid.Parse(strings.TrimPrefix(m, userPrefix))
 			if err != nil {
@@ -163,6 +192,15 @@ func (c *Cache) Get(ctx context.Context, tokenHash string) (entry Entry, ok bool
 		log.Printf("authcache: cache entry for a token is missing its valid flag, treating as cache miss")
 		return Entry{}, false
 	}
+	// The usability flag is required only on a live entry. Invalidate's
+	// tombstones hold nothing but the FALSE sentinel by design, and demanding
+	// a usable member from them would turn every tombstone into a cache miss -
+	// throwing away the one thing a tombstone exists to do, which is reject a
+	// revoked token without touching the database.
+	if entry.Valid && !sawUsable {
+		log.Printf("authcache: live cache entry is missing its usable flag, treating as cache miss")
+		return Entry{}, false
+	}
 	return entry, true
 }
 
@@ -175,13 +213,20 @@ func (c *Cache) Get(ctx context.Context, tokenHash string) (entry Entry, ok bool
 // cannot tell a fill that started before the revocation from one that
 // started after it.
 //
+// The usable:held member is refused for the same reason, and needs it just as
+// much: a suspension (see Suspend) racing a fill would otherwise be undone by
+// that fill's stale usable:true, leaving a suspended token exercising its full
+// powers until the TTL lapsed. Only Suspend writes that member - an ordinary
+// fill of an already-suspended token writes the non-sticky usable:false - so
+// this refuses stale writes without making every such entry permanent.
+//
 // KEYS[1] = cache key
 // ARGV[1] = TTL in seconds
 // ARGV[2:] = every member to write (see Set)
 var setScript = redis.NewScript(`
 local key = KEYS[1]
 local ttl = tonumber(ARGV[1])
-if redis.call('ZSCORE', key, 'FALSE') then
+if redis.call('ZSCORE', key, 'FALSE') or redis.call('ZSCORE', key, 'usable:held') then
 	return 0
 end
 redis.call('DEL', key)
@@ -215,11 +260,12 @@ func (c *Cache) Set(ctx context.Context, tokenHash string, entry Entry) {
 	ctx, cancel := context.WithTimeout(ctx, redisTimeout)
 	defer cancel()
 
-	members := make([]string, 0, len(entry.Permissions)+3)
+	members := make([]string, 0, len(entry.Permissions)+4)
 	members = append(members,
 		tokenPrefix+entry.TokenID.String(),
 		userPrefix+entry.UserID.String(),
 		validMember(entry.Valid),
+		usableMember(entry.Usable),
 	)
 	for name := range entry.Permissions {
 		if !ValidPermissionName(name) {
@@ -271,9 +317,90 @@ func (c *Cache) Invalidate(ctx context.Context, tokenHash string) {
 	}
 }
 
+// suspendScript stickily flips a cached entry's usability flag, but only if
+// the entry exists.
+//
+// The existence check is what keeps this from leaving a stub behind. A
+// tombstone built from nothing is useful for Invalidate - it rejects a revoked
+// token with no database read - but a lone usable:held member is not: Get
+// would reject it as missing its valid flag and fall back to the database
+// anyway, while setScript would refuse every fill for a whole TTL. Nothing
+// cached means nothing stale to correct, and the next fill reads the
+// suspension straight from the database.
+//
+// KEYS[1] = cache key
+// ARGV[1] = TTL in seconds
+var suspendScript = redis.NewScript(`
+local key = KEYS[1]
+if redis.call('EXISTS', key) == 0 then
+	return 0
+end
+redis.call('ZREM', key, 'usable:true')
+redis.call('ZREM', key, 'usable:false')
+redis.call('ZADD', key, 0, 'usable:held')
+redis.call('EXPIRE', key, tonumber(ARGV[1]))
+return 1
+`)
+
+// Suspend marks a cached entry unusable without touching its validity, so a
+// suspended token keeps authenticating - which is the whole point of
+// suspension, see authz.RequireUsable - while losing the powers behind that
+// middleware on its very next request rather than after the TTL.
+//
+// This is the suspension counterpart to Invalidate, and Forget is what undoes
+// it. Best-effort, like every write here.
+func (c *Cache) Suspend(ctx context.Context, tokenHash string) {
+	if !c.enabled() {
+		return
+	}
+
+	ctx, cancel := context.WithTimeout(ctx, redisTimeout)
+	defer cancel()
+
+	if err := suspendScript.Run(ctx, c.Client,
+		[]string{keyPrefix + tokenHash}, int64(c.TTL.Seconds())).Err(); err != nil {
+		log.Printf("authcache: suspending cache entry: %v", err)
+	}
+}
+
+// Forget removes tokenHash's cached entry outright, so the next request
+// rebuilds it from the database.
+//
+// This is what undoes Suspend, and the difference from Invalidate matters:
+// both leave a sticky member that Set deliberately refuses to overwrite (see
+// setScript), which is exactly right while the hold lasts and exactly wrong
+// once it is lifted - a token whose suspension has just been cleared must get
+// its powers back now rather than after the TTL lapses. Deleting the key
+// leaves nothing for Set to refuse.
+//
+// Only ever call this where the database already says the token is live
+// again; deleting the entry for a token that is still suspended or revoked
+// would let the next request re-cache it as usable. Best-effort, like Set and
+// Invalidate: a failure is logged and the database remains the source of
+// truth.
+func (c *Cache) Forget(ctx context.Context, tokenHash string) {
+	if !c.enabled() {
+		return
+	}
+
+	ctx, cancel := context.WithTimeout(ctx, redisTimeout)
+	defer cancel()
+
+	if err := c.Client.Del(ctx, keyPrefix+tokenHash).Err(); err != nil {
+		log.Printf("authcache: forgetting cache entry: %v", err)
+	}
+}
+
 func validMember(valid bool) string {
 	if valid {
 		return validTrue
 	}
 	return validFalse
+}
+
+func usableMember(usable bool) string {
+	if usable {
+		return usableTrue
+	}
+	return usableFalse
 }

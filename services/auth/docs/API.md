@@ -45,7 +45,7 @@ return the same body, with a `WWW-Authenticate: Bearer realm="nograph"` header.
 Do not parse it to distinguish cases; the distinction is withheld on purpose.
 
 **403 vs 404.** A 403 means "you are authenticated and this is refused"
-(missing permission, protected token, quota exhausted). A 404 on a token route
+(missing permission, **suspended token**, protected token, quota exhausted). A 404 on a token route
 means "not found, not yours, or not in a deletable state" — deliberately
 indistinguishable, so token IDs cannot be enumerated.
 
@@ -86,6 +86,7 @@ hash can never leak through it.
 | `prefix` | string | e.g. `ngp_A1b2C3d4`. |
 | `created_at` | timestamp | |
 | `last_used_at` | timestamp \| null | Best-effort; null until first use. |
+| `suspended` | bool | `true` means the token still authenticates but is refused on privileged routes. Revoking also sets it. |
 | `revoked_at` | timestamp \| null | Non-null means revoked. Still consumes quota. |
 | `permissions` | string[] | `[]` for an ordinary token. |
 
@@ -94,8 +95,48 @@ hash can never leak through it.
 | Name | Effect |
 | --- | --- |
 | *(empty set)* | Not a lesser token. Reads its own account and manages its owner's tokens. |
-| `tokens.revoke` | May revoke **any** user's token. |
-| `tokens.immune` | Grants its holder nothing. Marks the token as unrevokable by anyone else. |
+| `tokens.revoke` | May revoke, suspend, and unsuspend **any** user's token. |
+| `tokens.immune` | Grants its holder nothing. Marks the token as unrevokable and unsuspendable by anyone else. |
+
+A **suspended** token keeps every permission listed above but may not exercise
+any of them: suspension is checked separately, after the permission is. See
+[Suspension](#suspension).
+
+---
+
+## Suspension
+
+Two levels of moderation exist, and they are not the same tool.
+
+**Revocation** is the door: a revoked token does not authenticate at all, and
+every request with it gets the opaque 401. It is permanent, the row keeps
+consuming its owner's quota, and it cannot be deleted or unsuspended through
+the API.
+
+**Suspension** is narrower and reversible. A suspended token **still
+authenticates**. Its owner can still:
+
+- `GET /auth/me`
+- `GET /auth/tokens`
+- `DELETE /auth/tokens/{tokenID}` — including the suspended token itself
+
+What it loses is every privileged route, which answers **403**
+`this token is suspended and may not be used for this`. Today that is the
+moderation group (`/revoke`, `/suspend`, `/unsuspend`); any future route that
+reaches beyond a caller's own account — renaming, exporting, acting on other
+services — belongs behind the same gate.
+
+The routes a suspended caller keeps are deliberate: someone who is held has to
+be able to see *that* they are held, and `suspended` in their token listing is
+where they find out. Being locked out with no visible reason is the failure
+mode this avoids.
+
+**Suspension is not a ban.** A suspended user can delete the token and mint a
+replacement, which frees the quota slot and lifts the hold. That is intended —
+suspension withdraws what a *token* may do, not a user's ability to manage
+their own account. Revocation is the tool for a hold nobody can shrug off, and
+revoking sets `suspended` as well, so a revoked token is never merely
+un-usable.
 
 ---
 
@@ -112,6 +153,8 @@ hash can never leak through it.
 | [`GET /auth/tokens`](#get-authtokens--list-your-own-tokens) | token | List your own |
 | [`DELETE /auth/tokens/{tokenID}`](#delete-authtokenstokenid--delete-your-own-token) | token | Delete your own |
 | [`POST /auth/tokens/{tokenID}/revoke`](#post-authtokenstokenidrevoke--revoke-any-users-token) | `tokens.revoke` | Revoke anyone's |
+| [`POST /auth/tokens/{tokenID}/suspend`](#post-authtokenstokenidsuspend--suspend-any-users-token) | `tokens.revoke` | Suspend anyone's |
+| [`POST /auth/tokens/{tokenID}/unsuspend`](#post-authtokenstokenidunsuspend--lift-a-suspension) | `tokens.revoke` | Lift a suspension |
 | [`POST /auth/recovery/tokens`](#post-authrecoverytokens--list-tokens-with-a-recovery-code) | recovery code | List when locked out |
 | [`POST /auth/recovery/tokens/{tokenID}/delete`](#post-authrecoverytokenstokeniddelete--spend-a-code-to-free-a-slot) | recovery code | Free a quota slot |
 
@@ -307,6 +350,9 @@ a quota slot.
 tombstone its owner cannot clear; being able to would hand back the quota slot
 the revocation took and undo the ban.
 
+A **suspended** token is still deletable, and this route is deliberately not
+behind the suspension gate — see [Suspension](#suspension).
+
 | Status | Body |
 | --- | --- |
 | **200** | `{ "message": "Token deleted" }` |
@@ -336,9 +382,71 @@ A target carrying `tokens.immune` is refused, and no permission overrides that.
 | **200** | `{ "message": "Token revoked" }` |
 | **400** | `invalid token id` |
 | **401** | `a valid API token is required` |
-| **403** | `this token does not carry the tokens.revoke permission` · `this token carries tokens.immune and cannot be revoked` |
+| **403** | `this token does not carry the tokens.revoke permission` · `this token is suspended and may not be used for this` · `this token carries tokens.immune and cannot be revoked` |
 | **404** | `token not found or already revoked` |
+| **429** | `rate limit exceeded, retry later`, with `Retry-After` |
 | **500** | `could not revoke token` |
+
+---
+
+### `POST /auth/tokens/{tokenID}/suspend` — suspend any user's token
+
+Requires a token carrying **`tokens.revoke`**. No request body.
+
+Suspension is revocation's reversible sibling, and a narrower one. The target
+keeps authenticating and keeps managing its own account; what it loses is every
+privileged route, which starts answering 403. See [Suspension](#suspension) for
+exactly what stays reachable and why.
+[`/unsuspend`](#post-authtokenstokenidunsuspend--lift-a-suspension) puts it
+straight back. Reach for this when a token should stop *doing things* now and
+the decision to ban can wait.
+
+Like revoke, this is not scoped to the caller's own tokens, and a target
+carrying `tokens.immune` is refused — otherwise suspension would be a way
+around that protection.
+
+An already-revoked token is a 404 here: revocation has already suspended it,
+and there is nothing further to do.
+
+A suspended token cannot suspend anything itself — this route is behind the
+same gate it applies, so lifting your own suspension takes another moderator.
+
+| Status | Body |
+| --- | --- |
+| **200** | `{ "message": "Token suspended" }` |
+| **400** | `invalid token id` |
+| **401** | `a valid API token is required` |
+| **403** | `this token does not carry the tokens.revoke permission` · `this token is suspended and may not be used for this` · `this token carries tokens.immune and cannot be suspended` |
+| **404** | `token not found, already suspended, or revoked` |
+| **429** | `rate limit exceeded, retry later`, with `Retry-After` |
+| **500** | `could not suspend token` |
+
+---
+
+### `POST /auth/tokens/{tokenID}/unsuspend` — lift a suspension
+
+Requires a token carrying **`tokens.revoke`**. No request body.
+
+The token regains its privileged routes from the next request; the auth cache
+entry is dropped rather than left to expire, so there is no lag.
+
+**This is not a way to undo a revocation.** Revoking sets `suspended` as well,
+but a revoked token is a 404 here — `revoked_at` still holds it out, and
+clearing the suspension flag alone would report a success for a credential
+that stays permanently dead. Revocation remains undoable only in the database.
+
+No immunity check applies: `tokens.immune` protects a token from being taken
+away, and this only gives one back.
+
+| Status | Body |
+| --- | --- |
+| **200** | `{ "message": "Token unsuspended" }` |
+| **400** | `invalid token id` |
+| **401** | `a valid API token is required` |
+| **403** | `this token does not carry the tokens.revoke permission` · `this token is suspended and may not be used for this` |
+| **404** | `token not found, not suspended, or revoked` |
+| **429** | `rate limit exceeded, retry later`, with `Retry-After` |
+| **500** | `could not unsuspend token` |
 
 ---
 

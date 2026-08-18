@@ -179,6 +179,9 @@ func (h *Handler) handleRecoveryListTokens(w http.ResponseWriter, r *http.Reques
 // the quota slot a revocation took away, turning every ban into an
 // inconvenience — and recovery codes are held by the very people a ban targets.
 //
+// Suspended tokens stay deletable here, matching handleDeleteToken: suspension
+// withdraws what a token may do, not its owner's ability to clean up.
+//
 // The lookup, the delete, and the consumption share one transaction with the
 // user row locked, so two concurrent uses of the same code cannot both delete a
 // token, and a code cannot be spent without something being deleted.

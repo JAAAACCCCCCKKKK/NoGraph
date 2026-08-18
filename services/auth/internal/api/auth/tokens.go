@@ -8,6 +8,7 @@ import (
 
 	"github.com/JAAAACCCCCCKKKK/nograph/internal/api/authz"
 	"github.com/JAAAACCCCCCKKKK/nograph/internal/api/httpx"
+	"github.com/JAAAACCCCCCKKKK/nograph/internal/api/ratelimit"
 	"github.com/JAAAACCCCCCKKKK/nograph/internal/models"
 	"github.com/go-chi/chi/v5"
 	"github.com/google/uuid"
@@ -36,9 +37,23 @@ func (h *Handler) tokenRoutes(r chi.Router) {
 
 		// Moderation. RequirePermission is layered on top of the RequireAuth
 		// this sub-router already sits behind.
+		//
+		// The budget here is stricter than the global one and keyed per
+		// moderator. Burst has to clear a whole ban sweep in one go, though:
+		// banning a user means revoking every token they hold, up to their
+		// max_tokens, so a burst of 1 would make the documented procedure
+		// impossible to carry out without sleeping between calls.
 		r.Group(func(r chi.Router) {
 			r.Use(authz.RequirePermission(models.PermTokensRevoke))
+			// A suspended token keeps its permissions but not the right to
+			// exercise them: moderating other people is exactly the kind of
+			// reach RequireUsable exists to withdraw. Listing and deleting,
+			// above, stay open to a suspended caller on purpose.
+			r.Use(authz.RequireUsable())
+			r.Use(ratelimit.Limit(ratelimit.Config{RequestsPerSecond: 1, Burst: 10, Redis: h.Redis}))
 			r.Post("/{tokenID}/revoke", h.handleRevokeToken)
+			r.Post("/{tokenID}/suspend", h.handleSuspendToken)
+			r.Post("/{tokenID}/unsuspend", h.handleUnsuspendToken)
 		})
 	})
 }
@@ -52,6 +67,7 @@ type tokenSummary struct {
 	Prefix      string     `json:"prefix"`
 	CreatedAt   time.Time  `json:"created_at"`
 	LastUsedAt  *time.Time `json:"last_used_at"`
+	Suspended   bool       `json:"suspended"`
 	RevokedAt   *time.Time `json:"revoked_at"`
 	Permissions []string   `json:"permissions"`
 }
@@ -66,6 +82,7 @@ func summarize(record models.APIToken, permissions []string) tokenSummary {
 		Prefix:      record.Prefix,
 		CreatedAt:   record.CreatedAt,
 		LastUsedAt:  record.LastUsedAt,
+		Suspended:   record.Suspended,
 		RevokedAt:   record.RevokedAt,
 		Permissions: permissions,
 	}
@@ -156,6 +173,11 @@ func (h *Handler) handleListTokens(w http.ResponseWriter, r *http.Request) {
 // is a moderator's act, and letting the moderated party erase the tombstone
 // would hand back the quota slot and undo the ban. The WHERE clause enforces
 // both that and ownership; nothing is loaded and compared afterwards.
+//
+// A *suspended* token, by contrast, is still deletable, and this route is
+// deliberately not behind authz.RequireUsable. Suspension withdraws what a
+// token may do to the world, not a user's ability to tidy up their own
+// account, and revocation remains the tool for a hold nobody can shrug off.
 //
 // Deleting someone else's token, or one already revoked, returns the same 404.
 // A 403 would confirm the ID exists, letting a caller enumerate other users'
@@ -248,7 +270,15 @@ func (h *Handler) handleRevokeToken(w http.ResponseWriter, r *http.Request) {
 		Clauses(clause.Returning{}).
 		Model(&revoked).
 		Where("id = ? AND revoked_at IS NULL", tokenID).
-		UpdateColumn("revoked_at", time.Now().UTC())
+		UpdateColumns(map[string]any{
+			// Both columns in one statement. Chaining two UpdateColumn calls
+			// would issue two UPDATEs, and the second would match nothing -
+			// its WHERE still demands revoked_at IS NULL, which the first has
+			// just falsified - leaving RowsAffected at 0 and reporting a
+			// successful revocation as a 404.
+			"revoked_at": time.Now().UTC(),
+			"suspended":  true,
+		})
 	if res.Error != nil {
 		log.Printf("tokens: revoking: %v", res.Error)
 		httpx.WriteError(w, http.StatusInternalServerError, "could not revoke token")
@@ -272,6 +302,120 @@ func (h *Handler) handleRevokeToken(w http.ResponseWriter, r *http.Request) {
 		tokenID, actor.User.ID, actor.Token.ID)
 
 	httpx.WriteJSON(w, http.StatusOK, map[string]string{"message": "Token revoked"})
+}
+
+// handleSuspendToken suspends any user's token. Requires tokens.revoke.
+//
+// Suspension is revocation's reversible sibling, and a narrower one. The
+// token keeps authenticating: its owner can still read their account, list
+// their tokens and delete them. What it loses is everything behind
+// authz.RequireUsable, which is the reach that makes a token worth
+// moderating. handleUnsuspendToken gives it back, so this is the right tool
+// for a moderator who wants to stop a token now and decide later.
+//
+// It shares revocation's immunity rule - tokens.immune protects a token from
+// both - since otherwise suspension would be a way around it.
+func (h *Handler) handleSuspendToken(w http.ResponseWriter, r *http.Request) {
+	actor, ok := authz.PrincipalFromContext(r.Context())
+	if !ok {
+		authz.WriteUnauthorized(w)
+		return
+	}
+
+	tokenID, err := uuid.Parse(chi.URLParam(r, "tokenID"))
+	if err != nil {
+		httpx.WriteError(w, http.StatusBadRequest, "invalid token id")
+		return
+	}
+
+	immune, err := h.tokenIsImmune(r.Context(), tokenID)
+	if err != nil {
+		log.Printf("tokens: checking immunity: %v", err)
+		httpx.WriteError(w, http.StatusInternalServerError, "could not suspend token")
+		return
+	}
+	if immune {
+		httpx.WriteError(w, http.StatusForbidden,
+			"this token carries "+models.PermTokensImmune+" and cannot be suspended")
+		return
+	}
+
+	var suspended models.APIToken
+	res := h.DB.WithContext(r.Context()).
+		Clauses(clause.Returning{}).
+		Model(&suspended).
+		Where("id = ? AND suspended = FALSE AND revoked_at IS NULL", tokenID).
+		UpdateColumn("suspended", true)
+	if res.Error != nil {
+		log.Printf("tokens: suspending: %v", res.Error)
+		httpx.WriteError(w, http.StatusInternalServerError, "could not suspend token")
+		return
+	}
+	if res.RowsAffected != 1 {
+		httpx.WriteError(w, http.StatusNotFound, "token not found, already suspended, or revoked")
+		return
+	}
+
+	// Suspend, not Invalidate: the token must go on authenticating and only
+	// lose its powers, so this flips the cached entry's usable flag rather
+	// than its valid flag - see authcache.Suspend.
+	h.AuthCache.Suspend(r.Context(), suspended.TokenHash)
+
+	log.Printf("tokens: token %s suspended by user %s using token %s",
+		tokenID, actor.User.ID, actor.Token.ID)
+
+	httpx.WriteJSON(w, http.StatusOK, map[string]string{"message": "Token suspended"})
+}
+
+// handleUnsuspendToken lifts a suspension. Requires tokens.revoke.
+//
+// A revoked token is deliberately out of reach here. Revocation also sets
+// suspended, so without the revoked_at guard below this route would clear a
+// moderation tombstone's suspension flag and answer "Token unsuspended" for
+// a credential that is still permanently dead - undoing half of a ban and
+// misreporting the other half. Revocation stays one-way, as documented on
+// handleRevokeToken.
+//
+// There is no immunity check: tokens.immune protects a token from being
+// taken away, and this only gives one back.
+func (h *Handler) handleUnsuspendToken(w http.ResponseWriter, r *http.Request) {
+	actor, ok := authz.PrincipalFromContext(r.Context())
+	if !ok {
+		authz.WriteUnauthorized(w)
+		return
+	}
+
+	tokenID, err := uuid.Parse(chi.URLParam(r, "tokenID"))
+	if err != nil {
+		httpx.WriteError(w, http.StatusBadRequest, "invalid token id")
+		return
+	}
+
+	var unsuspended models.APIToken
+	res := h.DB.WithContext(r.Context()).
+		Clauses(clause.Returning{}).
+		Model(&unsuspended).
+		Where("id = ? AND suspended = TRUE AND revoked_at IS NULL", tokenID).
+		UpdateColumn("suspended", false)
+	if res.Error != nil {
+		log.Printf("tokens: unsuspending: %v", res.Error)
+		httpx.WriteError(w, http.StatusInternalServerError, "could not unsuspend token")
+		return
+	}
+	if res.RowsAffected != 1 {
+		httpx.WriteError(w, http.StatusNotFound, "token not found, not suspended, or revoked")
+		return
+	}
+
+	// Forget, not Suspend's inverse: the suspend that preceded this left a
+	// sticky usable:false member that Set refuses to overwrite, so anything
+	// short of dropping the entry would keep the token powerless for a
+	// further TTL - see authcache.Forget.
+	h.AuthCache.Forget(r.Context(), unsuspended.TokenHash)
+
+	log.Printf("tokens: token %s unsuspended by user %s using token %s",
+		tokenID, actor.User.ID, actor.Token.ID)
+	httpx.WriteJSON(w, http.StatusOK, map[string]string{"message": "Token unsuspended"})
 }
 
 // tokenIsImmune reports whether a token is protected from external revocation.

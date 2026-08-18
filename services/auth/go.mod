@@ -10,7 +10,6 @@ require (
 	github.com/redis/go-redis/v9 v9.22.0
 	github.com/yuin/goldmark v1.8.5
 	golang.org/x/oauth2 v0.36.0
-	golang.org/x/time v0.15.0
 	gorm.io/driver/postgres v1.6.2
 	gorm.io/gorm v1.31.2
 )

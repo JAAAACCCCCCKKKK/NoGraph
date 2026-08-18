@@ -68,25 +68,46 @@ func TestAPITokenModelExcludesHash(t *testing.T) {
 	}
 }
 
-// TestIsUsable: revocation is the only reason a token stops working. Age is
-// deliberately not a factor.
-func TestIsUsable(t *testing.T) {
+// TestLivenessPredicates covers both halves of a distinction that is easy to
+// collapse: IsMutable is the authentication gate and answers only to
+// revocation, while IsUsable additionally answers to suspension and gates the
+// routes behind authz.RequireUsable.
+//
+// Every case names both expectations, so a change that quietly makes one
+// predicate track the other fails here. Age is deliberately not a factor in
+// either.
+func TestLivenessPredicates(t *testing.T) {
 	past := time.Now().UTC().Add(-time.Hour)
 
 	cases := []struct {
-		name  string
-		token models.APIToken
-		want  bool
+		name        string
+		token       models.APIToken
+		want        bool
+		wantMutable bool
 	}{
-		{"live", models.APIToken{}, true},
-		{"ancient but live", models.APIToken{CreatedAt: time.Now().UTC().AddDate(-10, 0, 0)}, true},
-		{"revoked", models.APIToken{RevokedAt: &past}, false},
+		{"live", models.APIToken{}, true, true},
+		{"ancient but live", models.APIToken{CreatedAt: time.Now().UTC().AddDate(-10, 0, 0)}, true, true},
+		{"revoked", models.APIToken{RevokedAt: &past}, false, false},
+		// The load-bearing row: a suspended token is NOT usable but IS still
+		// able to authenticate. Collapsing these two into one predicate turns
+		// every suspension into an opaque 401.
+		{"suspended", models.APIToken{Suspended: true}, false, true},
+		{"suspended but never revoked", models.APIToken{Suspended: true, RevokedAt: nil}, false, true},
+		// Revoking sets Suspended too, so this is the shape a revoked row
+		// actually has on disk. Neither flag may mask the other.
+		{"suspended and revoked", models.APIToken{Suspended: true, RevokedAt: &past}, false, false},
+		// A row revoked before migration 000007, or straight in the database:
+		// revocation alone still has to be decisive for both predicates.
+		{"revoked but not suspended", models.APIToken{Suspended: false, RevokedAt: &past}, false, false},
 	}
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			if got := tc.token.IsUsable(); got != tc.want {
 				t.Errorf("IsUsable = %v, want %v", got, tc.want)
+			}
+			if got := tc.token.IsMutable(); got != tc.wantMutable {
+				t.Errorf("IsMutable = %v, want %v", got, tc.wantMutable)
 			}
 		})
 	}

@@ -243,9 +243,12 @@ func TestNilCacheIsANoOp(t *testing.T) {
 	if _, ok := c.Get(context.Background(), "x"); ok {
 		t.Error("expected a nil *Cache to always miss")
 	}
-	// Must not panic.
+	// Must not panic. Every write is on this list, so a new one added
+	// without a nil guard fails here.
 	c.Set(context.Background(), "x", Entry{Valid: true})
 	c.Invalidate(context.Background(), "x")
+	c.Suspend(context.Background(), "x")
+	c.Forget(context.Background(), "x")
 }
 
 func TestCacheWithNilClientIsANoOp(t *testing.T) {
@@ -255,6 +258,8 @@ func TestCacheWithNilClientIsANoOp(t *testing.T) {
 	}
 	c.Set(context.Background(), "x", Entry{Valid: true})
 	c.Invalidate(context.Background(), "x")
+	c.Suspend(context.Background(), "x")
+	c.Forget(context.Background(), "x")
 }
 
 func TestGetFailsOpenWhenRedisUnavailable(t *testing.T) {
@@ -265,5 +270,169 @@ func TestGetFailsOpenWhenRedisUnavailable(t *testing.T) {
 
 	if _, ok := c.Get(context.Background(), "x"); ok {
 		t.Error("expected a miss when redis is unreachable")
+	}
+}
+
+// TestUsableRoundTripsInBothDirections is the flag that was previously
+// written and never read back: Set stored it, Get dropped it, and every
+// caller silently saw false on a cache hit. Nothing else notices, because a
+// miss re-derives the right answer from the database.
+func TestUsableRoundTripsInBothDirections(t *testing.T) {
+	c := newTestCache(t)
+
+	for _, usable := range []bool{true, false} {
+		entry := Entry{
+			TokenID:     uuid.New(),
+			UserID:      uuid.New(),
+			Permissions: map[string]bool{"tokens.revoke": true},
+			Valid:       true,
+			Usable:      usable,
+		}
+		c.Set(context.Background(), "hash1", entry)
+
+		got, ok := c.Get(context.Background(), "hash1")
+		if !ok {
+			t.Fatalf("expected a hit for usable=%v", usable)
+		}
+		if got.Usable != usable {
+			t.Errorf("Usable = %v, want %v", got.Usable, usable)
+		}
+		if !got.Valid {
+			t.Errorf("Valid was lost alongside Usable=%v", usable)
+		}
+	}
+}
+
+// TestSuspendLeavesTheEntryValid is the distinction between the two kinds of
+// moderation, at the level the cache sees it: a suspended token still
+// authenticates, so its entry must stay valid while only its usability goes.
+func TestSuspendLeavesTheEntryValid(t *testing.T) {
+	c := newTestCache(t)
+	entry := Entry{
+		TokenID:     uuid.New(),
+		UserID:      uuid.New(),
+		Permissions: map[string]bool{"tokens.revoke": true},
+		Valid:       true,
+		Usable:      true,
+	}
+	c.Set(context.Background(), "hash1", entry)
+
+	c.Suspend(context.Background(), "hash1")
+
+	got, ok := c.Get(context.Background(), "hash1")
+	if !ok {
+		t.Fatal("expected the entry to still be cached")
+	}
+	if !got.Valid {
+		t.Error("Suspend invalidated the entry; a suspended token must still authenticate")
+	}
+	if got.Usable {
+		t.Error("Suspend did not clear the usable flag")
+	}
+	// The identity and permissions must survive, since the token goes on
+	// using them everywhere outside RequireUsable.
+	if got.TokenID != entry.TokenID || got.UserID != entry.UserID {
+		t.Error("Suspend disturbed the entry's identity")
+	}
+	if !got.Permissions["tokens.revoke"] {
+		t.Error("Suspend dropped the entry's permissions")
+	}
+}
+
+// TestSuspendWritesNothingWhenNothingIsCached: a stub holding only a
+// usability flag is worse than no entry at all - Get would reject it as
+// missing its valid flag and fall back to the database anyway, while
+// setScript would refuse every fill for a whole TTL.
+func TestSuspendWritesNothingWhenNothingIsCached(t *testing.T) {
+	c := newTestCache(t)
+
+	c.Suspend(context.Background(), "hash1")
+
+	if _, ok := c.Get(context.Background(), "hash1"); ok {
+		t.Error("Suspend created a stub entry for an uncached token")
+	}
+
+	// And a later fill must not be refused by a leftover sentinel.
+	entry := Entry{TokenID: uuid.New(), UserID: uuid.New(), Valid: true, Usable: true}
+	c.Set(context.Background(), "hash1", entry)
+	got, ok := c.Get(context.Background(), "hash1")
+	if !ok {
+		t.Fatal("expected the fill to land")
+	}
+	if !got.Usable {
+		t.Error("a leftover sentinel blocked a legitimate fill")
+	}
+}
+
+// TestFillDoesNotResurrectAConcurrentSuspension is the suspension twin of
+// TestSetDoesNotResurrectAConcurrentInvalidation: a request that missed the
+// cache reads a still-usable token from the database, a suspension lands, and
+// only then does the first request's fill complete. The stale "usable" write
+// must not undo the suspension.
+func TestFillDoesNotResurrectAConcurrentSuspension(t *testing.T) {
+	c := newTestCache(t)
+
+	live := Entry{TokenID: uuid.New(), UserID: uuid.New(), Valid: true, Usable: true}
+	c.Set(context.Background(), "hash1", live)
+
+	// Suspension runs first, then the stale fill from the request that
+	// started before it finally completes.
+	c.Suspend(context.Background(), "hash1")
+	c.Set(context.Background(), "hash1", live)
+
+	got, ok := c.Get(context.Background(), "hash1")
+	if !ok {
+		t.Fatal("expected the entry to still be cached")
+	}
+	if got.Usable {
+		t.Error("a stale fill undid a suspension - the token would keep its powers for a full TTL")
+	}
+}
+
+// TestForgetClearsASuspensionSoAFillCanLand is what makes unsuspending take
+// effect at once: the sticky member has to go, or setScript would refuse every
+// fill and the token would stay powerless until the TTL lapsed.
+func TestForgetClearsASuspensionSoAFillCanLand(t *testing.T) {
+	c := newTestCache(t)
+
+	live := Entry{TokenID: uuid.New(), UserID: uuid.New(), Valid: true, Usable: true}
+	c.Set(context.Background(), "hash1", live)
+	c.Suspend(context.Background(), "hash1")
+
+	c.Forget(context.Background(), "hash1")
+
+	if _, ok := c.Get(context.Background(), "hash1"); ok {
+		t.Error("Forget left an entry behind")
+	}
+
+	c.Set(context.Background(), "hash1", live)
+	got, ok := c.Get(context.Background(), "hash1")
+	if !ok {
+		t.Fatal("expected the refill to land after Forget")
+	}
+	if !got.Usable {
+		t.Error("the refill was refused or written unusable; unsuspending would not take effect until the TTL lapsed")
+	}
+}
+
+// TestForgetDoesNotClearARevocation: Forget is the un-suspension tool, and
+// unsuspend refuses revoked tokens precisely so this combination cannot
+// arise - but if it ever did, dropping a revocation tombstone would be far
+// worse than leaving a suspension in place, so the difference is worth
+// stating.
+func TestForgetIsNotAWayToUndoRevocation(t *testing.T) {
+	c := newTestCache(t)
+
+	live := Entry{TokenID: uuid.New(), UserID: uuid.New(), Valid: true, Usable: true}
+	c.Set(context.Background(), "hash1", live)
+	c.Invalidate(context.Background(), "hash1")
+	c.Forget(context.Background(), "hash1")
+
+	// The tombstone is gone, so the cache no longer rejects on its own. This
+	// is exactly why handleUnsuspendToken refuses revoked tokens before ever
+	// reaching Forget: the database, not the cache, is what still holds the
+	// revocation.
+	if _, ok := c.Get(context.Background(), "hash1"); ok {
+		t.Error("expected Forget to have removed the tombstone entirely")
 	}
 }

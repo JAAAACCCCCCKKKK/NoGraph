@@ -30,6 +30,16 @@ type APIToken struct {
 	// TokenHash is never serialized — the json:"-" tag is load-bearing.
 	TokenHash string `json:"-" gorm:"size:64;not null;uniqueIndex:idx_api_tokens_token_hash"`
 
+	// Suspended is the reversible half of moderation, and a narrower one than
+	// revocation: a suspended token still authenticates and can still be
+	// listed, read and deleted by its owner, but every route mounted behind
+	// authz.RequireUsable refuses it. Nothing about it is permanent —
+	// /tokens/{id}/unsuspend puts it back.
+	//
+	// Revocation, below, is the one-way counterpart, and revoking also
+	// suspends, so a revoked token is never merely un-usable.
+	Suspended bool `json:"suspended" gorm:"not null;default:false"`
+
 	CreatedAt  time.Time  `json:"created_at" gorm:"not null;default:now()"`
 	LastUsedAt *time.Time `json:"last_used_at"`
 
@@ -44,5 +54,19 @@ type APIToken struct {
 // TableName pins the table name.
 func (APIToken) TableName() string { return "api_tokens" }
 
-// IsUsable reports whether the token may authenticate a request right now.
-func (t *APIToken) IsUsable() bool { return t.RevokedAt == nil }
+// IsUsable reports whether the token may exercise its full powers — the
+// routes behind authz.RequireUsable — as opposed to merely authenticating.
+// Suspension and revocation are independent reasons to say no: a suspended
+// token is held until someone unsuspends it, a revoked one for good.
+//
+// This is NOT the authentication gate. A token can fail this and still
+// authenticate; see IsMutable, which is the gate.
+func (t *APIToken) IsUsable() bool { return !t.Suspended && t.RevokedAt == nil }
+
+// IsMutable reports whether the token may authenticate a request at all.
+//
+// Only revocation stops that. Suspension deliberately does not: a suspended
+// caller still needs to read their own account and delete their own tokens,
+// and telling them nothing but 401 would leave them locked out with no way to
+// see why. IsUsable is what their suspension actually costs them.
+func (t *APIToken) IsMutable() bool { return t.RevokedAt == nil }
