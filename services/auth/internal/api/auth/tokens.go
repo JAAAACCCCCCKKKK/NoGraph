@@ -2,8 +2,10 @@ package auth
 
 import (
 	"context"
+	"encoding/json"
 	"log"
 	"net/http"
+	"strings"
 	"time"
 
 	"github.com/JAAAACCCCCCKKKK/nograph/internal/api/authz"
@@ -35,6 +37,17 @@ func (h *Handler) tokenRoutes(r chi.Router) {
 		r.Get("/", h.handleListTokens)
 		r.Delete("/{tokenID}", h.handleDeleteToken)
 
+		// Also the caller's own tokens, but a power rather than housekeeping:
+		// seeing your situation and freeing your own quota stay available
+		// under a suspension, editing does not. See authz.RequireUsable.
+		r.Group(func(r chi.Router) {
+			r.Use(authz.RequireUsable())
+			r.Post("/{tokenID}/rename", h.handleRenameToken)
+		})
+		r.Group(func(r chi.Router) {
+			r.Use(authz.RequireUsable())
+			r.Post("/{tokenID}/rename", h.handleRenameToken)
+		})
 		// Moderation. RequirePermission is layered on top of the RequireAuth
 		// this sub-router already sits behind.
 		//
@@ -416,6 +429,91 @@ func (h *Handler) handleUnsuspendToken(w http.ResponseWriter, r *http.Request) {
 	log.Printf("tokens: token %s unsuspended by user %s using token %s",
 		tokenID, actor.User.ID, actor.Token.ID)
 	httpx.WriteJSON(w, http.StatusOK, map[string]string{"message": "Token unsuspended"})
+}
+
+// TokenRenameRequest is the request body for renaming a token.
+// NewName is the new name for the token. It must be non-empty and at most maxTokenNameLen characters long.
+type TokenRenameRequest struct {
+	NewName string `json:"new_name"`
+}
+
+// handleRenameToken renames one of the caller's own tokens.
+//
+// The name is a display label and nothing else — no permission, quota or
+// liveness decision reads it — so this is the one token route that changes a
+// row without touching the auth cache: nothing cached can go stale.
+//
+// Ownership is the whole authorization story, and it lives in the WHERE
+// clause rather than in a row loaded and compared afterwards, exactly as in
+// handleDeleteToken. There is no cross-user form of this and no permission
+// that unlocks one; renaming somebody else's token is not a refused operation
+// but an absent one.
+//
+// A revoked or suspended token cannot be renamed. Editing is a power, not
+// housekeeping — the route sits behind authz.RequireUsable for the caller's
+// own token, and this WHERE clause is the same rule applied to the target.
+//
+// Every miss is the same 404: not found, not yours, or not in a renamable
+// state are deliberately indistinguishable. A 403 would confirm the ID exists
+// and let a caller enumerate other users' tokens, which is the reasoning
+// handleDeleteToken already documents.
+func (h *Handler) handleRenameToken(w http.ResponseWriter, r *http.Request) {
+	actor, ok := authz.PrincipalFromContext(r.Context())
+	if !ok {
+		authz.WriteUnauthorized(w)
+		return
+	}
+	tokenID, err := uuid.Parse(chi.URLParam(r, "tokenID"))
+	if err != nil {
+		httpx.WriteError(w, http.StatusBadRequest, "invalid token id")
+		return
+	}
+	var req TokenRenameRequest
+	var target models.APIToken
+
+	// Capped like every other body this service decodes.
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4<<10)).Decode(&req); err != nil {
+		httpx.WriteError(w, http.StatusBadRequest, "invalid request body")
+		return
+	}
+
+	// Trimmed before validating, so a name of pure whitespace is rejected
+	// rather than stored as a blank label its owner cannot tell apart. Unlike
+	// the issue flow there is no fallback to defaultTokenName: an explicit
+	// rename to nothing is a mistake worth reporting, not a default to apply.
+	name := strings.TrimSpace(req.NewName)
+	if name == "" {
+		httpx.WriteError(w, http.StatusBadRequest, "new_name is required")
+		return
+	}
+	if len(name) > maxTokenNameLen {
+		httpx.WriteError(w, http.StatusBadRequest, "name is too long")
+		return
+	}
+
+	res := h.DB.WithContext(r.Context()).
+		Clauses(clause.Returning{}).
+		Model(&target).
+		Where("id = ? AND user_id = ? AND revoked_at IS NULL AND suspended = FALSE",
+			tokenID, actor.User.ID).
+		UpdateColumn("name", name)
+	if res.Error != nil {
+		log.Printf("tokens: renaming: %v", res.Error)
+		httpx.WriteError(w, http.StatusInternalServerError, "could not rename token")
+		return
+	}
+	if res.RowsAffected != 1 {
+		httpx.WriteError(w, http.StatusNotFound, "token not found")
+		return
+	}
+
+	// Echo the stored name back: it is the trimmed form, which is not
+	// necessarily what the caller sent.
+	httpx.WriteJSON(w, http.StatusOK, map[string]string{
+		"message":  "Token renamed",
+		"token_id": target.ID.String(),
+		"name":     target.Name,
+	})
 }
 
 // tokenIsImmune reports whether a token is protected from external revocation.

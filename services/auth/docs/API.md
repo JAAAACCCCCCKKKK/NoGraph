@@ -82,7 +82,7 @@ hash can never leak through it.
 | Field | Type | Notes |
 | --- | --- | --- |
 | `id` | uuid | Use this in delete/revoke paths. |
-| `name` | string | User-chosen label. Untrusted text — escape on display. |
+| `name` | string | User-chosen label, changeable via [`/rename`](#post-authtokenstokenidrename--rename-your-own-token). Untrusted text — escape on display. |
 | `prefix` | string | e.g. `ngp_A1b2C3d4`. |
 | `created_at` | timestamp | |
 | `last_used_at` | timestamp \| null | Best-effort; null until first use. |
@@ -121,10 +121,15 @@ authenticates**. Its owner can still:
 - `DELETE /auth/tokens/{tokenID}` — including the suspended token itself
 
 What it loses is every privileged route, which answers **403**
-`this token is suspended and may not be used for this`. Today that is the
-moderation group (`/revoke`, `/suspend`, `/unsuspend`); any future route that
-reaches beyond a caller's own account — renaming, exporting, acting on other
+`this token is suspended and may not be used for this`: the moderation group
+(`/revoke`, `/suspend`, `/unsuspend`) and `/rename`. Any future route that is
+more than reading or tidying up one's own account — exporting, acting on other
 services — belongs behind the same gate.
+
+Note where `/rename` falls and why. Deleting a token is housekeeping and stays
+open; editing one is a power and does not. The dividing line is not "does this
+touch my own account" but "is this more than seeing my situation and freeing my
+own quota".
 
 The routes a suspended caller keeps are deliberate: someone who is held has to
 be able to see *that* they are held, and `suspended` in their token listing is
@@ -152,6 +157,7 @@ un-usable.
 | [`GET /auth/me`](#get-authme--this-account-and-this-token) | token | Account + this token |
 | [`GET /auth/tokens`](#get-authtokens--list-your-own-tokens) | token | List your own |
 | [`DELETE /auth/tokens/{tokenID}`](#delete-authtokenstokenid--delete-your-own-token) | token | Delete your own |
+| [`POST /auth/tokens/{tokenID}/rename`](#post-authtokenstokenidrename--rename-your-own-token) | token | Rename your own |
 | [`POST /auth/tokens/{tokenID}/revoke`](#post-authtokenstokenidrevoke--revoke-any-users-token) | `tokens.revoke` | Revoke anyone's |
 | [`POST /auth/tokens/{tokenID}/suspend`](#post-authtokenstokenidsuspend--suspend-any-users-token) | `tokens.revoke` | Suspend anyone's |
 | [`POST /auth/tokens/{tokenID}/unsuspend`](#post-authtokenstokenidunsuspend--lift-a-suspension) | `tokens.revoke` | Lift a suspension |
@@ -360,6 +366,42 @@ behind the suspension gate — see [Suspension](#suspension).
 | **401** | `a valid API token is required` |
 | **404** | `token not found` — also returned for someone else's token, and for an already-revoked one |
 | **500** | `could not delete token` |
+
+---
+
+### `POST /auth/tokens/{tokenID}/rename` — rename your own token
+
+Requires a token. No permission needed, but the caller's own token must not be
+suspended — renaming is a power, not housekeeping, so this route sits behind
+the suspension gate that `DELETE` deliberately does not. See
+[Suspension](#suspension).
+
+```json
+{ "new_name": "laptop" }
+```
+
+**Only your own tokens.** There is no cross-user form of this and no permission
+that unlocks one; renaming someone else's token is not a refused operation but
+an absent one. The target must also be neither revoked nor suspended.
+
+The name is trimmed before it is stored, and the stored form is echoed back —
+it is not necessarily the string you sent. A name that is empty or only
+whitespace is rejected rather than replaced with a default: an explicit rename
+to nothing is a mistake worth reporting.
+
+The name is a display label and nothing else. No permission, quota or liveness
+decision reads it, and renaming does not disturb the token itself — the secret,
+its permissions and its `created_at` are all untouched, and it keeps working
+across the rename.
+
+| Status | Body |
+| --- | --- |
+| **200** | `{ "message": "Token renamed", "name": "laptop" }` |
+| **400** | `invalid token id` · `invalid request body` · `new_name is required` · `name is too long` |
+| **401** | `a valid API token is required` |
+| **403** | `this token is suspended and may not be used for this` |
+| **404** | `token not found` — also returned for someone else's token, and for a revoked or suspended one |
+| **500** | `could not rename token` |
 
 ---
 
