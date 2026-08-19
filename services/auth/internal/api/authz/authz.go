@@ -110,7 +110,7 @@ func RequireAuth(db *gorm.DB, cache *authcache.Cache) func(http.Handler) http.Ha
 				return
 			}
 
-			touch(db, hash)
+			Touch(db, hash)
 
 			principal := &Principal{User: user, Token: &models.APIToken{ID: tokenID}, permissions: granted, usable: usable}
 			ctx := context.WithValue(r.Context(), principalContextKey, principal)
@@ -293,12 +293,12 @@ func authenticate(ctx context.Context, db *gorm.DB, hash string) (*models.User, 
 	return &user, &record, nil
 }
 
-// touch records last use, keyed by hash rather than the token's row ID so it
+// Touch records last use, keyed by hash rather than the token's row ID so it
 // works identically whether this request's identity came from the database
 // or from cache. It is best-effort: a failed bookkeeping write must never
 // reject an otherwise valid request, and it deliberately runs outside the
 // request context so a client disconnect does not cancel it.
-func touch(db *gorm.DB, hash string) {
+func Touch(db *gorm.DB, hash string) {
 	if err := db.Model(&models.APIToken{}).
 		Where("token_hash = ?", hash).
 		UpdateColumn("last_used_at", time.Now().UTC()).Error; err != nil &&

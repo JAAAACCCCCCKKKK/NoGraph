@@ -14,6 +14,7 @@ import (
 	"log"
 	"net/http"
 	"net/url"
+	"sort"
 	"strings"
 	"time"
 
@@ -73,6 +74,18 @@ func (h *Handler) Routes(r chi.Router) {
 		r.Get("/github/issue", h.handleGitHubIssue)
 		r.Get("/github/callback", h.handleGitHubCallback)
 		r.Post("/exchange", h.handleExchange)
+
+		// Public, and POST rather than GET: the hash rides in the body, so it
+		// stays out of access logs, proxy logs and browser history the way
+		// /exchange's handoff code does. A GET carrying a JSON body is also
+		// the one shape HTTP clients disagree about most.
+		//
+		// Unauthenticated is a deliberate choice, not an oversight: a caller
+		// must already hold the hash, which is a SHA-256 digest nobody can
+		// reverse or enumerate, so requiring a credential to ask about one
+		// would buy little and would mean every downstream service needed a
+		// token of its own before it could check anybody else's.
+		r.Post("/verify", h.handleVerify)
 
 		// Public by necessity: recovery exists for a caller with no usable
 		// token, so requiring one would defeat it (see recovery.go).
@@ -691,6 +704,229 @@ func (h *Handler) handleMe(w http.ResponseWriter, r *http.Request) {
 		AccountPermissions: ceiling,
 	})
 }
+
+// tokenHashLen is the length of a hex-encoded SHA-256 digest, which is what
+// srvauth.HashToken produces and what api_tokens.token_hash is sized for.
+const tokenHashLen = 64
+
+// verifyRequest carries the hash of the token a downstream service was
+// presented with. The plaintext deliberately never appears here: a service
+// hashes what its own caller gave it and asks about the digest, so the secret
+// stops at that service's boundary and this one learns nothing it could
+// replay.
+type verifyRequest struct {
+	Hash string `json:"hash"`
+}
+
+// verifyResponse is the actor a hash resolves to.
+//
+// ID is the token's row ID, not its owner's. That is the identifier a
+// downstream service should key its own records on: authorization in this
+// service hangs off the token rather than the account (see authz.Principal),
+// so two tokens of the same person are two different actors with different
+// powers, and collapsing them to a user ID would silently widen both.
+type verifyResponse struct {
+	ID          uuid.UUID `json:"id"`
+	Usable      bool      `json:"usable"`
+	Permissions []string  `json:"permissions"`
+}
+
+// handleVerify answers, for another service, whether a token hash names a real
+// token and what that token may do.
+//
+//   - 400 — not a well-formed question. Checked before any query, so a
+//     malformed guess never costs a lookup.
+//   - 401 — no token has this hash.
+//   - 403 — it exists but is suspended or revoked. Carries the full body, with
+//     usable false, so a refusing service can still name the actor.
+//
+// RequireAuth collapses all three into one opaque 401, because a caller
+// presenting a credential must not learn why it was refused. Here the caller
+// is a service asking about somebody else's, and needs to tell "reject" from
+// "tell the user their access is on hold". Nothing leaks: holding the hash is
+// already the hard part.
+//
+// It answers from the auth cache where it can, which for a service calling
+// this per request is most of the time. That works because the cache
+// distinguishes a revoked token from a deleted one (see authcache.Delete),
+// which is exactly the 403-versus-401 line this endpoint draws; a tombstone
+// that predates that distinction, or has lost the rest of its entry, falls
+// through to the database rather than guessing.
+func (h *Handler) handleVerify(w http.ResponseWriter, r *http.Request) {
+	var req verifyRequest
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4<<10)).Decode(&req); err != nil {
+		httpx.WriteError(w, http.StatusBadRequest, "invalid request body")
+		return
+	}
+
+	hash := strings.ToLower(strings.TrimSpace(req.Hash))
+	if !validTokenHash(hash) {
+		httpx.WriteError(w, http.StatusBadRequest,
+			"hash must be a hex-encoded SHA-256 digest of the token")
+		return
+	}
+
+	body, ok, err := h.verifyFromCache(r.Context(), hash)
+	if !ok {
+		body, err = h.verifyFromDatabase(r.Context(), hash)
+	}
+	switch {
+	case errors.Is(err, errNoSuchToken):
+		httpx.WriteError(w, http.StatusUnauthorized, "no token matches this hash")
+		return
+	case err != nil:
+		log.Printf("auth: verifying token: %v", err)
+		httpx.WriteError(w, http.StatusInternalServerError, "could not verify token")
+		return
+	}
+
+	if !body.Usable {
+		httpx.WriteJSON(w, http.StatusForbidden, body)
+		return
+	}
+
+	// A downstream service resolving a token is that token being used, and
+	// without this a credential used only through this endpoint would look
+	// untouched forever - which is precisely the signal someone reads before
+	// deciding whether a token is worth keeping.
+	//
+	// Deliberately only on the success path, matching RequireAuth: a token
+	// that is refused was not used. And deliberately only after the lookup
+	// succeeded, which is what keeps an unauthenticated endpoint from being a
+	// write amplifier - a caller with no valid hash is answered 400 or 401
+	// having caused no write at all, and a caller who does hold one could
+	// already drive the same write against any authenticated route.
+	authz.Touch(h.DB, hash)
+
+	httpx.WriteJSON(w, http.StatusOK, body)
+}
+
+// errNoSuchToken is the "nothing has this hash" case, kept distinct from a
+// real failure so the caller can tell a 401 from a 500.
+var errNoSuchToken = errors.New("no such token")
+
+// verifyFromCache answers a verify from a cached entry, reporting ok false
+// when the cache cannot settle the question and the database must.
+//
+// Three things can be true of an entry, and only two of them are answerable:
+//
+//   - the row was deleted, so there is nothing to report - errNoSuchToken,
+//     with no database read. This is what makes the cache usable here at all;
+//     without authcache.Delete's separate tombstone a dead entry could equally
+//     mean revoked, and the two get different status codes.
+//   - the entry still carries a token ID, so it carries everything the answer
+//     needs, whether the token is live, suspended or revoked.
+//   - anything else - a bare tombstone, an entry written before this endpoint
+//     existed - is not an answer, and says so rather than guessing.
+func (h *Handler) verifyFromCache(ctx context.Context, hash string) (verifyResponse, bool, error) {
+	entry, ok := h.AuthCache.Get(ctx, hash)
+	if !ok {
+		return verifyResponse{}, false, nil
+	}
+	if entry.Deleted {
+		return verifyResponse{}, true, errNoSuchToken
+	}
+	if entry.TokenID == uuid.Nil {
+		return verifyResponse{}, false, nil
+	}
+
+	names := make([]string, 0, len(entry.Permissions))
+	for name := range entry.Permissions {
+		names = append(names, name)
+	}
+	// Sorted to match the database path, which orders by permission name, so
+	// a caller sees one stable order however the answer was reached.
+	sort.Strings(names)
+
+	return verifyResponse{
+		ID: entry.TokenID,
+		// Valid is "may authenticate" and Usable is "may exercise its
+		// powers"; a token needs both, and revocation clears the first.
+		Usable:      entry.Valid && entry.Usable,
+		Permissions: names,
+	}, true, nil
+}
+
+// verifyFromDatabase answers a verify from the row itself, and warms the cache
+// with what it learned.
+//
+// The fill is what makes this endpoint cheap under the load it is built for:
+// downstream services calling it per request populate the same entries
+// RequireAuth reads, and vice versa, so the two paths warm each other.
+//
+// A hash with no row is deliberately not cached. Negative-caching it would let
+// anyone mint an unbounded number of Redis keys by posting well-formed random
+// digests, and there is nothing to protect anyway - a hash that names nothing
+// today cannot come to name something tomorrow.
+func (h *Handler) verifyFromDatabase(ctx context.Context, hash string) (verifyResponse, error) {
+	var record models.APIToken
+	err := h.DB.WithContext(ctx).
+		Where("token_hash = ?", hash).
+		First(&record).Error
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		return verifyResponse{}, errNoSuchToken
+	}
+	if err != nil {
+		return verifyResponse{}, err
+	}
+
+	granted, err := permissionsByToken(h.DB.WithContext(ctx), []uuid.UUID{record.ID})
+	if err != nil {
+		// Failing open would understate the token's powers rather than
+		// overstate them, but a downstream service cannot tell the difference
+		// between "no permissions" and "we could not look", so this is an
+		// error rather than an empty set - the same call authz makes.
+		return verifyResponse{}, err
+	}
+
+	// Non-nil so an ordinary token serializes as [] rather than null.
+	names := granted[record.ID]
+	if names == nil {
+		names = []string{}
+	}
+
+	set := make(map[string]bool, len(names))
+	for _, name := range names {
+		set[name] = true
+	}
+	// Valid mirrors what authz caches: whether the token may authenticate,
+	// which revocation stops and suspension does not.
+	h.AuthCache.Set(ctx, hash, authcache.Entry{
+		TokenID:     record.ID,
+		UserID:      record.UserID,
+		Permissions: set,
+		Valid:       record.IsMutable(),
+		Usable:      record.IsUsable(),
+	})
+
+	return verifyResponse{
+		ID:          record.ID,
+		Usable:      record.IsUsable(),
+		Permissions: names,
+	}, nil
+}
+
+// validTokenHash reports whether s is shaped like the digest HashToken
+// produces: exactly tokenHashLen lowercase hex characters. Callers normalise
+// case first.
+//
+// Checking the shape before querying means a malformed guess is answered
+// without touching the database, the same reason readRecoveryCode screens on
+// the code's prefix.
+func validTokenHash(s string) bool {
+	if len(s) != tokenHashLen {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if (c < '0' || c > '9') && (c < 'a' || c > 'f') {
+			return false
+		}
+	}
+	return true
+}
+
+// helpers
 
 // accountPermissions returns the names in a user's ceiling, sorted.
 func (h *Handler) accountPermissions(ctx context.Context, userID uuid.UUID) ([]string, error) {

@@ -44,6 +44,11 @@ through to anything else.
 return the same body, with a `WWW-Authenticate: Bearer realm="nograph"` header.
 Do not parse it to distinguish cases; the distinction is withheld on purpose.
 
+[`POST /auth/verify`](#post-authverify--resolve-a-token-hash-for-another-service)
+is the one deliberate exception, and it is not a contradiction: there the
+caller is a service asking about *somebody else's* credential rather than
+presenting its own, so it needs to tell "no such token" from "on hold".
+
 **403 vs 404.** A 403 means "you are authenticated and this is refused"
 (missing permission, **suspended token**, protected token, quota exhausted). A 404 on a token route
 means "not found, not yours, or not in a deletable state" — deliberately
@@ -85,7 +90,7 @@ hash can never leak through it.
 | `name` | string | User-chosen label, changeable via [`/rename`](#post-authtokenstokenidrename--rename-your-own-token). Untrusted text — escape on display. |
 | `prefix` | string | e.g. `ngp_A1b2C3d4`. |
 | `created_at` | timestamp | |
-| `last_used_at` | timestamp \| null | Best-effort; null until first use. |
+| `last_used_at` | timestamp \| null | Best-effort; null until first use. Advanced by any authenticated request and by a successful [`/auth/verify`](#post-authverify--resolve-a-token-hash-for-another-service). |
 | `suspended` | bool | `true` means the token still authenticates but is refused on privileged routes. Revoking also sets it. |
 | `revoked_at` | timestamp \| null | Non-null means revoked. Still consumes quota. |
 | `permissions` | string[] | `[]` for an ordinary token. |
@@ -154,6 +159,7 @@ un-usable.
 | [`GET /auth/github/issue`](#get-authgithubissue--request-a-token) | — | Request a token |
 | [`GET /auth/github/callback`](#get-authgithubcallback--issuance-completes) | — | Issuance completes |
 | [`POST /auth/exchange`](#post-authexchange--trade-a-handoff-code-for-a-token) | — | Trade a handoff code |
+| [`POST /auth/verify`](#post-authverify--resolve-a-token-hash-for-another-service) | — | Resolve a token hash |
 | [`GET /auth/me`](#get-authme--this-account-and-this-token) | token | Account + this token |
 | [`GET /auth/tokens`](#get-authtokens--list-your-own-tokens) | token | List your own |
 | [`DELETE /auth/tokens/{tokenID}`](#delete-authtokenstokenid--delete-your-own-token) | token | Delete your own |
@@ -283,6 +289,61 @@ code both run it, and exactly one wins. Codes expire after one minute.
 | **401** | `invalid or expired handoff code` — same body for unknown, already used, and expired |
 | **403** | quota exhausted (see above) |
 | **500** | `could not issue a token` |
+
+---
+
+### `POST /auth/verify` — resolve a token hash for another service
+
+Public. Answers whether a token hash names a real token, and what that token
+may do. This is the integration point for a second service that receives
+`ngp_…` credentials from its own users and needs to know who is calling.
+
+```json
+{ "hash": "<hex sha256 of the token>" }
+```
+
+**Send the hash, never the token.** The calling service hashes what it was
+presented with and asks about the digest, so the secret stops at that service's
+boundary. Case is normalised, so either casing of the hex is accepted.
+
+**`id` is the token's ID, not the user's**, and it is the identifier to key
+your own records on. Authorization here hangs off the token rather than the
+account, so two tokens belonging to one person are two different actors with
+different powers — collapsing them to a user ID would silently widen both.
+
+Unlike every other endpoint, the three failure modes are distinguished on
+purpose: a service needs to tell "no such token" from "this one is on hold" to
+decide whether to reject a request outright or tell its user their access is
+suspended. Nothing leaks by doing so, because possessing the hash is already
+the hard part — it is a SHA-256 digest, not reversible and not enumerable.
+
+The **403** carries the same body as the 200, with `"usable": false`, so a
+refusing service can still name the actor in a log or an audit trail.
+
+No credential is required to call this. A caller must already hold a hash to
+ask about one, so demanding a token would mean every downstream service needed
+one of its own before it could check anybody else's.
+
+**Answers are cached**, so a service calling this per request mostly costs no
+database queries at all. Moderation reaches the cache immediately, so a
+revocation, suspension or deletion shows up on the very next call rather than
+after a TTL — the one thing that lags is an edit made directly in the database,
+which no endpoint here promises to notice.
+
+**A successful verify updates the token's `last_used_at`**, exactly as
+presenting it on any authenticated route does — resolving a token on a
+service's behalf is that token being used, and without it a credential reaching
+the world only through this endpoint would read as dormant forever. A refused
+call records nothing: a token that was rejected was not used, and a caller
+holding no valid hash is answered before any write happens.
+
+| Status | Body |
+| --- | --- |
+| **200** | `{ "id": "…", "usable": true, "permissions": ["tokens.revoke"] }` |
+| **400** | `invalid request body` · `hash must be a hex-encoded SHA-256 digest of the token` |
+| **401** | `no token matches this hash` — nothing has this hash |
+| **403** | `{ "id": "…", "usable": false, "permissions": [] }` — it exists, but is suspended or revoked |
+| **500** | `could not verify token` |
 
 ---
 

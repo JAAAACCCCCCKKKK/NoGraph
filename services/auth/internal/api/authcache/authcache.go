@@ -4,9 +4,17 @@
 // not re-run the token-by-hash lookup and the permission join on every one.
 //
 // Each cached entry is a single Redis sorted set keyed by the token's hash,
-// holding four logical fields as members: the owning user, the token's
-// granted permissions, a validity flag, and a usability flag (whether the
-// token is suspended - see authz.RequireUsable). The set is a plain "bag of
+// holding five logical fields as members: the owning user, the token's
+// granted permissions, a validity flag (may it authenticate), a usability
+// flag (is it suspended - see authz.RequireUsable), and an existence flag
+// (does the row still exist at all).
+//
+// Existence is separate from validity because two callers ask different
+// questions of the same entry. RequireAuth only wants "may this authenticate",
+// for which revoked and deleted are the same answer. auth.handleVerify has to
+// tell them apart - a revoked token exists and is refused, a deleted one is
+// not there to refuse - so Invalidate and Delete write distinguishable
+// tombstones. The set is a plain "bag of
 // members" - the score on every member is the same fixed value - so a cache
 // hit is one ZRANGE away from every field at once, and revocation (see
 // Invalidate) can flip the validity flag with ZREM+ZADD. A hash would be no
@@ -20,10 +28,10 @@
 // refuses to cache a permission set that contains one rather than silently
 // mis-storing it.
 //
-// The usability flag is written with a "usable:" prefix rather than as a bare
-// sentinel, so it needs no reservation of its own: no permission name can
-// collide with it unless it contains a colon, which is already true of the
-// "user:" and "token:" members.
+// The usability and existence flags are written with "usable:" and "exists:"
+// prefixes rather than as bare sentinels, so they need no reservation of their
+// own: no permission name can collide with them unless it contains a colon,
+// which is already true of the "user:" and "token:" members.
 //
 // The package is nil-safe throughout: a Cache built with a nil client (i.e.
 // REDIS_URL unset, see internal/config) makes every Get a miss and every
@@ -77,6 +85,13 @@ const (
 	usableHeld  = usablePrefix + "held"
 )
 
+// existsFalse marks a hash whose token row is gone. There is deliberately no
+// "exists:true" counterpart: an entry without this member describes a token
+// that still exists, which keeps every pre-existing entry reading correctly
+// and keeps the dangerous claim - "this token is still there" - the one that
+// has to be written rather than assumed.
+const existsFalse = "exists:false"
+
 // redisTimeout bounds every call to Redis, so an unreachable or slow cache
 // degrades to "treat as a miss" / "skip the write" rather than stalling the
 // request that triggered it.
@@ -101,10 +116,21 @@ type Entry struct {
 	// Valid == false must be trusted and rejected without consulting the
 	// database, since Invalidate is what keeps it in sync with revocation.
 	Valid bool
-	// Usable mirrors APIToken.IsUsable() - false once the token is
-	// suspended. It is meaningful only when Valid is true: a token that
-	// cannot authenticate never reaches a usability check.
+	// Usable mirrors APIToken.IsUsable() - false once the token is suspended
+	// or revoked. RequireAuth reaches it only when Valid is true, since a
+	// token that cannot authenticate never reaches a usability check, but
+	// handleVerify reads it on a revoked entry too and Invalidate keeps it
+	// truthful there.
 	Usable bool
+	// Deleted marks a hash whose row was hard deleted - the one case a caller
+	// must not report as a refusal, because there is nothing there to refuse.
+	// False for everything else, including revoked tokens, whose rows survive
+	// as tombstones.
+	//
+	// Phrased as the negative on purpose. A zero Entry must not claim a token
+	// still exists any more than it must claim one is valid, and every field
+	// here reads as "nothing special is true of this token" when unset.
+	Deleted bool
 }
 
 // Cache reads and writes cached token lookups. The zero value, and a Cache
@@ -168,6 +194,8 @@ func (c *Cache) Get(ctx context.Context, tokenHash string) (entry Entry, ok bool
 			entry.Usable, sawUsable = true, true
 		case m == usableFalse, m == usableHeld:
 			entry.Usable, sawUsable = false, true
+		case m == existsFalse:
+			entry.Deleted = true
 		case strings.HasPrefix(m, userPrefix):
 			id, err := uuid.Parse(strings.TrimPrefix(m, userPrefix))
 			if err != nil {
@@ -220,6 +248,11 @@ func (c *Cache) Get(ctx context.Context, tokenHash string) (entry Entry, ok bool
 // fill of an already-suspended token writes the non-sticky usable:false - so
 // this refuses stale writes without making every such entry permanent.
 //
+// Deletion needs no condition of its own: Delete writes FALSE alongside its
+// exists:false member precisely so the check above covers it, which is the
+// strongest version of the same reason - the row is gone, so a fill can only
+// ever be describing a stale read.
+//
 // KEYS[1] = cache key
 // ARGV[1] = TTL in seconds
 // ARGV[2:] = every member to write (see Set)
@@ -267,6 +300,13 @@ func (c *Cache) Set(ctx context.Context, tokenHash string, entry Entry) {
 		validMember(entry.Valid),
 		usableMember(entry.Usable),
 	)
+	// Only the negative is ever written; its absence means the row is there.
+	// Set is always called with a row in hand, so this is here for
+	// completeness rather than because any caller passes it - Delete is what
+	// records a deletion.
+	if entry.Deleted {
+		members = append(members, existsFalse)
+	}
 	for name := range entry.Permissions {
 		if !ValidPermissionName(name) {
 			log.Printf("authcache: refusing to cache reserved/invalid permission name %q", name)
@@ -288,17 +328,25 @@ func (c *Cache) Set(ctx context.Context, tokenHash string, entry Entry) {
 
 // Invalidate flips a cached entry's valid flag to FALSE immediately, without
 // waiting for Set's TTL to lapse - this is what makes revocation
-// (internal/api/auth's handleRevokeToken and handleDeleteToken) take effect
-// on the very next request even though the token was already cached as
-// valid.
+// (internal/api/auth's handleRevokeToken) take effect on the very next
+// request even though the token was already cached as valid.
+//
+// This is revocation's tombstone specifically: the row survives, so the entry
+// keeps saying the token exists, and everything else it holds - the token ID
+// and permissions - is left in place for auth.handleVerify to answer from.
+// Deletion is Delete, which says the opposite.
+//
+// The usable flag is pulled down with the valid flag. A revoked token is not
+// usable either, and leaving a stale usable:true behind would have handleVerify
+// reporting a revoked credential as usable off an otherwise correct entry.
 //
 // It works whether or not the token was cached yet: if this is the first
-// write for the key, it creates a tombstone holding only the FALSE member,
-// which is enough for Get to report the token invalid without the caller
-// ever having to reconstruct the rest of the entry. Best-effort, like Set -
-// if Redis is unreachable, Get will fail open to a cache miss too, and the
-// database (already updated by the caller before Invalidate runs) remains
-// the source of truth.
+// write for the key, it creates a tombstone holding only the flags, which is
+// enough for Get to report the token invalid without the caller ever having
+// to reconstruct the rest of the entry. Best-effort, like Set - if Redis is
+// unreachable, Get will fail open to a cache miss too, and the database
+// (already updated by the caller before Invalidate runs) remains the source
+// of truth.
 func (c *Cache) Invalidate(ctx context.Context, tokenHash string) {
 	if !c.enabled() {
 		return
@@ -309,11 +357,50 @@ func (c *Cache) Invalidate(ctx context.Context, tokenHash string) {
 
 	key := keyPrefix + tokenHash
 	pipe := c.Client.TxPipeline()
-	pipe.ZRem(ctx, key, validTrue)
-	pipe.ZAdd(ctx, key, redis.Z{Score: memberScore, Member: validFalse})
+	pipe.ZRem(ctx, key, validTrue, usableTrue, usableHeld)
+	pipe.ZAdd(ctx, key,
+		redis.Z{Score: memberScore, Member: validFalse},
+		redis.Z{Score: memberScore, Member: usableFalse},
+	)
 	pipe.Expire(ctx, key, c.TTL)
 	if _, err := pipe.Exec(ctx); err != nil {
 		log.Printf("authcache: invalidating cache entry: %v", err)
+	}
+}
+
+// Delete records that a hash has no token at all, because the row was hard
+// deleted (internal/api/auth's handleDeleteToken and handleRecoveryDeleteToken).
+//
+// The difference from Invalidate is the whole reason both exist. Both stop the
+// token authenticating, and RequireAuth cannot tell them apart or care. But a
+// revoked token still exists and is refused, while a deleted one is simply not
+// there, and auth.handleVerify answers those with different status codes - so
+// the cache has to remember which happened.
+//
+// Everything else in the entry is dropped rather than kept: there is no row
+// left for any of it to describe, and an identity left lying around is worth
+// less than the certainty that nothing stale survives. setScript refuses to
+// overwrite this member, so a fill already in flight cannot resurrect the
+// entry. Best-effort, like Set and Invalidate.
+func (c *Cache) Delete(ctx context.Context, tokenHash string) {
+	if !c.enabled() {
+		return
+	}
+
+	ctx, cancel := context.WithTimeout(ctx, redisTimeout)
+	defer cancel()
+
+	key := keyPrefix + tokenHash
+	pipe := c.Client.TxPipeline()
+	pipe.Del(ctx, key)
+	pipe.ZAdd(ctx, key,
+		redis.Z{Score: memberScore, Member: validFalse},
+		redis.Z{Score: memberScore, Member: usableFalse},
+		redis.Z{Score: memberScore, Member: existsFalse},
+	)
+	pipe.Expire(ctx, key, c.TTL)
+	if _, err := pipe.Exec(ctx); err != nil {
+		log.Printf("authcache: recording a deleted token: %v", err)
 	}
 }
 

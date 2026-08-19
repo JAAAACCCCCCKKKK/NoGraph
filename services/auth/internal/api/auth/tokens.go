@@ -226,8 +226,10 @@ func (h *Handler) handleDeleteToken(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Deletion is permanent, so the cache must stop trusting this hash right
-	// away rather than waiting out its TTL - see authcache.Invalidate.
-	h.AuthCache.Invalidate(r.Context(), deleted.TokenHash)
+	// away rather than waiting out its TTL. Delete rather than Invalidate:
+	// the row is gone, not merely dead, and /auth/verify answers those two
+	// with different status codes - see authcache.Delete.
+	h.AuthCache.Delete(r.Context(), deleted.TokenHash)
 
 	httpx.WriteJSON(w, http.StatusOK, map[string]string{"message": "Token deleted"})
 }

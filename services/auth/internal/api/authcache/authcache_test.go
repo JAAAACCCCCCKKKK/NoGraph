@@ -436,3 +436,134 @@ func TestForgetIsNotAWayToUndoRevocation(t *testing.T) {
 		t.Error("expected Forget to have removed the tombstone entirely")
 	}
 }
+
+// TestDeleteRecordsThatTheRowIsGone: the tombstone Delete writes has to be
+// distinguishable from Invalidate's, because auth.handleVerify answers the two
+// with different status codes.
+func TestDeleteRecordsThatTheRowIsGone(t *testing.T) {
+	c := newTestCache(t)
+	entry := Entry{
+		TokenID:     uuid.New(),
+		UserID:      uuid.New(),
+		Permissions: map[string]bool{"tokens.revoke": true},
+		Valid:       true,
+		Usable:      true,
+	}
+	c.Set(context.Background(), "hash1", entry)
+
+	c.Delete(context.Background(), "hash1")
+
+	got, ok := c.Get(context.Background(), "hash1")
+	if !ok {
+		t.Fatal("expected a tombstone to remain")
+	}
+	if !got.Deleted {
+		t.Error("Delete did not record that the row is gone")
+	}
+	if got.Valid || got.Usable {
+		t.Errorf("a deleted token must be neither valid nor usable, got valid=%v usable=%v", got.Valid, got.Usable)
+	}
+	// Nothing is left to describe, so nothing is kept.
+	if got.TokenID != uuid.Nil {
+		t.Error("Delete kept an identity for a row that no longer exists")
+	}
+}
+
+// TestInvalidateSaysTheRowStillExists is the counterpart, and the reason both
+// methods exist: a revoked token is refused, a deleted one is absent.
+func TestInvalidateSaysTheRowStillExists(t *testing.T) {
+	c := newTestCache(t)
+	entry := Entry{
+		TokenID:     uuid.New(),
+		UserID:      uuid.New(),
+		Permissions: map[string]bool{"tokens.revoke": true},
+		Valid:       true,
+		Usable:      true,
+	}
+	c.Set(context.Background(), "hash1", entry)
+
+	c.Invalidate(context.Background(), "hash1")
+
+	got, ok := c.Get(context.Background(), "hash1")
+	if !ok {
+		t.Fatal("expected the entry to still be cached")
+	}
+	if got.Deleted {
+		t.Error("Invalidate recorded the row as gone; revocation leaves it in place")
+	}
+	if got.Valid {
+		t.Error("Invalidate did not clear the valid flag")
+	}
+	// A revoked token is not usable either. Leaving this set would have
+	// handleVerify report a revoked credential as usable off an otherwise
+	// correct entry.
+	if got.Usable {
+		t.Error("Invalidate left the usable flag set on a revoked entry")
+	}
+	// The rest survives, which is what lets a revoked token be answered from
+	// cache rather than costing a database read.
+	if got.TokenID != entry.TokenID {
+		t.Error("Invalidate dropped the token id a 403 needs")
+	}
+	if !got.Permissions["tokens.revoke"] {
+		t.Error("Invalidate dropped the permissions a 403 reports")
+	}
+}
+
+// TestInvalidateClearsAHeldFlagToo: a suspended token that is then revoked
+// must not keep its sticky usable:held member, or the entry would disagree
+// with itself about why it is unusable.
+func TestInvalidateClearsAHeldFlagToo(t *testing.T) {
+	c := newTestCache(t)
+	entry := Entry{TokenID: uuid.New(), UserID: uuid.New(), Valid: true, Usable: true}
+	c.Set(context.Background(), "hash1", entry)
+	c.Suspend(context.Background(), "hash1")
+	c.Invalidate(context.Background(), "hash1")
+
+	got, ok := c.Get(context.Background(), "hash1")
+	if !ok {
+		t.Fatal("expected the entry to still be cached")
+	}
+	if got.Valid || got.Usable || got.Deleted {
+		t.Errorf("expected revoked-but-present, got valid=%v usable=%v deleted=%v",
+			got.Valid, got.Usable, got.Deleted)
+	}
+}
+
+// TestDeletedTokenIsNeverResurrected: the row is gone, so any fill still in
+// flight can only be describing a stale read. This is the strongest form of
+// the race setScript already guards for revocation and suspension.
+func TestDeletedTokenIsNeverResurrected(t *testing.T) {
+	c := newTestCache(t)
+	live := Entry{TokenID: uuid.New(), UserID: uuid.New(), Valid: true, Usable: true}
+	c.Set(context.Background(), "hash1", live)
+
+	// The delete lands, then the fill from a request that started before it.
+	c.Delete(context.Background(), "hash1")
+	c.Set(context.Background(), "hash1", live)
+
+	got, ok := c.Get(context.Background(), "hash1")
+	if !ok {
+		t.Fatal("expected the tombstone to remain")
+	}
+	if !got.Deleted || got.Valid {
+		t.Error("a stale fill resurrected a deleted token")
+	}
+}
+
+// TestAnEntryWithoutTheExistsMemberIsNotDeleted pins the direction of the
+// default. Absence has to mean "still there", so that entries written before
+// the flag existed keep reading correctly - and so that a zero Entry cannot
+// accidentally claim a token was deleted.
+func TestAnEntryWithoutTheExistsMemberIsNotDeleted(t *testing.T) {
+	c := newTestCache(t)
+	c.Set(context.Background(), "hash1", Entry{TokenID: uuid.New(), Valid: true, Usable: true})
+
+	got, ok := c.Get(context.Background(), "hash1")
+	if !ok {
+		t.Fatal("expected a hit")
+	}
+	if got.Deleted {
+		t.Error("an ordinary entry reads as deleted")
+	}
+}

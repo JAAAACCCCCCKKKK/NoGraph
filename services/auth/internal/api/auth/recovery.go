@@ -198,6 +198,9 @@ func (h *Handler) handleRecoveryDeleteToken(w http.ResponseWriter, r *http.Reque
 	}
 
 	var remaining int
+	// Captured inside the transaction so the cache can be told about the row
+	// after it commits; see below.
+	var deleted models.APIToken
 	err = h.DB.WithContext(r.Context()).Transaction(func(tx *gorm.DB) error {
 		user, err := findUserByRecoveryCode(tx, code)
 		if err != nil {
@@ -227,8 +230,11 @@ func (h *Handler) handleRecoveryDeleteToken(w http.ResponseWriter, r *http.Reque
 			return gorm.ErrRecordNotFound
 		}
 
-		res := tx.Where("id = ? AND user_id = ? AND revoked_at IS NULL", tokenID, locked.ID).
-			Delete(&models.APIToken{})
+		// Returning captures the deleted row's token_hash in this same query,
+		// so the cache write below costs no extra round trip.
+		res := tx.Clauses(clause.Returning{}).
+			Where("id = ? AND user_id = ? AND revoked_at IS NULL", tokenID, locked.ID).
+			Delete(&deleted)
 		if res.Error != nil {
 			return res.Error
 		}
@@ -252,6 +258,14 @@ func (h *Handler) handleRecoveryDeleteToken(w http.ResponseWriter, r *http.Reque
 		writeRecoveryRejected(w)
 		return
 	}
+
+	// The same eviction handleDeleteToken does, and for the same reason: this
+	// route destroys a row, so a cached entry describing it has to go now
+	// rather than at the end of its TTL, or the deleted credential keeps
+	// authenticating. Deliberately after the transaction commits - evicting
+	// for a delete that then rolled back would be a lie in the other
+	// direction.
+	h.AuthCache.Delete(r.Context(), deleted.TokenHash)
 
 	httpx.WriteJSON(w, http.StatusOK, map[string]any{
 		"message":             "Token deleted. A quota slot is now free; request a new token from the provider.",
