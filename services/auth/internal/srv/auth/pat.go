@@ -10,7 +10,7 @@ import (
 )
 
 const (
-	// TokenPrefix marks a NoGraph access token. A fixed, recognisable prefix
+	// TokenPrefix marks a NoGraph-Auth access token. A fixed, recognisable prefix
 	// lets secret scanners and log filters spot a leaked credential.
 	TokenPrefix = "ngp_"
 

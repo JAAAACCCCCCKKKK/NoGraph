@@ -48,3 +48,38 @@ func TestRouterMountsEveryPackage(t *testing.T) {
 		})
 	}
 }
+
+// TestProbesAreNotRateLimited pins the one exemption in NewRouter. A probe
+// that gets a 429 looks exactly like a dead replica, so an orchestrator would
+// restart or drain a process that was merely busy — the rate limiter would
+// turn a traffic spike into an outage.
+func TestProbesAreNotRateLimited(t *testing.T) {
+	s := testServer(t)
+	// A budget of one request, so anything metered is refused immediately.
+	s.Cfg.RateLimitRPS = 0.0001
+	s.Cfg.RateLimitBurst = 1
+	handler := NewRouter(s)
+
+	// Spend the budget on a metered route, and confirm it really is spent.
+	drain := func() int {
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/", nil))
+		return rec.Code
+	}
+	if code := drain(); code != http.StatusOK {
+		t.Fatalf("first metered request: expected 200, got %d", code)
+	}
+	if code := drain(); code != http.StatusTooManyRequests {
+		t.Fatalf("second metered request: expected the budget to be exhausted (429), got %d", code)
+	}
+
+	for _, path := range []string{"/healthz", "/readyz"} {
+		for i := range 3 {
+			rec := httptest.NewRecorder()
+			handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, path, nil))
+			if rec.Code == http.StatusTooManyRequests {
+				t.Errorf("%s was rate limited on request %d", path, i+1)
+			}
+		}
+	}
+}

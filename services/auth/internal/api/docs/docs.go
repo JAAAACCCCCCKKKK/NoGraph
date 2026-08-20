@@ -16,7 +16,7 @@ import (
 	"strings"
 	"sync"
 
-	apidoc "github.com/JAAAACCCCCCKKKK/nograph/docs"
+	apidoc "github.com/JAAAACCCCCCKKKK/nograph-auth/docs"
 	"github.com/go-chi/chi/v5"
 	"github.com/yuin/goldmark"
 	"github.com/yuin/goldmark/extension"
@@ -142,7 +142,7 @@ func page(body string) string {
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>NoGraph API reference</title>
+<title>NoGraph-Auth API reference</title>
 <style>
 :root {
   color-scheme: light dark;

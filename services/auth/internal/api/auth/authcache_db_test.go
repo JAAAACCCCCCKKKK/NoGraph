@@ -6,9 +6,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/JAAAACCCCCCKKKK/nograph/internal/api/authcache"
-	"github.com/JAAAACCCCCCKKKK/nograph/internal/models"
-	srvauth "github.com/JAAAACCCCCCKKKK/nograph/internal/srv/auth"
+	"github.com/JAAAACCCCCCKKKK/nograph-auth/internal/api/authcache"
+	"github.com/JAAAACCCCCCKKKK/nograph-auth/internal/models"
+	srvauth "github.com/JAAAACCCCCCKKKK/nograph-auth/internal/srv/auth"
 	"github.com/alicebob/miniredis/v2"
 	"github.com/redis/go-redis/v9"
 	"gorm.io/gorm"

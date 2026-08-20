@@ -7,9 +7,9 @@ import (
 	"net/http"
 	"strings"
 
-	"github.com/JAAAACCCCCCKKKK/nograph/internal/api/httpx"
-	"github.com/JAAAACCCCCCKKKK/nograph/internal/models"
-	srvauth "github.com/JAAAACCCCCCKKKK/nograph/internal/srv/auth"
+	"github.com/JAAAACCCCCCKKKK/nograph-auth/internal/api/httpx"
+	"github.com/JAAAACCCCCCKKKK/nograph-auth/internal/models"
+	srvauth "github.com/JAAAACCCCCCKKKK/nograph-auth/internal/srv/auth"
 	"github.com/go-chi/chi/v5"
 	"github.com/google/uuid"
 	"gorm.io/gorm"

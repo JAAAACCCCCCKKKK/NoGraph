@@ -6,11 +6,11 @@ package api
 import (
 	"net/http"
 
-	"github.com/JAAAACCCCCCKKKK/nograph/internal/api/auth"
-	"github.com/JAAAACCCCCCKKKK/nograph/internal/api/docs"
-	"github.com/JAAAACCCCCCKKKK/nograph/internal/api/health"
-	"github.com/JAAAACCCCCCKKKK/nograph/internal/api/ratelimit"
-	"github.com/JAAAACCCCCCKKKK/nograph/internal/config"
+	"github.com/JAAAACCCCCCKKKK/nograph-auth/internal/api/auth"
+	"github.com/JAAAACCCCCCKKKK/nograph-auth/internal/api/docs"
+	"github.com/JAAAACCCCCCKKKK/nograph-auth/internal/api/health"
+	"github.com/JAAAACCCCCCKKKK/nograph-auth/internal/api/ratelimit"
+	"github.com/JAAAACCCCCCKKKK/nograph-auth/internal/config"
 	"github.com/go-chi/chi/v5"
 	"github.com/go-chi/chi/v5/middleware"
 	"github.com/redis/go-redis/v9"
@@ -41,15 +41,28 @@ func NewRouter(s *Server) http.Handler {
 	r.Use(s.cors)
 	r.Use(middleware.Logger)
 	r.Use(middleware.Recoverer)
-	r.Use(ratelimit.Limit(ratelimit.Config{
-		RequestsPerSecond: s.Cfg.RateLimitRPS,
-		Burst:             s.Cfg.RateLimitBurst,
-		Redis:             s.Redis,
-	}))
 
-	health.New().Routes(r)
-	docs.New().Routes(r)
-	auth.New(s.DB, s.Cfg, s.Redis).Routes(r)
+	healthz := health.New(s.DB, s.Redis)
+
+	// The orchestrator's probes are mounted before the rate limiter and are
+	// the only routes exempt from it. A throttled probe is indistinguishable
+	// from a dead replica, so a burst of ordinary traffic could otherwise get
+	// a healthy process restarted or drained. /readyz pays for the exemption
+	// by caching its dependency checks; see internal/api/health.
+	healthz.Probes(r)
+
+	// Everything else shares one budget.
+	r.Group(func(r chi.Router) {
+		r.Use(ratelimit.Limit(ratelimit.Config{
+			RequestsPerSecond: s.Cfg.RateLimitRPS,
+			Burst:             s.Cfg.RateLimitBurst,
+			Redis:             s.Redis,
+		}))
+
+		healthz.Routes(r)
+		docs.New().Routes(r)
+		auth.New(s.DB, s.Cfg, s.Redis).Routes(r)
+	})
 
 	return r
 }

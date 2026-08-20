@@ -7,7 +7,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/JAAAACCCCCCKKKK/nograph/internal/config"
+	"github.com/JAAAACCCCCCKKKK/nograph-auth/internal/config"
 	"github.com/alicebob/miniredis/v2"
 	"github.com/go-chi/chi/v5"
 	"github.com/redis/go-redis/v9"

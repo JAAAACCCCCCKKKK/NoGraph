@@ -18,8 +18,8 @@ import (
 	"strconv"
 	"time"
 
-	"github.com/JAAAACCCCCCKKKK/nograph/internal/api/authz"
-	"github.com/JAAAACCCCCCKKKK/nograph/internal/api/httpx"
+	"github.com/JAAAACCCCCCKKKK/nograph-auth/internal/api/authz"
+	"github.com/JAAAACCCCCCKKKK/nograph-auth/internal/api/httpx"
 	"github.com/redis/go-redis/v9"
 )
 

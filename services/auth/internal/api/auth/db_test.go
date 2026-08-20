@@ -6,9 +6,9 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/JAAAACCCCCCKKKK/nograph/internal/models"
-	srvauth "github.com/JAAAACCCCCCKKKK/nograph/internal/srv/auth"
-	"github.com/JAAAACCCCCCKKKK/nograph/internal/testdb"
+	"github.com/JAAAACCCCCCKKKK/nograph-auth/internal/models"
+	srvauth "github.com/JAAAACCCCCCKKKK/nograph-auth/internal/srv/auth"
+	"github.com/JAAAACCCCCCKKKK/nograph-auth/internal/testdb"
 	"github.com/google/uuid"
 	"gorm.io/gorm"
 )

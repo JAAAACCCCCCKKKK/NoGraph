@@ -5,7 +5,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/JAAAACCCCCCKKKK/nograph/internal/models"
+	"github.com/JAAAACCCCCCKKKK/nograph-auth/internal/models"
 	"github.com/google/uuid"
 )
 

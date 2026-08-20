@@ -12,10 +12,10 @@ import (
 	"sort"
 	"time"
 
-	"github.com/JAAAACCCCCCKKKK/nograph/internal/api/authcache"
-	"github.com/JAAAACCCCCCKKKK/nograph/internal/api/httpx"
-	"github.com/JAAAACCCCCCKKKK/nograph/internal/models"
-	"github.com/JAAAACCCCCCKKKK/nograph/internal/srv/auth"
+	"github.com/JAAAACCCCCCKKKK/nograph-auth/internal/api/authcache"
+	"github.com/JAAAACCCCCCKKKK/nograph-auth/internal/api/httpx"
+	"github.com/JAAAACCCCCCKKKK/nograph-auth/internal/models"
+	"github.com/JAAAACCCCCCKKKK/nograph-auth/internal/srv/auth"
 	"github.com/google/uuid"
 	"gorm.io/gorm"
 )
@@ -310,6 +310,6 @@ func Touch(db *gorm.DB, hash string) {
 
 // WriteUnauthorized emits the single, opaque 401 used for every rejection.
 func WriteUnauthorized(w http.ResponseWriter) {
-	w.Header().Set("WWW-Authenticate", `Bearer realm="nograph"`)
+	w.Header().Set("WWW-Authenticate", `Bearer realm="nograph-auth"`)
 	httpx.WriteError(w, http.StatusUnauthorized, "a valid API token is required, call 'GET /auth/{provider}/issue' via browser to mint one")
 }

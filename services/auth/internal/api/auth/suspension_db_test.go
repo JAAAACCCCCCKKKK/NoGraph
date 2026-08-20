@@ -7,8 +7,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/JAAAACCCCCCKKKK/nograph/internal/models"
-	srvauth "github.com/JAAAACCCCCCKKKK/nograph/internal/srv/auth"
+	"github.com/JAAAACCCCCCKKKK/nograph-auth/internal/models"
+	srvauth "github.com/JAAAACCCCCCKKKK/nograph-auth/internal/srv/auth"
 	"github.com/google/uuid"
 	"gorm.io/gorm"
 )

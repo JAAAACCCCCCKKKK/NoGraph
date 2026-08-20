@@ -18,13 +18,13 @@ import (
 	"strings"
 	"time"
 
-	"github.com/JAAAACCCCCCKKKK/nograph/internal/api/authcache"
-	"github.com/JAAAACCCCCCKKKK/nograph/internal/api/authz"
-	"github.com/JAAAACCCCCCKKKK/nograph/internal/api/httpx"
-	"github.com/JAAAACCCCCCKKKK/nograph/internal/api/ratelimit"
-	"github.com/JAAAACCCCCCKKKK/nograph/internal/config"
-	"github.com/JAAAACCCCCCKKKK/nograph/internal/models"
-	srvauth "github.com/JAAAACCCCCCKKKK/nograph/internal/srv/auth"
+	"github.com/JAAAACCCCCCKKKK/nograph-auth/internal/api/authcache"
+	"github.com/JAAAACCCCCCKKKK/nograph-auth/internal/api/authz"
+	"github.com/JAAAACCCCCCKKKK/nograph-auth/internal/api/httpx"
+	"github.com/JAAAACCCCCCKKKK/nograph-auth/internal/api/ratelimit"
+	"github.com/JAAAACCCCCCKKKK/nograph-auth/internal/config"
+	"github.com/JAAAACCCCCCKKKK/nograph-auth/internal/models"
+	srvauth "github.com/JAAAACCCCCCKKKK/nograph-auth/internal/srv/auth"
 	"github.com/go-chi/chi/v5"
 	"github.com/google/uuid"
 	"github.com/redis/go-redis/v9"
@@ -35,7 +35,7 @@ import (
 const (
 	// stateCookie carries the CSRF state between /login and /callback. It is
 	// short-lived and scoped to /auth so it rides along with nothing else.
-	stateCookie = "nograph_oauth_state"
+	stateCookie = "nograph_auth_oauth_state"
 	stateTTL    = 10 * time.Minute
 )
 

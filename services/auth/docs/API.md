@@ -1,10 +1,11 @@
-# NoGraph API reference
+# NoGraph-Auth API reference
 
-The single source of truth for NoGraph's HTTP surface. Every endpoint, request
+The single source of truth for the HTTP surface of **NoGraph-Auth**, the
+authentication microservice for the NoGraph platform. Every endpoint, request
 body, and response shape lives here; nothing else in the repo restates them.
 
-Base URL defaults to `PUBLIC_BASE_URL` in .env. See [README.md](README.md) for
-configuration and setup.
+Base URL defaults to `PUBLIC_BASE_URL`. See [README.md](../README.md) for
+configuration, deployment and operations.
 
 `internal/api/routes_doc_test.go` walks the live router and fails if a mounted
 route is missing from this file, so a new endpoint cannot ship undocumented.
@@ -13,10 +14,42 @@ route is missing from this file, so a new endpoint cannot ship undocumented.
 
 ## Contents
 
+- [What this service does](#what-this-service-does)
 - [Conventions](#conventions)
 - [Shared response objects](#shared-response-objects)
+- [Suspension](#suspension)
 - [Endpoints](#endpoints)
+- [Integrating a downstream service](#integrating-a-downstream-service)
 - [Rules worth knowing before integrating](#rules-worth-knowing-before-integrating)
+
+---
+
+## What this service does
+
+NoGraph-Auth issues and manages credentials, and answers one question for the
+rest of the platform: **who is calling, and what may they do?**
+
+It owns three things and nothing else:
+
+1. **Issuing tokens** through a GitHub OAuth flow. That flow is the only way a
+   token is ever created.
+2. **Token lifecycle** — listing, renaming, deleting, revoking, suspending, and
+   recovery when every credential is lost.
+3. **Resolving a token for another service**, via
+   [`POST /auth/verify`](#post-authverify--resolve-a-token-hash-for-another-service).
+
+It deliberately owns **no** product data. There is no profile, no content, no
+social graph. An account here is a UUID, a token quota, and a set of recovery
+code hashes — who it belongs to is knowable only through its linked provider
+identity. Anything a user *does* belongs to a different service, which calls
+`/auth/verify` to find out whose request it is holding.
+
+Two audiences use this API, and they use different halves of it:
+
+| You are | You want |
+| --- | --- |
+| A **user** or their client (SPA, CLI, script) | Get a token, then manage your own tokens |
+| Another **service** in the platform | [`POST /auth/verify`](#post-authverify--resolve-a-token-hash-for-another-service), and nothing else |
 
 ---
 
@@ -41,8 +74,9 @@ through to anything else.
 ```
 
 **401 is deliberately opaque.** Unknown, revoked, and orphaned-user tokens all
-return the same body, with a `WWW-Authenticate: Bearer realm="nograph"` header.
-Do not parse it to distinguish cases; the distinction is withheld on purpose.
+return the same body, with a `WWW-Authenticate: Bearer realm="nograph-auth"`
+header. Do not parse it to distinguish cases; the distinction is withheld on
+purpose.
 
 [`POST /auth/verify`](#post-authverify--resolve-a-token-hash-for-another-service)
 is the one deliberate exception, and it is not a contradiction: there the
@@ -50,9 +84,15 @@ caller is a service asking about *somebody else's* credential rather than
 presenting its own, so it needs to tell "no such token" from "on hold".
 
 **403 vs 404.** A 403 means "you are authenticated and this is refused"
-(missing permission, **suspended token**, protected token, quota exhausted). A 404 on a token route
-means "not found, not yours, or not in a deletable state" — deliberately
-indistinguishable, so token IDs cannot be enumerated.
+(missing permission, **suspended token**, protected token, quota exhausted). A
+404 on a token route means "not found, not yours, or not in a deletable state"
+— deliberately indistinguishable, so token IDs cannot be enumerated.
+
+**Rate limiting.** Every route except the two probes shares a token-bucket
+budget, keyed by authenticated user where one is known and by IP otherwise.
+Exceeding it is a **429** with a `Retry-After` header. Budgets come from
+`RATE_LIMIT_RPS` and `RATE_LIMIT_BURST` and the state lives in Redis, so
+scaling out does not multiply what one caller may spend.
 
 **Credential prefixes** are distinct so the three can never be confused:
 
@@ -61,6 +101,10 @@ indistinguishable, so token IDs cannot be enumerated.
 | `ngp_` | API token | `Authorization` header |
 | `ngh_` | Single-use SPA handoff code | `POST /auth/exchange` |
 | `ngr_` | Single-use recovery code | `POST /auth/recovery/*` |
+
+They are `ng…` rather than `nga…` because they name the NoGraph platform whose
+credentials they are, not the service that mints them. They are a wire format
+and do not change when this service is renamed.
 
 ---
 
@@ -154,7 +198,9 @@ un-usable.
 
 | Method & path | Auth | Purpose |
 | --- | --- | --- |
-| [`GET /`](#get---health) | — | Liveness |
+| [`GET /`](#get---service-card) | — | Service card |
+| [`GET /healthz`](#get-healthz--liveness) | — | Liveness probe |
+| [`GET /readyz`](#get-readyz--readiness) | — | Readiness probe |
 | [`GET /docs`](#get-docs--this-document) | — | This document |
 | [`GET /auth/github/issue`](#get-authgithubissue--request-a-token) | — | Request a token |
 | [`GET /auth/github/callback`](#get-authgithubcallback--issuance-completes) | — | Issuance completes |
@@ -172,14 +218,76 @@ un-usable.
 
 ---
 
-### `GET /` — health
+### `GET /` — service card
 
-Liveness only; deliberately does not touch the database.
+Names the service and points at the two things a newcomer needs. Touches no
+dependency.
 
 **200**
 ```json
-{ "status": "ok" }
+{
+  "status": "ok",
+  "name": "nograph-auth",
+  "version": "1a2b3c4",
+  "auth": "/auth/{provider}/issue",
+  "doc": "/docs"
+}
 ```
+
+`version` is stamped at build time and reads `"dev"` in an unstamped build. It
+is the same value the two probes report.
+
+---
+
+### `GET /healthz` — liveness
+
+Is this process serving? Performs **no I/O**: it does not touch Postgres or
+Redis, and answers during a dependency outage exactly as it does normally.
+
+That is the point. Liveness failure means "restart me", and restarting a
+replica because its database is unreachable turns a recoverable outage into a
+crash loop across every replica at once. Point your orchestrator's *liveness*
+probe here and its *readiness* probe at [`/readyz`](#get-readyz--readiness).
+
+**Not rate limited.** A throttled probe is indistinguishable from a dead
+process, so a traffic spike could otherwise get healthy replicas restarted.
+
+**200**
+```json
+{ "status": "ok", "version": "1a2b3c4" }
+```
+
+---
+
+### `GET /readyz` — readiness
+
+Can this replica do useful work right now? Checks Postgres and Redis, each with
+a 2-second timeout, and reports them separately — the two have entirely
+different fixes, and one boolean would not say which broke.
+
+A **503** means take this replica out of the load balancer, not restart it.
+
+| Status | Meaning |
+| --- | --- |
+| **200** | `"status": "ready"`, every check `"ok"` |
+| **503** | `"status": "not ready"`, at least one check `"failed"` |
+
+```json
+{
+  "status": "ready",
+  "version": "1a2b3c4",
+  "checks": { "database": "ok", "redis": "ok" }
+}
+```
+
+Checks report only `ok` or `failed`. The underlying error goes to the service
+log and never into this body: the endpoint is unauthenticated, and driver
+errors name hosts, ports and sometimes credentials.
+
+**Not rate limited**, for the same reason as `/healthz`. Results are cached for
+one second so that exemption cannot be turned into an unmetered flood of
+database pings; a probe interval of a second or more still gets a fresh answer
+essentially every time.
 
 ---
 
@@ -196,7 +304,7 @@ The representation is negotiated on `Accept`:
 | anything else | `text/markdown; charset=utf-8` — byte-identical to `docs/API.md` |
 
 ```sh
-curl http://127.0.0.1:8080/docs                      # markdown source
+curl http://127.0.0.1:8080/docs                          # markdown source
 curl -H 'Accept: text/html' http://127.0.0.1:8080/docs   # rendered page
 ```
 
@@ -295,8 +403,9 @@ code both run it, and exactly one wins. Codes expire after one minute.
 ### `POST /auth/verify` — resolve a token hash for another service
 
 Public. Answers whether a token hash names a real token, and what that token
-may do. This is the integration point for a second service that receives
-`ngp_…` credentials from its own users and needs to know who is calling.
+may do. **This is the endpoint the rest of the platform integrates against** —
+see [Integrating a downstream service](#integrating-a-downstream-service) for
+the full recipe.
 
 ```json
 { "hash": "<hex sha256 of the token>" }
@@ -621,6 +730,47 @@ Revoked tokens are out of reach here for the same reason as
 
 ---
 
+## Integrating a downstream service
+
+Another NoGraph service receives `Authorization: Bearer ngp_…` from its own
+users and needs to know who is calling. That is one endpoint,
+[`POST /auth/verify`](#post-authverify--resolve-a-token-hash-for-another-service),
+and four rules.
+
+**1. Hash the token; never forward it.** The plaintext stops at your boundary.
+
+```go
+sum := sha256.Sum256([]byte(presentedToken))
+body := map[string]string{"hash": hex.EncodeToString(sum[:])}
+```
+
+**2. Map the answers to distinct behaviours.** They are distinguished on
+purpose, and collapsing them throws away the reason a user is being refused:
+
+| Response | Meaning | What your service should do |
+| --- | --- | --- |
+| **200** `usable: true` | Live token | Serve the request as `id` |
+| **403** `usable: false` | Real token, suspended or revoked | Refuse, and say the access is on hold — the user can act on that |
+| **401** | No token has this hash | Refuse as unauthenticated |
+| **400** | Not a well-formed SHA-256 hex digest | Your bug, not the caller's |
+
+**3. Key your records on the returned `id`, which is the token's ID, not the
+user's.** Authorization here hangs off the token: one person's two tokens are
+two actors with different powers. Storing a user ID instead would silently
+widen both to the union of their permissions.
+
+**4. Do not cache the answer yourself.** This service already caches it, and
+moderation invalidates that cache immediately — a revocation takes effect on
+your very next call. A local TTL of your own would reintroduce exactly the lag
+the shared cache exists to avoid, and would keep a banned token working against
+your service after it had stopped working everywhere else.
+
+Failure handling: this service being unreachable is not the same as a token
+being invalid. Fail closed — refuse the request — but answer with a 503 from
+your own service rather than a 401, so the outage is legible as an outage.
+
+---
+
 ## Rules worth knowing before integrating
 
 **Tokens are quota-bound, not time-bound.** `max_tokens` (default 5) caps how
@@ -640,3 +790,9 @@ for a verified matching address.
 **Recovery codes are shown exactly once**, ten per account, at creation. They
 are stored as hashes and are never reissued, so ten is the total number of times
 an account can be recovered.
+
+**This service stores no personal data.** The `users` table holds a UUID, a
+quota and recovery code hashes — no name, no email, not even from the OAuth
+provider. Identity is `(provider, provider_user_id)` and lives in a separate
+table. A downstream service that needs a display name must obtain it from the
+user, not from here.

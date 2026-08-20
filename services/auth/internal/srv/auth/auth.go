@@ -18,7 +18,7 @@ import (
 // ProviderGitHub is the value stored in models.OAuthIdentity.Provider.
 const ProviderGitHub = "github"
 
-// Profile is the provider-agnostic subset of an external account that NoGraph
+// Profile is the provider-agnostic subset of an external account that NoGraph-Auth
 // reads. ProviderUserID is the provider's own stable identifier, never a
 // username, since usernames can be changed and reused. It is the only field
 // that is ever persisted.

@@ -5,7 +5,7 @@
 // Tests using it are opt-in. Set TEST_DATABASE_URL to enable them; without it
 // they skip, so `go test ./...` still passes on a machine with no database.
 //
-//	TEST_DATABASE_URL=postgres://user:pass@127.0.0.1:5432/nograph_test?sslmode=disable go test ./...
+//	TEST_DATABASE_URL=postgres://user:pass@127.0.0.1:5432/nograph_auth_test?sslmode=disable go test ./...
 package testdb
 
 import (

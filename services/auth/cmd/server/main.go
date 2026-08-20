@@ -12,9 +12,9 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/JAAAACCCCCCKKKK/nograph/internal/api"
-	"github.com/JAAAACCCCCCKKKK/nograph/internal/config"
-	"github.com/JAAAACCCCCCKKKK/nograph/internal/db"
+	"github.com/JAAAACCCCCCKKKK/nograph-auth/internal/api"
+	"github.com/JAAAACCCCCCKKKK/nograph-auth/internal/config"
+	"github.com/JAAAACCCCCCKKKK/nograph-auth/internal/db"
 	"github.com/redis/go-redis/v9"
 )
 

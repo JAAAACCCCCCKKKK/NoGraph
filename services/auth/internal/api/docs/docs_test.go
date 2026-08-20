@@ -7,7 +7,7 @@ import (
 	"strings"
 	"testing"
 
-	apidoc "github.com/JAAAACCCCCCKKKK/nograph/docs"
+	apidoc "github.com/JAAAACCCCCCKKKK/nograph-auth/docs"
 	"github.com/go-chi/chi/v5"
 )
 
@@ -152,7 +152,7 @@ func TestDocumentationIsNotEmpty(t *testing.T) {
 	if len(apidoc.APIMarkdown) < 1000 {
 		t.Fatalf("embedded docs/API.md is suspiciously small: %d bytes", len(apidoc.APIMarkdown))
 	}
-	if !strings.Contains(apidoc.APIMarkdown, "# NoGraph API reference") {
+	if !strings.Contains(apidoc.APIMarkdown, "# NoGraph-Auth API reference") {
 		t.Error("embedded content does not look like the API reference")
 	}
 }

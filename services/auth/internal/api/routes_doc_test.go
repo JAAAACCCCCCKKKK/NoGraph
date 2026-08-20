@@ -6,7 +6,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/JAAAACCCCCCKKKK/nograph/internal/config"
+	"github.com/JAAAACCCCCCKKKK/nograph-auth/internal/config"
 	"github.com/go-chi/chi/v5"
 )
 

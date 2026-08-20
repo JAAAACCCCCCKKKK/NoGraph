@@ -1,4 +1,4 @@
-module github.com/JAAAACCCCCCKKKK/nograph
+module github.com/JAAAACCCCCCKKKK/nograph-auth
 
 go 1.25.0
 
