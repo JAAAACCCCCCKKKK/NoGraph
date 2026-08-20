@@ -93,10 +93,21 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+
+      # Lint on the Go version the module actually declares, not `stable`.
+      # golangci-lint ships prebuilt binaries compiled against the Go release
+      # current at the time of *its* release, and its type-checker cannot read
+      # export data emitted by a newer toolchain ("export data version N is
+      # greater than maximum supported version M"). Pinning to go.mod keeps the
+      # analyzer and the toolchain compatible, and linting against the oldest
+      # supported version is what the module promises anyway. When go.mod moves
+      # forward, bump the golangci-lint version below to a release built with
+      # that Go or newer.
       - uses: actions/setup-go@v5
         with:
-          go-version: stable
+          go-version-file: go.mod
           check-latest: true
+
       - uses: golangci/golangci-lint-action@v6
         with:
           version: v1.62
