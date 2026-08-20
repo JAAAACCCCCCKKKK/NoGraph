@@ -1,55 +1,285 @@
 # NoGraph-Auth
 
-The authentication microservice for the NoGraph platform.
+The authentication service for the NoGraph platform. It hands out API tokens
+and tells the rest of the platform who is holding them.
 
-It answers one question for the rest of the platform — **who is calling, and
-what may they do?** — and owns nothing else. A Go HTTP service (chi + GORM +
-Postgres + Redis) that issues credentials through GitHub OAuth, manages their
-lifecycle, and resolves them for other services over
-[`POST /auth/verify`](docs/API.md#post-authverify--resolve-a-token-hash-for-another-service).
+**What you get as a user:** one token, from one consent screen, that never
+expires. No password to choose, no session to keep alive, no logout. You can
+carry several tokens at once — one per laptop, script, or bot — see them all,
+name them, and throw any of them away.
 
-**It stores no personal data.** An account is a UUID, a token quota, and a set
-of recovery code hashes. There is no name and no email in the database, not
-even from the OAuth provider — who an account belongs to is knowable only
-through its linked provider identity. There is no profile, no content, and no
-social graph here; those belong to services that call this one.
+**What it knows about you:** almost nothing. Your account is a UUID, a token
+count, and ten recovery code hashes. No name, no email, not even from GitHub.
 
-| | |
-| --- | --- |
-| **Owns** | Token issuance · token lifecycle · permission grants · token resolution for other services |
-| **Does not own** | Users' names, content, product data, sessions — there are none |
-| **Depends on** | Postgres 13+ · Redis 5+ · a GitHub OAuth app |
-| **Speaks** | HTTP/JSON. Bearer tokens in, JSON out |
+- [Quickstart](#quickstart)
+- [Understanding your tokens](#understanding-your-tokens)
+- [Managing your tokens](#managing-your-tokens)
+- [When something goes wrong](#when-something-goes-wrong)
+- [Using it from an app](#using-it-from-an-app)
+- [Running the service](#running-the-service)
+- [Contributing](#contributing)
 
-## API
+The complete endpoint reference is **[docs/API.md](docs/API.md)**, also served
+by any running instance at `/docs`.
 
-**[docs/API.md](docs/API.md)** is the single source of truth for the HTTP
-surface — every endpoint, request body, response shape, and status code. It is
-kept honest by `internal/api/routes_doc_test.go`, which walks the live router
-and fails if a mounted route is missing from it.
+---
 
-A running server serves that same file at **`/docs`** — embedded in the binary,
-so it always matches the version you are actually talking to. Browsers get a
-rendered page; `curl` gets the markdown source.
+## Quickstart
 
-In short: authentication is a bearer token and nothing else. There is no login,
-no logout, and no session — GitHub is contacted for exactly one purpose,
-issuing a token.
+Three steps, about two minutes. Replace `127.0.0.1:8080` with whichever host
+you are talking to.
 
-```sh
-# Request a token: open this in a browser, copy the token from the response.
-open http://127.0.0.1:8080/auth/github/issue?name=laptop
+### 1. Ask for a token
 
-# Then use it.
-curl -H "Authorization: Bearer ngp_..." http://127.0.0.1:8080/auth/me
+**Open this in a browser.** Not `curl` — the next thing that happens is
+GitHub's consent screen, which only a browser can render.
+
+```
+http://127.0.0.1:8080/auth/github/issue?name=laptop
 ```
 
-### Integrating another service
+`name` is a label for your own benefit, so you can tell this token apart from
+the others later. Approve on GitHub, and you land back on a JSON response:
 
-A service that receives `ngp_…` credentials from its own users calls
-`POST /auth/verify` with the **SHA-256 hash** of the token — never the token
-itself — and gets back the token's ID, whether it is usable, and what it may
-do.
+```json
+{
+  "token": "ngp_kJ8xQ2vN...",
+  "token_type": "Bearer",
+  "prefix": "ngp_kJ8xQ2vN",
+  "permissions": [],
+  "recovery_codes": ["ngr_...", "ngr_...", "…ten of them…"],
+  "warning": "Save this token now. It cannot be retrieved again."
+}
+```
+
+### 2. Save both things now
+
+| What | Why |
+| --- | --- |
+| `token` | This is the **only** time it is ever shown. It is stored as a hash — nobody, including whoever runs the server, can read it back to you. |
+| `recovery_codes` | Only present the very first time you sign in. Ten codes, shown once, never reissued. They are your way back if you lose every token. |
+
+Lost the token before saving it? No harm done — delete it and request another.
+Lost the recovery codes? Those do not come back.
+
+### 3. Use it
+
+Put it in the `Authorization` header. That is the whole authentication scheme.
+
+```sh
+curl -H "Authorization: Bearer ngp_kJ8xQ2vN..." http://127.0.0.1:8080/auth/me
+```
+
+```json
+{
+  "id": "24ebefaf-beac-45d4-b694-4f4500ef72f1",
+  "created_at": "2026-08-15T06:37:55.498Z",
+  "max_tokens": 5,
+  "tokens_used": 1,
+  "token_permissions": [],
+  "account_permissions": []
+}
+```
+
+That response is also the quickest way to check a token still works.
+
+---
+
+## Understanding your tokens
+
+### They do not expire — but you only get a few
+
+There is no clock on a token. What is limited is *how many* you may hold:
+`max_tokens`, five by default. `tokens_used` tells you where you stand.
+
+Hit the limit and the next issuance is refused. The fix is to delete a token
+you no longer need, which frees the slot immediately.
+
+### Permissions are decided when the token is minted
+
+Most tokens carry an empty permission set, and that is **not** a lesser token —
+it can read your account and manage all of your tokens. Permissions only cover
+things that reach *beyond your own account*:
+
+| Permission | What it allows |
+| --- | --- |
+| `tokens.revoke` | Revoke, suspend and unsuspend **anyone's** token. Moderator power. |
+| `tokens.immune` | Nothing, for you. It marks the token so no moderator can revoke or suspend it. |
+
+You request them when you ask for the token:
+
+```
+http://127.0.0.1:8080/auth/github/issue?name=modbot&permissions=tokens.revoke
+```
+
+Two things worth knowing:
+
+- **You cannot request more than your account is allowed.** Anything above your
+  ceiling is quietly dropped rather than refused — check `permissions` in the
+  response to see what you actually got.
+- **A token's powers are fixed the moment it is created.** Being granted a new
+  permission later does not upgrade the tokens you already hold; mint a new one.
+
+Your ceiling lives in the database and is raised by an administrator. There is
+deliberately no endpoint that widens it, so no token can ever promote itself.
+
+### One token, one identity
+
+Each token is its own actor. Two tokens of yours can carry different
+permissions, so the one pasted into a script need not be able to do everything
+you can. Services you use key their records on the *token*, not on you.
+
+---
+
+## Managing your tokens
+
+Every command below needs `-H "Authorization: Bearer ngp_..."`; it is written
+as `$TOKEN` for brevity.
+
+```sh
+TOKEN=ngp_kJ8xQ2vN...
+```
+
+### See everything you hold
+
+```sh
+curl -H "Authorization: Bearer $TOKEN" http://127.0.0.1:8080/auth/tokens
+```
+
+```json
+{
+  "tokens": [
+    {
+      "id": "9f1c2b3a-...",
+      "name": "laptop",
+      "prefix": "ngp_kJ8xQ2vN",
+      "created_at": "2026-08-15T06:37:55.498Z",
+      "last_used_at": "2026-08-20T11:02:14.883Z",
+      "suspended": false,
+      "revoked_at": null,
+      "permissions": []
+    }
+  ],
+  "max_tokens": 5
+}
+```
+
+Only the `prefix` is shown, never the secret. `last_used_at` is how you spot a
+token you have forgotten about — and how you notice one being used when it
+should be idle.
+
+### Rename one
+
+```sh
+curl -X POST http://127.0.0.1:8080/auth/tokens/9f1c2b3a-.../rename \
+  -H "Authorization: Bearer $TOKEN" \
+  -H 'Content-Type: application/json' \
+  -d '{"new_name":"work laptop"}'
+```
+
+Purely a label. The token keeps working, and its secret, permissions and age
+are untouched.
+
+### Delete one, and free a slot
+
+```sh
+curl -X DELETE http://127.0.0.1:8080/auth/tokens/9f1c2b3a-... \
+  -H "Authorization: Bearer $TOKEN"
+```
+
+Gone for good, and your quota drops by one straight away. You can delete the
+token you are currently using — you will just need a new one to do anything
+afterwards.
+
+**This is the closest thing to logging out.** Nothing else ends a token, and a
+token cannot cancel itself merely by being presented.
+
+---
+
+## When something goes wrong
+
+### "I've lost every token and my quota is full"
+
+This is exactly what the recovery codes are for: you cannot be issued a new
+token while every slot is occupied by one you no longer have.
+
+**First, look at what you're holding.** This does *not* spend a code:
+
+```sh
+curl -X POST http://127.0.0.1:8080/auth/recovery/tokens \
+  -H 'Content-Type: application/json' \
+  -d '{"recovery_code":"ngr_..."}'
+```
+
+**Then spend one code to free a slot:**
+
+```sh
+curl -X POST http://127.0.0.1:8080/auth/recovery/tokens/9f1c2b3a-.../delete \
+  -H 'Content-Type: application/json' \
+  -d '{"recovery_code":"ngr_..."}'
+```
+
+The response tells you how many codes remain. Now go back to
+[step 1](#1-ask-for-a-token) and request a fresh token.
+
+Ten codes is the lifetime total — they are never reissued, so spend them only
+when genuinely locked out.
+
+### "My token suddenly gets 403 on some things"
+
+Your token has been **suspended** by a moderator. It still authenticates, and
+you can still read `/auth/me`, list your tokens, and delete them — that is
+deliberate, so you can see the hold rather than being locked out with no
+explanation. Look for `"suspended": true` in your token listing.
+
+A suspension is reversible and is not a ban: delete the suspended token, mint a
+replacement, and you are back.
+
+### "My token gets 401 and I know it's correct"
+
+It has been **revoked**, which is permanent and cannot be undone through the
+API. The row keeps occupying one of your quota slots and you cannot delete it —
+that is what makes a revocation stick. `GET /auth/me` with any working token
+shows `tokens_used` still counting it, which is how you tell this apart from
+having simply mistyped something.
+
+### Common errors
+
+| Status | Message | What it means |
+| --- | --- | --- |
+| **400** | `Open this URL in a browser…` | You called `/auth/github/issue` with curl or fetch. It has to be a real browser navigation. |
+| **401** | `a valid API token is required` | Unknown, malformed, or revoked token. The message is identical for all three on purpose. |
+| **403** | `token quota reached…` | Delete a token to free a slot. |
+| **403** | `this token is suspended…` | See above. |
+| **404** | `token not found` | Wrong ID, not your token, or already revoked — deliberately indistinguishable. |
+| **429** | `rate limit exceeded, retry later` | Slow down; a `Retry-After` header says by how much. |
+
+---
+
+## Using it from an app
+
+### A single-page app
+
+The browser flow can hand off to your frontend instead of returning JSON. With
+`SPA_REDIRECT_URL` configured, the consent screen returns to
+`<your-app>?handoff=ngh_...`, and your app trades that code for the token:
+
+```js
+const res = await fetch("http://127.0.0.1:8080/auth/exchange", {
+  method: "POST",
+  headers: { "Content-Type": "application/json" },
+  body: JSON.stringify({ handoff: new URLSearchParams(location.search).get("handoff") }),
+});
+const { token } = await res.json();
+```
+
+The handoff code is single-use and expires in a minute, and carries no secret
+itself — which is why it is safe in a URL when the token would not be.
+
+### Another backend service
+
+If your service receives `ngp_…` tokens from *its* users, it asks this service
+who they belong to. Send the **SHA-256 hash**, never the token:
 
 ```sh
 curl -X POST http://127.0.0.1:8080/auth/verify \
@@ -57,15 +287,21 @@ curl -X POST http://127.0.0.1:8080/auth/verify \
   -d '{"hash":"<hex sha256 of the token>"}'
 ```
 
-The full recipe, including how to map its 200/401/403 answers and why you must
-not cache them yourself, is in
+```json
+{ "id": "9f1c2b3a-...", "usable": true, "permissions": [] }
+```
+
+The full recipe — how to treat the 401 vs 403 answers, and why you should not
+cache them yourself — is in
 [Integrating a downstream service](docs/API.md#integrating-a-downstream-service).
 
-## Running it
+---
+
+## Running the service
 
 ### With Docker Compose
 
-Brings up Postgres, Redis, the migrations and the service together:
+Postgres, Redis, migrations and the service, in one command:
 
 ```sh
 cp .env.example .env    # fill in POSTGRES_PASSWORD, GITHUB_CLIENT_ID, GITHUB_CLIENT_SECRET
@@ -73,12 +309,12 @@ docker compose up --build
 curl http://127.0.0.1:8080/readyz
 ```
 
-Compose supplies `DATABASE_URL` and `REDIS_URL` itself, since inside the
-network those hosts are service names rather than localhost; everything else
-comes from your `.env`. None of the three values above has a default — Compose
-fails naming the missing one rather than provisioning a database with a
-guessable password. Migrations run to completion in their own container
-before the service starts.
+None of those three values has a default, so Compose stops and names the
+missing one rather than starting with a guessable database password.
+
+You will need a [GitHub OAuth app](https://github.com/settings/developers) with
+its callback URL set to `<PUBLIC_BASE_URL>/auth/github/callback` — exactly, or
+GitHub refuses the redirect.
 
 ### From source
 
@@ -86,83 +322,51 @@ before the service starts.
 go run ./cmd/server
 ```
 
-Configuration comes from the environment, with a `.env` file read on startup if
-present. Startup fails with a named error if a required variable is empty.
+Configuration comes from the environment, with `.env` read at startup if
+present. A missing required variable fails startup by name.
 
 | Variable | Required | Default | Notes |
 | --- | --- | --- | --- |
 | `APP_ENV` | yes | — | |
 | `DATABASE_URL` | yes | — | Postgres 13+. |
-| `REDIS_URL` | yes | — | Redis 5.0+. Below that, the rate limiter's Lua script (which calls `TIME` before writing) fails with "Write commands not allowed after non deterministic commands". Backs both rate limiting and the auth cache; neither has an in-process fallback, so startup fails without it. See `internal/api/ratelimit` and `internal/api/authcache`. |
-| `GITHUB_CLIENT_ID` | yes | — | |
+| `REDIS_URL` | yes | — | Redis 5.0+. Backs rate limiting and the token cache; there is no in-process fallback, so startup fails without it. |
+| `GITHUB_CLIENT_ID` | yes | — | From your GitHub OAuth app. |
 | `GITHUB_CLIENT_SECRET` | yes | — | |
 | `PORT` | no | `8080` | |
-| `PUBLIC_BASE_URL` | no | `http://127.0.0.1:8080` | The GitHub callback URL is derived from this and must match the OAuth app registration exactly. Use `127.0.0.1`, not `localhost` — cookies are host-scoped. |
-| `FIRST_SUPERUSER_GITHUB_EMAIL` | no | — | Bootstraps the first privileged account. Also adds the `user:email` OAuth scope while set. |
-| `SPA_REDIRECT_URL` | no | — | Empty means the OAuth callback returns JSON. Set it to redirect to a single-page app with a handoff code instead. |
+| `PUBLIC_BASE_URL` | no | `http://127.0.0.1:8080` | The callback URL is derived from this and must match the OAuth app exactly. Use `127.0.0.1`, not `localhost` — cookies are host-scoped, and mixing the two drops the login state mid-flow. |
+| `FIRST_SUPERUSER_GITHUB_EMAIL` | no | — | Grants the whole permission catalogue to the next **new** account with this verified address. Fires once, at account creation. |
+| `SPA_REDIRECT_URL` | no | — | Empty returns the token as JSON. Set it for the handoff flow above. |
 | `CORS_ALLOWED_ORIGINS` | no | — | Comma-separated exact origins. Empty disables CORS. |
-| `RATE_LIMIT_RPS` | no | `5` | Sustained per-key budget. The key is the authenticated user where one is known, the client IP otherwise. |
-| `RATE_LIMIT_BURST` | no | `20` | Instantaneous allowance before throttling. |
-| `AUTH_CACHE_TTL_SECONDS` | no | `60` | How long a cached token lookup is trusted. Revocation does not wait on it. |
+| `RATE_LIMIT_RPS` | no | `5` | Per-key budget: per user when authenticated, per IP otherwise. |
+| `RATE_LIMIT_BURST` | no | `20` | Instantaneous allowance. |
+| `AUTH_CACHE_TTL_SECONDS` | no | `60` | How long a token lookup is cached. Revocation does not wait for it. |
 
 Optional variables fall back to their default when unset **or unparsable**, so
-a typo in a numeric value is silently the default rather than a startup error.
-Required variables are only checked for emptiness.
+a typo in a number is silently the default.
 
-## Deploying it
+### Deploying
 
-The `Dockerfile` builds a static binary into a distroless image (~37 MB, runs
-as `nonroot`, no shell). Stamp the build so a replica can report which version
-it is running:
+The `Dockerfile` produces a static binary in a distroless image (~37 MB,
+`nonroot`, no shell). Stamp it so replicas can report their build:
 
 ```sh
 docker build --build-arg VERSION="$(git rev-parse --short HEAD)" -t nograph-auth .
 ```
 
-**Probes.** Point liveness and readiness at different endpoints — they answer
-different questions, and pointing both at the same one is the classic way to
-turn an outage into a crash loop:
-
 | Probe | Path | Behaviour |
 | --- | --- | --- |
-| Liveness | `GET /healthz` | Touches no dependency. 200 whenever the process is serving, including during a database outage — restarting a replica for that would not fix it. |
-| Readiness | `GET /readyz` | Checks Postgres and Redis, reporting each separately. 503 means take this replica out of the load balancer, not restart it. |
+| Liveness | `GET /healthz` | Touches nothing. Stays 200 through a database outage — restarting a replica for that would not help. |
+| Readiness | `GET /readyz` | Checks Postgres and Redis separately. 503 means drain this replica, not restart it. |
 
-Both are deliberately exempt from the rate limiter: a throttled probe is
-indistinguishable from a dead replica. `/readyz` caches its verdict for a
-second so the exemption cannot be turned into an unmetered flood of database
-pings.
-
-**Scaling.** The service is stateless — every replica is interchangeable and
-holds nothing in memory that another needs. Rate-limit buckets and the auth
-cache both live in Redis, so budgets and revocations are shared: adding
-replicas does not multiply what one caller may spend, and a revocation takes
-effect everywhere at once. Point all replicas at the same Redis and Postgres.
-
-**Shutdown** is graceful on `SIGINT`/`SIGTERM`, draining in-flight requests
-with a 10-second timeout, so a rolling deploy drops no connections.
-
-**TLS terminates in front of this service.** It speaks plain HTTP; run it
-behind a proxy or ingress that terminates TLS and sets `X-Forwarded-For`, which
-`middleware.RealIP` reads to key rate limiting on the true client address.
-
-## Database
-
-Migrations are versioned SQL in `migrations/` (golang-migrate naming). GORM
-never auto-migrates — every schema change needs a migration file, and every
-migration needs a working `.down.sql`.
-
-```sh
-migrate -path migrations -database "$DATABASE_URL?sslmode=disable" up
-```
-
-Docker Compose runs this for you in a `migrate` container that must exit
-successfully before the service starts.
+Replicas are stateless and interchangeable: rate-limit budgets and the token
+cache live in Redis, so point every replica at the same Redis and Postgres and
+a revocation takes effect everywhere at once. Shutdown drains in-flight
+requests on `SIGTERM`. Run it behind something that terminates TLS and sets
+`X-Forwarded-For`, which is what rate limiting keys on.
 
 ### Granting a moderator
 
-Privilege enters the system only through the database; there is deliberately no
-endpoint that widens an account's permissions.
+Privilege enters only through the database — there is no endpoint for it:
 
 ```sql
 INSERT INTO user_permissions (user_id, permission_id)
@@ -174,77 +378,19 @@ WHERE oi.provider = 'github' AND oi.provider_user_id = '<github numeric id>'
   AND p.name = 'tokens.revoke';
 ```
 
-That raises the account's ceiling only. The account must then request the
-permission when it asks for a token:
+That raises the account's ceiling. They must then request the permission when
+asking for a token, and their existing tokens are unaffected.
 
-```
-GET /auth/github/issue?permissions=tokens.revoke
-```
+---
 
-Existing tokens are unaffected — a token's powers are fixed when it is minted
-and never widen under it.
+## Contributing
 
-## Tests
+Bug reports, integration questions and patches are all welcome. Start with
+**[docs/CONTRIBUTING.md](docs/CONTRIBUTING.md)** — it covers the local setup, how the
+tests are split, and the few rules that keep this codebase reviewable.
 
-```sh
-go test ./...                 # unit tier; no database needed
-go test ./... -race           # when touching concurrent paths
-go vet ./...
-```
-
-Database-backed tests (`*_db_test.go`) need `TEST_DATABASE_URL` pointing at a
-database with `test` in its name — the harness drops and recreates its schema,
-and refuses to run against a database not marked disposable. It applies the
-real `migrations/*.up.sql` rather than `AutoMigrate`, so tests exercise the DDL
-production gets. Tests needing it skip when it is unset, so `go test ./...`
-still passes without a database.
-
-CI runs a real Postgres 17 so those tests execute rather than skip, and **fails
-the build if any test was skipped** — a skipped database test looks identical
-to a passing one and would quietly hide the coverage the suite exists to
-provide.
-
-## Design invariants
-
-These look incidental and are not. Each has a test; changing one changes the
-security model.
-
-- **Issuance has exactly one entrance.** `GET /auth/github/issue` → callback is
-  the only path that mints a token. There is no authenticated "create another
-  token" route, so holding a token is never sufficient to mint one and every
-  credential traces back to a consent screen.
-- **A token's permissions are fixed at mint time.** `?permissions=` is a
-  *request*, intersected in SQL with the account's ceiling in `user_permissions`.
-  Over-requesting is silently dropped, never refused, and the granted set is
-  reported back.
-- **Authorization is per token, not per user.** Two tokens of one account are
-  two actors with different powers, which is why `/auth/verify` returns a token
-  ID rather than a user ID.
-- **Revoked tokens keep consuming quota.** That is what makes revocation a
-  durable ban rather than a speed bump: a user can hard-delete a live token to
-  free a slot, but not a revoked one. Suspension is the reversible sibling — a
-  suspended token still authenticates and can still be deleted by its owner.
-- **Every authentication rejection is identical.** Unknown, revoked, and
-  orphaned tokens all return the same opaque 401; distinguishing them would be
-  an oracle. `/auth/verify` is the one deliberate exception, because there the
-  caller is asking about someone else's credential.
-- **Ownership is enforced in the `WHERE` clause**, never by loading a row and
-  comparing afterwards, and a mismatch is a 404 rather than a 403 — a 403 would
-  confirm the ID exists.
-- **Credentials are stored only as SHA-256 hashes**, and a token's plaintext is
-  transmitted exactly once, in the response that creates it. Not bcrypt: a
-  256-bit random token has nothing to brute-force, and authentication needs a
-  deterministic value to look up by unique index.
-- **`users` holds nothing identifying, and must stay that way.** A test sweeps
-  every text column for the bootstrap email, and another fails on any new
-  `users` column.
-- **Moderation reaches the auth cache immediately** — revoke, suspend and
-  delete each write a different kind of cache entry, and only dropping the key
-  lifts a suspension. A moderation action that skipped the cache would leave a
-  banned credential working for a full TTL.
-
-`docs/API.md` carries the rest, endpoint by endpoint, with the reasoning
-attached to the behaviour it explains.
+Found a security problem? Please **do not** open a public issue; see
+[docs/SECURITY.md](docs/SECURITY.md).
 
 ## License
 

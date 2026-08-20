@@ -1,0 +1,87 @@
+name: Feature request
+description: Propose a new endpoint, option, or behaviour
+title: "feat: "
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Proposals are welcome. This service is deliberately small — it issues
+        credentials, manages their lifecycle, and resolves them for other
+        services — so the most useful thing you can do here is explain the
+        problem before the solution.
+
+        Worth knowing: several obvious-looking features are absent **on
+        purpose**, not by oversight. There is no `POST /auth/tokens`, no login,
+        no logout, no session, and no token expiry. The reasoning for each is in
+        [docs/API.md](https://github.com/JAAAACCCCCCKKKK/nograph-auth/blob/master/docs/API.md).
+        If your proposal is one of those, say why the trade-off should change —
+        that is a fair argument to make, and a much stronger issue.
+
+  - type: textarea
+    id: problem
+    attributes:
+      label: The problem
+      description: What are you unable to do today? Describe the situation, not the feature.
+      placeholder: My service needs to … but the only way to do it is …
+    validations:
+      required: true
+
+  - type: textarea
+    id: proposal
+    attributes:
+      label: What you would like
+      description: If it is an endpoint, sketch the method, path, request and response.
+      value: |
+        ```
+        POST /auth/...
+        ```
+
+        Request:
+        ```json
+        ```
+
+        Response:
+        ```json
+        ```
+    validations:
+      required: true
+
+  - type: dropdown
+    id: audience
+    attributes:
+      label: Who is this for
+      options:
+        - A user managing their own tokens
+        - Another service integrating with this one
+        - A moderator or administrator
+        - Whoever operates the deployment
+    validations:
+      required: true
+
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: What you tried instead
+      description: Existing endpoints you attempted, and where they fell short. If a workaround exists and is merely awkward, say so — that is still useful.
+    validations:
+      required: false
+
+  - type: checkboxes
+    id: considerations
+    attributes:
+      label: Please confirm you have thought about
+      description: Not gatekeeping — these are the questions a reviewer will ask first, and answering them in advance saves a round trip.
+      options:
+        - label: This does not let a token gain a permission its account was not granted in the database.
+        - label: This does not let holding one token produce another.
+        - label: This does not make a revoked or suspended token usable again.
+        - label: This does not require storing personal data on the `users` table.
+
+  - type: textarea
+    id: notes
+    attributes:
+      label: Anything else
+      description: If any box above is unchecked, this is the place to explain why the trade-off is worth it.
+    validations:
+      required: false

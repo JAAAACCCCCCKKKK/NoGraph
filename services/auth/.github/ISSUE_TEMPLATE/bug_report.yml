@@ -1,0 +1,112 @@
+name: Bug report
+description: Something behaves differently from what docs/API.md promises
+title: "bug: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for the report.
+
+        **Two things before you type.**
+
+        🔑 **Never paste a real credential.** Anything starting `ngp_`, `ngh_` or
+        `ngr_` is live. The non-secret `prefix` from `GET /auth/tokens` identifies
+        a token perfectly well. Already pasted one? `DELETE /auth/tokens/{id}` and
+        then edit your issue.
+
+        🔒 **Is this a security flaw?** Close this form and use
+        [private reporting](https://github.com/JAAAACCCCCCKKKK/nograph-auth/security/advisories/new)
+        instead. A public issue tells everyone before there is a fix.
+
+  - type: input
+    id: endpoint
+    attributes:
+      label: Endpoint
+      description: Method and path, as documented in docs/API.md.
+      placeholder: POST /auth/tokens/{tokenID}/rename
+    validations:
+      required: true
+
+  - type: input
+    id: got
+    attributes:
+      label: Status you got
+      placeholder: "403"
+    validations:
+      required: true
+
+  - type: input
+    id: expected
+    attributes:
+      label: Status you expected
+      description: If docs/API.md says otherwise, quote the line — that is usually the whole bug.
+      placeholder: "200, per the rename section"
+    validations:
+      required: true
+
+  - type: textarea
+    id: reproduce
+    attributes:
+      label: How to reproduce
+      description: |
+        The smallest sequence of requests that shows it. curl is ideal.
+        Redact tokens to their prefix.
+      value: |
+        1. `curl ...`
+        2. `curl ...`
+        3. Response was:
+
+        ```json
+        ```
+    validations:
+      required: true
+
+  - type: textarea
+    id: context
+    attributes:
+      label: What you were trying to do
+      description: The goal behind the request. Sometimes the bug is that the API made you take an odd route to it.
+    validations:
+      required: false
+
+  - type: dropdown
+    id: token_state
+    attributes:
+      label: State of the token you were using
+      description: Suspension and revocation change what a token may do, and both are easy to mistake for a bug. `GET /auth/tokens` shows `suspended` and `revoked_at`.
+      options:
+        - Normal
+        - Suspended (suspended = true)
+        - Revoked (revoked_at is set)
+        - No token — the endpoint is public
+        - Not sure
+    validations:
+      required: true
+
+  - type: input
+    id: version
+    attributes:
+      label: Version
+      description: The `version` field from `GET /` or `GET /healthz`, or the commit you built.
+      placeholder: 1a2b3c4
+    validations:
+      required: true
+
+  - type: textarea
+    id: environment
+    attributes:
+      label: How you are running it
+      description: Compose, a container image, `go run`, or someone else's instance. Include Postgres and Redis versions if you have them — Redis below 5.0 breaks the rate limiter specifically.
+      placeholder: docker compose, Postgres 17, Redis 7
+    validations:
+      required: false
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: Relevant server logs
+      description: If you have access to them. Redact anything that looks like a credential.
+      render: text
+    validations:
+      required: false
