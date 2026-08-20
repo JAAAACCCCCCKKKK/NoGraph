@@ -68,14 +68,16 @@ not cache them yourself, is in
 Brings up Postgres, Redis, the migrations and the service together:
 
 ```sh
-cp .env.example .env    # fill in GITHUB_CLIENT_ID and GITHUB_CLIENT_SECRET
+cp .env.example .env    # fill in POSTGRES_PASSWORD, GITHUB_CLIENT_ID, GITHUB_CLIENT_SECRET
 docker compose up --build
 curl http://127.0.0.1:8080/readyz
 ```
 
 Compose supplies `DATABASE_URL` and `REDIS_URL` itself, since inside the
 network those hosts are service names rather than localhost; everything else
-comes from your `.env`. Migrations run to completion in their own container
+comes from your `.env`. None of the three values above has a default — Compose
+fails naming the missing one rather than provisioning a database with a
+guessable password. Migrations run to completion in their own container
 before the service starts.
 
 ### From source

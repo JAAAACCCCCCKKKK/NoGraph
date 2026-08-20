@@ -17,7 +17,11 @@ services:
     image: postgres:17-alpine
     environment:
       POSTGRES_USER: ${POSTGRES_USER:-nograph_auth}
-      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-nograph_auth}
+      # No default, deliberately. A literal fallback here would both ship a
+      # guessable password to anyone running this unedited and read to a
+      # secret scanner as a credential in a connection string. Compose fails
+      # with this message before starting anything if it is unset.
+      POSTGRES_PASSWORD: "${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env, see .env.example}"
       POSTGRES_DB: ${POSTGRES_DB:-nograph_auth}
     volumes:
       - postgres-data:/var/lib/postgresql/data
@@ -50,7 +54,7 @@ services:
       - ./migrations:/migrations:ro
     command:
       - -path=/migrations
-      - -database=postgres://${POSTGRES_USER:-nograph_auth}:${POSTGRES_PASSWORD:-nograph_auth}@postgres:5432/${POSTGRES_DB:-nograph_auth}?sslmode=disable
+      - -database=postgres://${POSTGRES_USER:-nograph_auth}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-nograph_auth}?sslmode=disable
       - up
     depends_on:
       postgres:
@@ -65,7 +69,7 @@ services:
       - "${PORT:-8080}:8080"
     environment:
       APP_ENV: ${APP_ENV:-development}
-      DATABASE_URL: postgres://${POSTGRES_USER:-nograph_auth}:${POSTGRES_PASSWORD:-nograph_auth}@postgres:5432/${POSTGRES_DB:-nograph_auth}?sslmode=disable
+      DATABASE_URL: postgres://${POSTGRES_USER:-nograph_auth}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-nograph_auth}?sslmode=disable
       REDIS_URL: redis://redis:6379/0
       # Required. Compose refuses to start with a named error rather than
       # letting the service fail its own config validation seconds later.
