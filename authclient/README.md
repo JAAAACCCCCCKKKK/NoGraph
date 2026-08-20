@@ -1,11 +1,11 @@
 # NoGraph_AuthClient
 
-共享认证中间件包 `authclient`，用于业务服务统一完成：
+Shared `authclient` authentication middleware package for business services. It standardizes:
 
-- 解析 `Authorization` 请求头中的 ******
-- 调用 auth `verify` 接口
-- 区分令牌无效与 auth 服务异常
-- 将认证用户写入 request context
+- ****** extraction from the `Authorization` header
+- Remote auth `verify` endpoint calls
+- Classification of invalid/revoked tokens vs auth service failures
+- Injection of verified user identity into request context
 
 ## Quick Start
 
@@ -23,13 +23,13 @@ if err != nil {
 router.Use(mw)
 ```
 
-或直接使用：
+Or use:
 
 ```go
 router.Use(authclient.MustVerifyMiddleware(authclient.Config{VerifyURL: "http://auth-service.internal/verify"}))
 ```
 
-在下游 handler 中读取用户身份：
+Read user identity in downstream handlers:
 
 ```go
 user, ok := authclient.UserFromContext(r.Context())
