@@ -1,0 +1,40 @@
+run:
+  timeout: 5m
+
+linters:
+  enable:
+    - bodyclose      # verify() sits on every request; a leaked body leaks a conn
+    - errcheck
+    - gosimple
+    - govet
+    - ineffassign
+    - misspell
+    - revive
+    - staticcheck
+    - unconvert
+    - unused
+
+linters-settings:
+  govet:
+    enable:
+      - shadow
+  revive:
+    rules:
+      - name: exported
+      - name: package-comments
+      - name: context-as-argument
+      - name: error-strings
+      - name: error-return
+      - name: indent-error-flow
+      - name: var-naming
+      - name: redefines-builtin-id
+
+issues:
+  # This is a small shared library: report everything, including repeats.
+  max-issues-per-linter: 0
+  max-same-issues: 0
+  exclude-rules:
+    - path: _test\.go
+      linters:
+        - bodyclose
+        - errcheck

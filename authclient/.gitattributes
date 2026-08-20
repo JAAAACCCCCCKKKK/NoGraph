@@ -1,0 +1,8 @@
+# Keep Go sources LF in the working tree on every platform: CI enforces gofmt,
+# and a CRLF checkout makes gofmt report every file as unformatted.
+*.go text eol=lf
+*.mod text eol=lf
+*.sum text eol=lf
+*.yml text eol=lf
+*.yaml text eol=lf
+*.md text eol=lf
