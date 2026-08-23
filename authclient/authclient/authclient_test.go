@@ -2,7 +2,9 @@ package authclient
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"sync"
@@ -11,10 +13,80 @@ import (
 	"time"
 )
 
+// testToken and testTokenHash are a plaintext token and its SHA-256 digest.
+// The hash is what must appear on the wire; the plaintext must not.
+const (
+	testToken     = "ngp_test-token"
+	testTokenHash = "bb20eb6ca5661569242c952512a528072c7592141470a14ecefd7398747d1143"
+)
+
+// okBody is a well-formed 200 from POST /auth/verify.
+const okBody = `{"id":"tok-1","usable":true,"permissions":[]}`
+
+// The contract test: this package must send {"hash": "<hex sha256>"} and must
+// never forward the plaintext token, in the body or in a header. Getting this
+// wrong is invisible to a mock that echoes back whatever it is asked, which is
+// exactly how the previous invented contract passed its own test suite.
+func TestVerifyRequestSendsOnlyTheHash(t *testing.T) {
+	type captured struct {
+		body    []byte
+		auth    string
+		ctype   string
+		method  string
+		hasAuth bool
+	}
+	var got captured
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		got.body, _ = io.ReadAll(r.Body)
+		got.auth = r.Header.Get("Authorization")
+		_, got.hasAuth = r.Header["Authorization"]
+		got.ctype = r.Header.Get("Content-Type")
+		got.method = r.Method
+		_, _ = w.Write([]byte(okBody))
+	}))
+	defer srv.Close()
+
+	c, err := New(Config{VerifyURL: srv.URL})
+	if err != nil {
+		t.Fatalf("New() error = %v", err)
+	}
+	if _, err := c.Verify(context.Background(), testToken); err != nil {
+		t.Fatalf("Verify() error = %v", err)
+	}
+
+	if got.method != http.MethodPost {
+		t.Errorf("method = %s, want POST", got.method)
+	}
+	if got.ctype != "application/json" {
+		t.Errorf("Content-Type = %q, want application/json", got.ctype)
+	}
+	if got.hasAuth {
+		t.Errorf("Authorization header sent (%q); the plaintext token must stop at this boundary", got.auth)
+	}
+
+	var sent map[string]any
+	if err := json.Unmarshal(got.body, &sent); err != nil {
+		t.Fatalf("request body is not JSON: %v (%s)", err, got.body)
+	}
+	if _, ok := sent["token"]; ok {
+		t.Errorf("request body carries a %q field; auth expects %q and the plaintext must never be forwarded", "token", "hash")
+	}
+	hash, ok := sent["hash"].(string)
+	if !ok {
+		t.Fatalf(`request body has no string "hash" field: %s`, got.body)
+	}
+	if hash != hashToken(testToken) {
+		t.Errorf("hash = %q, want %q", hash, hashToken(testToken))
+	}
+	if hash != testTokenHash {
+		t.Errorf("hash = %q, want the SHA-256 of %q (%s)", hash, testToken, testTokenHash)
+	}
+}
+
 func TestVerifyMiddlewareSuccess(t *testing.T) {
 	verifyServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte(`{"valid":true,"user":{"id":"u-1","email":"u@example.com"}}`))
+		_, _ = w.Write([]byte(`{"id":"tok-1","usable":true,"permissions":["tokens.revoke"]}`))
 	}))
 	defer verifyServer.Close()
 
@@ -24,18 +96,24 @@ func TestVerifyMiddlewareSuccess(t *testing.T) {
 	}
 
 	h := mw(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		user, ok := UserFromContext(r.Context())
+		identity, ok := TokenFromContext(r.Context())
 		if !ok {
-			t.Fatalf("UserFromContext() not found")
+			t.Fatalf("TokenFromContext() not found")
 		}
-		if user.ID != "u-1" {
-			t.Fatalf("unexpected user ID: %s", user.ID)
+		if identity.ID != "tok-1" {
+			t.Fatalf("unexpected token ID: %s", identity.ID)
+		}
+		if !identity.HasPermission("tokens.revoke") {
+			t.Errorf("HasPermission(tokens.revoke) = false, want true")
+		}
+		if identity.HasPermission("tokens.immune") {
+			t.Errorf("HasPermission(tokens.immune) = true, want false")
 		}
 		w.WriteHeader(http.StatusOK)
 	}))
 
 	req := httptest.NewRequest(http.MethodGet, "/", nil)
-	req.Header.Set("Authorization", "Bearer "+"test-token")
+	req.Header.Set("Authorization", "Bearer "+testToken)
 	rr := httptest.NewRecorder()
 	h.ServeHTTP(rr, req)
 
@@ -47,6 +125,7 @@ func TestVerifyMiddlewareSuccess(t *testing.T) {
 func TestVerifyMiddlewareInvalidToken(t *testing.T) {
 	verifyServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusUnauthorized)
+		_, _ = w.Write([]byte(`{"error":"no token matches this hash"}`))
 	}))
 	defer verifyServer.Close()
 
@@ -62,15 +141,78 @@ func TestVerifyMiddlewareInvalidToken(t *testing.T) {
 	}))
 
 	req := httptest.NewRequest(http.MethodGet, "/", nil)
-	req.Header.Set("Authorization", "Bearer "+"test-token")
+	req.Header.Set("Authorization", "Bearer "+testToken)
 	rr := httptest.NewRecorder()
 	h.ServeHTTP(rr, req)
 
 	if rr.Code != http.StatusUnauthorized {
 		t.Fatalf("status = %d, want %d", rr.Code, http.StatusUnauthorized)
 	}
+	if got := rr.Header().Get("WWW-Authenticate"); got != "Bearer" {
+		t.Errorf("WWW-Authenticate = %q, want %q", got, "Bearer")
+	}
 	if calledNext {
 		t.Fatal("next handler should not be called")
+	}
+}
+
+// A suspended or revoked token is a real token on hold. Refuse it, but say so:
+// collapsing it into 401 tells a moderated user they are unknown, which they
+// cannot act on.
+func TestVerifyMiddlewareSuspendedToken(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusForbidden)
+		_, _ = w.Write([]byte(`{"id":"tok-held","usable":false,"permissions":[]}`))
+	}))
+	defer srv.Close()
+
+	rr, next := serve(t, Config{VerifyURL: srv.URL}, newTestRequest("Bearer "+testToken))
+	if rr.Code != http.StatusForbidden {
+		t.Errorf("status = %d, want %d", rr.Code, http.StatusForbidden)
+	}
+	if next {
+		t.Error("next handler should not be called")
+	}
+
+	// The 403 body names the actor so a refusing service can log who it
+	// turned away.
+	c, err := New(Config{VerifyURL: srv.URL})
+	if err != nil {
+		t.Fatalf("New() error = %v", err)
+	}
+	identity, err := c.Verify(context.Background(), testToken)
+	if !errors.Is(err, ErrTokenSuspended) {
+		t.Fatalf("error = %v, want ErrTokenSuspended", err)
+	}
+	if identity.ID != "tok-held" {
+		t.Errorf("identity.ID = %q, want %q (403 must still name the actor)", identity.ID, "tok-held")
+	}
+}
+
+// A 400 means this package built a request auth would not parse. That is our
+// bug, not the caller's: report 500, and do not retry something that will be
+// refused identically every time.
+func TestVerifyMiddlewareMalformedRequestIsOurBug(t *testing.T) {
+	var calls int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		atomic.AddInt32(&calls, 1)
+		w.WriteHeader(http.StatusBadRequest)
+		_, _ = w.Write([]byte(`{"error":"hash must be a hex-encoded SHA-256 digest of the token"}`))
+	}))
+	defer srv.Close()
+
+	rr, next := serve(t, Config{
+		VerifyURL: srv.URL, RetryCount: 3, RetryBackoff: time.Millisecond,
+	}, newTestRequest("Bearer "+testToken))
+
+	if rr.Code != http.StatusInternalServerError {
+		t.Errorf("status = %d, want %d", rr.Code, http.StatusInternalServerError)
+	}
+	if got := atomic.LoadInt32(&calls); got != 1 {
+		t.Errorf("verify attempts = %d, want 1 (a malformed request is not transient)", got)
+	}
+	if next {
+		t.Error("next handler should not be called")
 	}
 }
 
@@ -82,7 +224,7 @@ func TestVerifyMiddlewareRetriesOnTransientFailure(t *testing.T) {
 			return
 		}
 		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte(`{"valid":true,"user":{"id":"u-2"}}`))
+		_, _ = w.Write([]byte(okBody))
 	}))
 	defer verifyServer.Close()
 
@@ -100,7 +242,7 @@ func TestVerifyMiddlewareRetriesOnTransientFailure(t *testing.T) {
 	}))
 
 	req := httptest.NewRequest(http.MethodGet, "/", nil)
-	req.Header.Set("Authorization", "Bearer "+"test-token")
+	req.Header.Set("Authorization", "Bearer "+testToken)
 	rr := httptest.NewRecorder()
 	h.ServeHTTP(rr, req)
 
@@ -113,7 +255,7 @@ func TestVerifyMiddlewareRetriesOnTransientFailure(t *testing.T) {
 }
 
 func TestVerifyMiddlewareRejectsBadAuthorizationHeader(t *testing.T) {
-	mw, err := VerifyMiddleware(Config{VerifyURL: "http://127.0.0.1/verify"})
+	mw, err := VerifyMiddleware(Config{VerifyURL: "http://127.0.0.1/auth/verify"})
 	if err != nil {
 		t.Fatalf("VerifyMiddleware() error = %v", err)
 	}
@@ -179,7 +321,7 @@ func TestVerifyMiddlewareRetriesOnTimeout(t *testing.T) {
 		Timeout:      50 * time.Millisecond,
 		RetryCount:   2,
 		RetryBackoff: time.Millisecond,
-	}, newTestRequest("Bearer test-token"))
+	}, newTestRequest("Bearer "+testToken))
 
 	if got := atomic.LoadInt32(&calls); got != 3 {
 		t.Errorf("verify attempts = %d, want 3", got)
@@ -200,7 +342,7 @@ func TestVerifyMiddlewareRetryRescuesTransientStall(t *testing.T) {
 			stall(r, 500*time.Millisecond)
 			return
 		}
-		_, _ = w.Write([]byte(`{"valid":true,"user":{"id":"u-1"}}`))
+		_, _ = w.Write([]byte(okBody))
 	}))
 	defer srv.Close()
 
@@ -209,7 +351,7 @@ func TestVerifyMiddlewareRetryRescuesTransientStall(t *testing.T) {
 		Timeout:      50 * time.Millisecond,
 		RetryCount:   1,
 		RetryBackoff: time.Millisecond,
-	}, newTestRequest("Bearer test-token"))
+	}, newTestRequest("Bearer "+testToken))
 
 	if rr.Code != http.StatusOK || !next {
 		t.Errorf("status = %d, next = %v; want 200 and next called", rr.Code, next)
@@ -227,13 +369,61 @@ func TestVerifyMiddlewareDoesNotRetryInvalidToken(t *testing.T) {
 
 	rr, _ := serve(t, Config{
 		VerifyURL: srv.URL, RetryCount: 3, RetryBackoff: time.Millisecond,
-	}, newTestRequest("Bearer test-token"))
+	}, newTestRequest("Bearer "+testToken))
 
 	if got := atomic.LoadInt32(&calls); got != 1 {
 		t.Errorf("verify attempts = %d, want 1", got)
 	}
 	if rr.Code != http.StatusUnauthorized {
 		t.Errorf("status = %d, want %d", rr.Code, http.StatusUnauthorized)
+	}
+}
+
+// Retrying a throttle spends the very budget it is waiting on. Refuse once,
+// as a 503, and let the pressure off auth.
+func TestVerifyMiddlewareDoesNotRetryThrottling(t *testing.T) {
+	var calls int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		atomic.AddInt32(&calls, 1)
+		w.Header().Set("Retry-After", "1")
+		w.WriteHeader(http.StatusTooManyRequests)
+	}))
+	defer srv.Close()
+
+	rr, next := serve(t, Config{
+		VerifyURL: srv.URL, RetryCount: 3, RetryBackoff: time.Millisecond,
+	}, newTestRequest("Bearer "+testToken))
+
+	if got := atomic.LoadInt32(&calls); got != 1 {
+		t.Errorf("verify attempts = %d, want 1 (retrying a throttle worsens it)", got)
+	}
+	if rr.Code != http.StatusServiceUnavailable {
+		t.Errorf("status = %d, want %d", rr.Code, http.StatusServiceUnavailable)
+	}
+	if next {
+		t.Error("next handler should not be called")
+	}
+}
+
+// A suspended token is terminal too: auth already gave its answer.
+func TestVerifyMiddlewareDoesNotRetrySuspendedToken(t *testing.T) {
+	var calls int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		atomic.AddInt32(&calls, 1)
+		w.WriteHeader(http.StatusForbidden)
+		_, _ = w.Write([]byte(`{"id":"tok-held","usable":false,"permissions":[]}`))
+	}))
+	defer srv.Close()
+
+	rr, _ := serve(t, Config{
+		VerifyURL: srv.URL, RetryCount: 3, RetryBackoff: time.Millisecond,
+	}, newTestRequest("Bearer "+testToken))
+
+	if got := atomic.LoadInt32(&calls); got != 1 {
+		t.Errorf("verify attempts = %d, want 1", got)
+	}
+	if rr.Code != http.StatusForbidden {
+		t.Errorf("status = %d, want %d", rr.Code, http.StatusForbidden)
 	}
 }
 
@@ -244,13 +434,16 @@ func TestVerifyMiddlewareResponseSemantics(t *testing.T) {
 		body   string
 		want   int
 	}{
-		{"valid token", http.StatusOK, `{"valid":true,"user":{"id":"u-1"}}`, http.StatusOK},
-		{"valid false", http.StatusOK, `{"valid":false}`, http.StatusUnauthorized},
-		{"revoked", http.StatusOK, `{"valid":true,"revoked":true,"user":{"id":"u"}}`, http.StatusUnauthorized},
-		{"blank user id", http.StatusOK, `{"valid":true,"user":{"id":"  "}}`, http.StatusServiceUnavailable},
+		{"usable token", http.StatusOK, okBody, http.StatusOK},
+		{"200 but not usable", http.StatusOK, `{"id":"tok-1","usable":false}`, http.StatusForbidden},
+		{"blank token id", http.StatusOK, `{"id":"  ","usable":true}`, http.StatusServiceUnavailable},
+		{"missing token id", http.StatusOK, `{"usable":true}`, http.StatusServiceUnavailable},
 		{"malformed json", http.StatusOK, `not-json`, http.StatusServiceUnavailable},
 		{"empty body", http.StatusOK, ``, http.StatusServiceUnavailable},
-		{"forbidden", http.StatusForbidden, ``, http.StatusUnauthorized},
+		{"unknown hash", http.StatusUnauthorized, `{"error":"no token matches this hash"}`, http.StatusUnauthorized},
+		{"suspended", http.StatusForbidden, `{"id":"t","usable":false,"permissions":[]}`, http.StatusForbidden},
+		{"suspended, unparsable body", http.StatusForbidden, ``, http.StatusForbidden},
+		{"bad request", http.StatusBadRequest, `{"error":"invalid request body"}`, http.StatusInternalServerError},
 		{"auth 500", http.StatusInternalServerError, ``, http.StatusServiceUnavailable},
 		{"auth 502", http.StatusBadGateway, ``, http.StatusServiceUnavailable},
 	}
@@ -262,7 +455,7 @@ func TestVerifyMiddlewareResponseSemantics(t *testing.T) {
 			}))
 			defer srv.Close()
 
-			rr, next := serve(t, Config{VerifyURL: srv.URL}, newTestRequest("Bearer test-token"))
+			rr, next := serve(t, Config{VerifyURL: srv.URL}, newTestRequest("Bearer "+testToken))
 			if rr.Code != tc.want {
 				t.Errorf("status = %d, want %d", rr.Code, tc.want)
 			}
@@ -283,17 +476,17 @@ func TestVerifyMiddlewareAuthorizationHeader(t *testing.T) {
 		{"blank", "   ", http.StatusUnauthorized},
 		{"scheme only", "Bearer", http.StatusUnauthorized},
 		{"wrong scheme", "Basic dXNlcjpwYXNz", http.StatusUnauthorized},
-		{"token only", "test-token", http.StatusUnauthorized},
+		{"token only", testToken, http.StatusUnauthorized},
 		{"too many parts", "Bearer a b", http.StatusUnauthorized},
-		{"lowercase scheme", "bearer test-token", http.StatusOK},
-		{"extra whitespace", "Bearer    test-token", http.StatusOK},
+		{"lowercase scheme", "bearer " + testToken, http.StatusOK},
+		{"extra whitespace", "Bearer    " + testToken, http.StatusOK},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			var reached int32
 			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				atomic.AddInt32(&reached, 1)
-				_, _ = w.Write([]byte(`{"valid":true,"user":{"id":"u-1"}}`))
+				_, _ = w.Write([]byte(okBody))
 			}))
 			defer srv.Close()
 
@@ -328,7 +521,7 @@ func TestVerifyReusesConnections(t *testing.T) {
 		t.Fatalf("New() error = %v", err)
 	}
 	for i := 0; i < 5; i++ {
-		if _, err := c.verifyOnce(context.Background(), "test-token"); err == nil {
+		if _, err := c.verifyOnce(context.Background(), testTokenHash); err == nil {
 			t.Fatal("verifyOnce() error = nil, want error")
 		}
 	}
@@ -360,7 +553,7 @@ func TestVerifyMiddlewareClientCancellation(t *testing.T) {
 
 	time.AfterFunc(30*time.Millisecond, cancel)
 	rr := httptest.NewRecorder()
-	h.ServeHTTP(rr, newTestRequest("Bearer test-token").WithContext(ctx))
+	h.ServeHTTP(rr, newTestRequest("Bearer "+testToken).WithContext(ctx))
 
 	if got := atomic.LoadInt32(&calls); got != 1 {
 		t.Errorf("verify attempts = %d, want 1 (no retry after cancellation)", got)
@@ -377,10 +570,15 @@ func TestErrorClassification(t *testing.T) {
 		body   string
 		want   error
 	}{
-		{"invalid", http.StatusOK, `{"valid":false}`, ErrInvalidToken},
-		{"unauthorized", http.StatusUnauthorized, ``, ErrInvalidToken},
+		{"unknown hash", http.StatusUnauthorized, `{"error":"no token matches this hash"}`, ErrInvalidToken},
+		{"suspended", http.StatusForbidden, `{"id":"t","usable":false}`, ErrTokenSuspended},
+		{"200 not usable", http.StatusOK, `{"id":"t","usable":false}`, ErrTokenSuspended},
+		{"malformed request", http.StatusBadRequest, `{"error":"invalid request body"}`, ErrVerifyRequest},
+		{"throttled", http.StatusTooManyRequests, ``, ErrAuthThrottled},
+		{"throttled is an auth failure", http.StatusTooManyRequests, ``, ErrAuthService},
 		{"server error", http.StatusInternalServerError, ``, ErrAuthService},
 		{"garbage", http.StatusOK, `{`, ErrAuthService},
+		{"missing id", http.StatusOK, `{"usable":true}`, ErrAuthService},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
@@ -394,7 +592,7 @@ func TestErrorClassification(t *testing.T) {
 			if err != nil {
 				t.Fatalf("New() error = %v", err)
 			}
-			_, err = c.verifyWithRetry(context.Background(), "test-token")
+			_, err = c.Verify(context.Background(), testToken)
 			if !errors.Is(err, tc.want) {
 				t.Errorf("error = %v, want errors.Is(_, %v)", err, tc.want)
 			}
@@ -410,12 +608,12 @@ func TestNewConfigDefaultsAndValidation(t *testing.T) {
 		t.Error("New() with blank VerifyURL: error = nil, want error")
 	}
 
-	c, err := New(Config{VerifyURL: "http://auth.internal/verify", RetryCount: -5})
+	c, err := New(Config{VerifyURL: "http://auth.internal/auth/verify", RetryCount: -5})
 	if err != nil {
 		t.Fatalf("New() error = %v", err)
 	}
-	if c.timeout != 300*time.Millisecond {
-		t.Errorf("timeout = %v, want 300ms", c.timeout)
+	if c.timeout != 500*time.Millisecond {
+		t.Errorf("timeout = %v, want 500ms", c.timeout)
 	}
 	if c.retryBackoff != 50*time.Millisecond {
 		t.Errorf("retryBackoff = %v, want 50ms", c.retryBackoff)
@@ -427,7 +625,7 @@ func TestNewConfigDefaultsAndValidation(t *testing.T) {
 		t.Error("httpClient = nil, want default")
 	}
 
-	c, err = New(Config{VerifyURL: "http://auth.internal/verify", RetryCount: 1 << 20})
+	c, err = New(Config{VerifyURL: "http://auth.internal/auth/verify", RetryCount: 1 << 20})
 	if err != nil {
 		t.Fatalf("New() error = %v", err)
 	}
@@ -436,8 +634,22 @@ func TestNewConfigDefaultsAndValidation(t *testing.T) {
 	}
 }
 
-func TestUserFromContextAbsent(t *testing.T) {
-	if _, ok := UserFromContext(context.Background()); ok {
-		t.Error("UserFromContext() ok = true, want false")
+func TestTokenFromContextAbsent(t *testing.T) {
+	if _, ok := TokenFromContext(context.Background()); ok {
+		t.Error("TokenFromContext() ok = true, want false")
+	}
+}
+
+func TestHasPermission(t *testing.T) {
+	identity := TokenIdentity{ID: "tok-1", Permissions: []string{"tokens.revoke"}}
+	if !identity.HasPermission("tokens.revoke") {
+		t.Error("HasPermission(tokens.revoke) = false, want true")
+	}
+	if identity.HasPermission("tokens.immune") {
+		t.Error("HasPermission(tokens.immune) = true, want false")
+	}
+	// An ordinary token carries no permissions and is not a lesser token.
+	if (TokenIdentity{ID: "tok-2"}).HasPermission("tokens.revoke") {
+		t.Error("empty permissions: HasPermission = true, want false")
 	}
 }
