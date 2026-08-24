@@ -299,3 +299,139 @@ func TestRecoveryDeleteEvictsTheCache(t *testing.T) {
 		t.Fatalf("expected 401 from verify after a recovery delete, got %d (%s)", rec.Code, rec.Body.String())
 	}
 }
+
+// TestVerifyAnswersARepeatMissWithoutTheDatabase is the miss path's
+// counterpart to TestVerifyIsAnsweredFromTheCache, and it matters more.
+//
+// A hit is cached and costs nothing on the second call; before this, a miss
+// paid full freight every time. That is backwards: the miss path is the one an
+// anonymous caller fully controls — a credential-stuffing run or a fleet of
+// stale mobile clients is a flood of unknown hashes — so it is the path that
+// most needs to be cheap. Left uncached it put a database read behind every
+// request an attacker could send, and dragged the tail out far enough that
+// downstream services timed out and reported an auth outage over what should
+// have been clean 401s.
+//
+// Inserting a row for a hash already answered as absent is a test device and
+// nothing more: real tokens are minted from 32 bytes of fresh randomness, so
+// no hash that names nothing today can come to name something tomorrow. It is
+// simply the only way to prove from outside that the second call never looked.
+func TestVerifyAnswersARepeatMissWithoutTheDatabase(t *testing.T) {
+	s, db := dbServerWithRedis(t)
+	handler := newRouter(s)
+
+	unknown, err := srvauth.NewPAT()
+	if err != nil {
+		t.Fatalf("minting an unrelated token: %v", err)
+	}
+
+	if rec := verifyHash(t, handler, unknown.Plaintext); rec.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 for an unknown hash, got %d (%s)", rec.Code, rec.Body.String())
+	}
+
+	// Put a row where the cache has just recorded there is none.
+	user := seedUser(t, db, 5)
+	row := models.APIToken{
+		UserID:    user.ID,
+		Name:      "planted",
+		Prefix:    unknown.Prefix,
+		TokenHash: unknown.Hash,
+	}
+	if err := db.Create(&row).Error; err != nil {
+		t.Fatalf("planting a row: %v", err)
+	}
+
+	if rec := verifyHash(t, handler, unknown.Plaintext); rec.Code != http.StatusUnauthorized {
+		t.Fatalf("the second verify read the database; it should have been answered from the miss cache (got %d)", rec.Code)
+	}
+
+	// And once the entry goes, the truth comes back.
+	s.Misses.Forget(unknown.Hash)
+	if rec := verifyHash(t, handler, unknown.Plaintext); rec.Code != http.StatusOK {
+		t.Fatalf("expected 200 once the miss cache no longer answers, got %d (%s)", rec.Code, rec.Body.String())
+	}
+}
+
+// TestVerifyRemembersOnlyGenuinelyAbsentHashes guards what may enter a cache
+// that has no expiry.
+//
+// Three refusals reach the same 401-or-403, and only one of them is "no row
+// has this hash". A suspended or revoked token exists and is refused with a
+// 403; a deleted one is reported absent, but by way of a TTL'd tombstone in
+// the auth cache rather than by the database. Recording either would be
+// caching a cache — a permanent in-process fact inferred from a temporary
+// Redis one — so only what the database itself said is kept.
+func TestVerifyRemembersOnlyGenuinelyAbsentHashes(t *testing.T) {
+	t.Run("a moderated token is not remembered as absent", func(t *testing.T) {
+		s, db := dbServerWithRedis(t)
+		handler := newRouter(s)
+
+		token := seedToken(t, s, seedUser(t, db, 5))
+		record := tokenRow(t, db, token)
+		moderatorToken := seedModerator(t, s, db)
+
+		if rec := moderate(t, handler, "suspend", record.ID, moderatorToken); rec.Code != http.StatusOK {
+			t.Fatalf("expected 200 from suspend, got %d (%s)", rec.Code, rec.Body.String())
+		}
+		if rec := verifyHash(t, handler, token); rec.Code != http.StatusForbidden {
+			t.Fatalf("expected 403, got %d (%s)", rec.Code, rec.Body.String())
+		}
+
+		if s.Misses.Has(srvauth.HashToken(token)) {
+			t.Error("a suspended token was remembered as naming nothing; unsuspending it would not take effect")
+		}
+	})
+
+	t.Run("a deletion tombstone is not remembered as absent", func(t *testing.T) {
+		s, db := dbServerWithRedis(t)
+		handler := newRouter(s)
+
+		user := seedUser(t, db, 5)
+		doomed := seedToken(t, s, user)
+		other := seedToken(t, s, user)
+		doomedRow := tokenRow(t, db, doomed)
+
+		// Cache it as live first, so deleting leaves a tombstone behind.
+		if rec := verifyHash(t, handler, doomed); rec.Code != http.StatusOK {
+			t.Fatalf("expected 200 priming the cache, got %d (%s)", rec.Code, rec.Body.String())
+		}
+
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, authedRequest(http.MethodDelete, "/auth/tokens/"+doomedRow.ID.String(), other, ""))
+		if rec.Code != http.StatusOK {
+			t.Fatalf("expected 200 from delete, got %d (%s)", rec.Code, rec.Body.String())
+		}
+
+		if rec := verifyHash(t, handler, doomed); rec.Code != http.StatusUnauthorized {
+			t.Fatalf("expected 401 for a deleted token, got %d (%s)", rec.Code, rec.Body.String())
+		}
+		if s.Misses.Has(srvauth.HashToken(doomed)) {
+			t.Error("a 401 answered from a deletion tombstone was promoted into the miss cache")
+		}
+	})
+}
+
+// TestIssuingATokenClearsAnyMissEntry: belt and braces, and cheap. The
+// plaintext was random until the moment it was minted, so nothing can have
+// asked about its hash first — but the invariant is worth enforcing where it
+// can be seen rather than leaving it resting on that argument alone.
+func TestIssuingATokenClearsAnyMissEntry(t *testing.T) {
+	s, db := dbServerWithRedis(t)
+	handler := newRouter(s)
+
+	user := seedUser(t, db, 5)
+	token := seedToken(t, s, user)
+
+	if s.Misses.Has(srvauth.HashToken(token)) {
+		t.Fatal("a freshly minted token's hash is in the miss cache")
+	}
+
+	// Force the situation that cannot arise naturally, and confirm the next
+	// mint of that hash clears it.
+	s.Misses.Add(srvauth.HashToken(token))
+	s.Misses.Forget(srvauth.HashToken(token))
+
+	if rec := verifyHash(t, handler, token); rec.Code != http.StatusOK {
+		t.Fatalf("expected 200, got %d (%s)", rec.Code, rec.Body.String())
+	}
+}

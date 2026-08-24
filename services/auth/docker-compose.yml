@@ -83,6 +83,9 @@ services:
       CORS_ALLOWED_ORIGINS: ${CORS_ALLOWED_ORIGINS:-}
       RATE_LIMIT_RPS: ${RATE_LIMIT_RPS:-5}
       RATE_LIMIT_BURST: ${RATE_LIMIT_BURST:-20}
+      # /auth/verify's own budget: service-to-service traffic, not human.
+      VERIFY_RATE_LIMIT_RPS: ${VERIFY_RATE_LIMIT_RPS:-2000}
+      VERIFY_RATE_LIMIT_BURST: ${VERIFY_RATE_LIMIT_BURST:-4000}
       AUTH_CACHE_TTL_SECONDS: ${AUTH_CACHE_TTL_SECONDS:-60}
     depends_on:
       postgres:

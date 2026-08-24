@@ -54,6 +54,25 @@ type Config struct {
 	// before being throttled. Optional; defaults to 20 if unset or unparsable.
 	RateLimitBurst int
 
+	// VerifyRateLimitRPS and VerifyRateLimitBurst budget POST /auth/verify,
+	// which deliberately gets its own bucket rather than sharing the one
+	// above.
+	//
+	// Verify is unauthenticated by design, so its key is always the caller's
+	// IP - and its caller is a downstream *service*, one IP fronting every
+	// end user it serves. Metering that against a budget sized for one human
+	// with a browser would throttle a service by how popular it is rather
+	// than by anything a client did, and since downstream services fail
+	// closed, every 429 would surface to a real user as a 503. The documented
+	// integration is to verify once per inbound request, so the budget has to
+	// be sized for that.
+	//
+	// These defaults are therefore high enough to be an abuse backstop rather
+	// than a capacity limit: turn them down only if this service is exposed
+	// to callers you do not run.
+	VerifyRateLimitRPS   float64
+	VerifyRateLimitBurst int
+
 	// RedisURL points the rate limiter and the auth cache at a Redis
 	// instance so their state is shared across replicas. A standard
 	// redis:// or rediss:// URL, e.g. "redis://localhost:6379/0". Required:
@@ -91,8 +110,12 @@ func Load() (*Config, error) {
 
 		RateLimitRPS:   getenvFloatDefault("RATE_LIMIT_RPS", 5),
 		RateLimitBurst: getenvIntDefault("RATE_LIMIT_BURST", 20),
-		RedisURL:       os.Getenv("REDIS_URL"),
-		AuthCacheTTL:   time.Duration(getenvIntDefault("AUTH_CACHE_TTL_SECONDS", 60)) * time.Second,
+
+		VerifyRateLimitRPS:   getenvFloatDefault("VERIFY_RATE_LIMIT_RPS", 2000),
+		VerifyRateLimitBurst: getenvIntDefault("VERIFY_RATE_LIMIT_BURST", 4000),
+
+		RedisURL:     os.Getenv("REDIS_URL"),
+		AuthCacheTTL: time.Duration(getenvIntDefault("AUTH_CACHE_TTL_SECONDS", 60)) * time.Second,
 	}
 
 	required := map[string]string{

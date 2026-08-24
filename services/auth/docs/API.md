@@ -88,11 +88,22 @@ presenting its own, so it needs to tell "no such token" from "on hold".
 404 on a token route means "not found, not yours, or not in a deletable state"
 — deliberately indistinguishable, so token IDs cannot be enumerated.
 
-**Rate limiting.** Every route except the two probes shares a token-bucket
-budget, keyed by authenticated user where one is known and by IP otherwise.
-Exceeding it is a **429** with a `Retry-After` header. Budgets come from
-`RATE_LIMIT_RPS` and `RATE_LIMIT_BURST` and the state lives in Redis, so
+**Rate limiting.** Every route except the two probes and `/auth/verify` shares
+a token-bucket budget, keyed by authenticated user where one is known and by IP
+otherwise. Exceeding it is a **429** with a `Retry-After` header. Budgets come
+from `RATE_LIMIT_RPS` and `RATE_LIMIT_BURST` and the state lives in Redis, so
 scaling out does not multiply what one caller may spend.
+
+[`POST /auth/verify`](#post-authverify--resolve-a-token-hash-for-another-service)
+has a **separate budget of its own**, `VERIFY_RATE_LIMIT_RPS` /
+`VERIFY_RATE_LIMIT_BURST`, defaulting to **2000 rps with a burst of 4000**. It
+is the one route serving other services rather than people: it is
+unauthenticated by design, so it always keys on IP — and that IP is a whole
+downstream service, one address fronting every end user it has. Metering it
+against a human-sized budget would throttle a service by how popular it is
+rather than by anything any caller did. The two budgets are independent in both
+directions, so verify traffic cannot exhaust the user-facing routes on the same
+address either.
 
 **Credential prefixes** are distinct so the three can never be confused:
 
@@ -134,7 +145,7 @@ hash can never leak through it.
 | `name` | string | User-chosen label, changeable via [`/rename`](#post-authtokenstokenidrename--rename-your-own-token). Untrusted text — escape on display. |
 | `prefix` | string | e.g. `ngp_A1b2C3d4`. |
 | `created_at` | timestamp | |
-| `last_used_at` | timestamp \| null | Best-effort; null until first use. Advanced by any authenticated request and by a successful [`/auth/verify`](#post-authverify--resolve-a-token-hash-for-another-service). |
+| `last_used_at` | timestamp \| null | Best-effort; null until first use. Advanced by any authenticated request and by a successful [`/auth/verify`](#post-authverify--resolve-a-token-hash-for-another-service). Written off the request path in batches, so it lags real use by up to a second and is not a precise clock. |
 | `suspended` | bool | `true` means the token still authenticates but is refused on privileged routes. Revoking also sets it. |
 | `revoked_at` | timestamp \| null | Non-null means revoked. Still consumes quota. |
 | `permissions` | string[] | `[]` for an ordinary token. |
@@ -439,12 +450,35 @@ revocation, suspension or deletion shows up on the very next call rather than
 after a TTL — the one thing that lags is an edit made directly in the database,
 which no endpoint here promises to notice.
 
+**401s are cached too**, and unlike the rest they never expire. A hash that
+matches no token cannot come to match one later: tokens are only ever minted
+from 32 bytes of fresh randomness, so nobody can arrange for a future token to
+hash to a digest they asked about earlier. That makes a repeat unknown hash
+cheaper than a live one — which is the point, because a flood of unknown hashes
+is the one thing about this endpoint an anonymous caller fully controls. The
+cache holding them is bounded, in process, and never consulted for anything but
+"this hash names nothing", so a suspended or revoked token — which does exist,
+and is a **403** — is never answered from it.
+
 **A successful verify updates the token's `last_used_at`**, exactly as
 presenting it on any authenticated route does — resolving a token on a
 service's behalf is that token being used, and without it a credential reaching
 the world only through this endpoint would read as dormant forever. A refused
 call records nothing: a token that was rejected was not used, and a caller
-holding no valid hash is answered before any write happens.
+holding no valid hash is answered before anything is recorded.
+
+That write does not happen on the request path. Uses are buffered and written
+in batches roughly once a second, so calling this per request does not put a
+database write on your critical path, and a token resolved five hundred times a
+second costs one `UPDATE` rather than five hundred. The cost is that
+`last_used_at` lags by up to a second, which is what "best-effort" above means.
+
+**This endpoint has its own rate-limit budget**, separate from the shared one
+every other route draws on: `VERIFY_RATE_LIMIT_RPS` /
+`VERIFY_RATE_LIMIT_BURST`, **2000 rps with a burst of 4000** by default, keyed
+by IP as an abuse backstop rather than as a capacity limit. Per-request
+verification is meant to fit inside that comfortably — see
+[Integrating a downstream service](#integrating-a-downstream-service).
 
 | Status | Body |
 | --- | --- |
@@ -452,6 +486,7 @@ holding no valid hash is answered before any write happens.
 | **400** | `invalid request body` · `hash must be a hex-encoded SHA-256 digest of the token` |
 | **401** | `no token matches this hash` — nothing has this hash |
 | **403** | `{ "id": "…", "usable": false, "permissions": [] }` — it exists, but is suspended or revoked |
+| **429** | `rate limit exceeded, retry later`, with `Retry-After` — verify's own budget, not the shared one |
 | **500** | `could not verify token` |
 
 ---
@@ -735,7 +770,7 @@ Revoked tokens are out of reach here for the same reason as
 Another NoGraph service receives `Authorization: Bearer ngp_…` from its own
 users and needs to know who is calling. That is one endpoint,
 [`POST /auth/verify`](#post-authverify--resolve-a-token-hash-for-another-service),
-and four rules.
+and five rules.
 
 **1. Hash the token; never forward it.** The plaintext stops at your boundary.
 
@@ -753,6 +788,7 @@ purpose, and collapsing them throws away the reason a user is being refused:
 | **403** `usable: false` | Real token, suspended or revoked | Refuse, and say the access is on hold — the user can act on that |
 | **401** | No token has this hash | Refuse as unauthenticated |
 | **400** | Not a well-formed SHA-256 hex digest | Your bug, not the caller's |
+| **429** | You are over verify's budget | Fail closed, but answer **503**, not 401 — see rule 5 |
 
 **3. Key your records on the returned `id`, which is the token's ID, not the
 user's.** Authorization here hangs off the token: one person's two tokens are
@@ -765,9 +801,26 @@ your very next call. A local TTL of your own would reintroduce exactly the lag
 the shared cache exists to avoid, and would keep a banned token working against
 your service after it had stopped working everywhere else.
 
-Failure handling: this service being unreachable is not the same as a token
-being invalid. Fail closed — refuse the request — but answer with a 503 from
-your own service rather than a 401, so the outage is legible as an outage.
+**5. Call it once per inbound request, and size against verify's own budget.**
+`VERIFY_RATE_LIMIT_RPS` / `VERIFY_RATE_LIMIT_BURST` default to **2000 rps with
+a burst of 4000**, deliberately far above what a single service should need,
+and deliberately separate from the budget the user-facing routes share — so
+verifying per request does not throttle you, and does not spend anyone else's
+budget either. Two things still to know:
+
+- **The bucket is your service's IP, not your users.** A 429 here says your
+  *service* is over budget; no individual end user can put you there on their
+  own. If you and a sibling service share an egress IP or a NAT, you share the
+  bucket — talk to whoever runs this service before assuming the ceiling is
+  the problem.
+- **Treat a 429 as an outage, not an authentication failure.** It means this
+  service declined to answer, so you learned nothing about the token. Fail
+  closed and return **503**, exactly as you would for a timeout — a 401 would
+  tell a legitimate user their credential is bad when it is not.
+
+Failure handling generally: this service being unreachable is not the same as a
+token being invalid. Fail closed — refuse the request — but answer with a 503
+from your own service rather than a 401, so the outage is legible as an outage.
 
 ---
 

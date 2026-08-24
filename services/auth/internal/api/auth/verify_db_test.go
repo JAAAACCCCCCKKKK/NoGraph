@@ -416,6 +416,10 @@ func TestVerifyIgnoresAnyIdentityTheCallerAsserts(t *testing.T) {
 // token being used. Without this, a credential reaching the world only through
 // /auth/verify would read as untouched forever — which is exactly the signal
 // someone consults before deciding a token is dormant and can go.
+//
+// The write is buffered rather than issued inline (see authz.Toucher), so each
+// assertion drains the batch first. That is the whole visible difference: what
+// lands in the column is unchanged.
 func TestVerifyRecordsLastUse(t *testing.T) {
 	s, db := dbServer(t)
 	handler := newRouter(s)
@@ -429,6 +433,7 @@ func TestVerifyRecordsLastUse(t *testing.T) {
 	if rec := verifyHash(t, handler, token); rec.Code != http.StatusOK {
 		t.Fatalf("expected 200, got %d (%s)", rec.Code, rec.Body.String())
 	}
+	flushTouches(t, s)
 
 	first := tokenRow(t, db, token)
 	if first.LastUsedAt == nil {
@@ -440,8 +445,64 @@ func TestVerifyRecordsLastUse(t *testing.T) {
 	if rec := verifyHash(t, handler, token); rec.Code != http.StatusOK {
 		t.Fatalf("expected 200 on the second verify, got %d (%s)", rec.Code, rec.Body.String())
 	}
+	flushTouches(t, s)
+
 	if second := tokenRow(t, db, token); second.LastUsedAt == nil || !second.LastUsedAt.After(*first.LastUsedAt) {
 		t.Error("expected last_used_at to advance on a second verify")
+	}
+}
+
+// TestVerifyDoesNotWriteOnTheRequestPath is the point of buffering: this is
+// the endpoint every service in the platform calls once per inbound request,
+// so a synchronous UPDATE here would put a database write on the critical path
+// of the whole platform and spend most of what the answer cache saves.
+//
+// Asserting on the absence of a write is what makes this checkable at all: if
+// the handler ever goes back to writing inline, the column is populated before
+// anything asked for it to be.
+func TestVerifyDoesNotWriteOnTheRequestPath(t *testing.T) {
+	s, db := dbServer(t)
+	handler := newRouter(s)
+
+	token := seedToken(t, s, seedUser(t, db, 5))
+
+	if rec := verifyHash(t, handler, token); rec.Code != http.StatusOK {
+		t.Fatalf("expected 200, got %d (%s)", rec.Code, rec.Body.String())
+	}
+	if row := tokenRow(t, db, token); row.LastUsedAt != nil {
+		t.Error("verify wrote last_used_at inline; it is meant to be buffered")
+	}
+
+	flushTouches(t, s)
+	if row := tokenRow(t, db, token); row.LastUsedAt == nil {
+		t.Error("the buffered write never landed")
+	}
+}
+
+// TestVerifyCoalescesRepeatedUseOfOneToken: a token resolved hundreds of times
+// a second is one row, and does not need hundreds of UPDATEs to say so. The
+// batch collapses repeated touches of a hash into one entry, which is what
+// keeps the write cost proportional to *tokens in use* rather than to request
+// volume.
+func TestVerifyCoalescesRepeatedUseOfOneToken(t *testing.T) {
+	s, db := dbServer(t)
+	handler := newRouter(s)
+
+	token := seedToken(t, s, seedUser(t, db, 5))
+
+	for i := range 50 {
+		if rec := verifyHash(t, handler, token); rec.Code != http.StatusOK {
+			t.Fatalf("verify %d: expected 200, got %d (%s)", i, rec.Code, rec.Body.String())
+		}
+	}
+
+	if pending := s.Toucher.Pending(); pending != 1 {
+		t.Errorf("50 verifies of one token left %d pending writes, want 1", pending)
+	}
+
+	flushTouches(t, s)
+	if row := tokenRow(t, db, token); row.LastUsedAt == nil {
+		t.Error("coalescing lost the write entirely")
 	}
 }
 
@@ -458,6 +519,7 @@ func TestVerifyRecordsUseWithoutDisturbingAnythingElse(t *testing.T) {
 	if rec := verifyHash(t, handler, token); rec.Code != http.StatusOK {
 		t.Fatalf("expected 200, got %d (%s)", rec.Code, rec.Body.String())
 	}
+	flushTouches(t, s)
 
 	after := tokenRow(t, db, token)
 	if after.ID != before.ID || after.UserID != before.UserID || after.Name != before.Name {
@@ -503,6 +565,7 @@ func TestVerifyRecordsNoUseWhenItRefuses(t *testing.T) {
 			}
 		}
 
+		flushTouches(t, s)
 		if row := tokenRow(t, db, token); row.LastUsedAt != nil {
 			t.Error("a rejected verify touched an unrelated token")
 		}
@@ -520,6 +583,7 @@ func TestVerifyRecordsNoUseWhenItRefuses(t *testing.T) {
 			t.Fatalf("expected 403, got %d (%s)", rec.Code, rec.Body.String())
 		}
 
+		flushTouches(t, s)
 		if row := tokenRow(t, db, token); row.LastUsedAt != nil {
 			t.Error("a refused token was recorded as used")
 		}

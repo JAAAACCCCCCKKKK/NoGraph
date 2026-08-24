@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/JAAAACCCCCCKKKK/nograph-auth/internal/api"
+	"github.com/JAAAACCCCCCKKKK/nograph-auth/internal/api/authz"
 	"github.com/JAAAACCCCCCKKKK/nograph-auth/internal/config"
 	"github.com/JAAAACCCCCCKKKK/nograph-auth/internal/db"
 	"github.com/redis/go-redis/v9"
@@ -64,7 +65,11 @@ func run() error {
 	}()
 	log.Println("connected to redis")
 
-	srv := &api.Server{DB: gormDB, Cfg: cfg, Redis: redisClient}
+	// Built here rather than left to NewRouter so shutdown can drain the last
+	// batch of last_used_at writes; see authz.Toucher.
+	toucher := authz.NewToucher(gormDB)
+
+	srv := &api.Server{DB: gormDB, Cfg: cfg, Redis: redisClient, Toucher: toucher}
 	handler := api.NewRouter(srv)
 
 	httpServer := &http.Server{
@@ -91,7 +96,11 @@ func run() error {
 
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	return httpServer.Shutdown(shutdownCtx)
+	err = httpServer.Shutdown(shutdownCtx)
+
+	// After Shutdown, so the requests it drained have their use recorded too.
+	toucher.Flush()
+	return err
 }
 
 // requireMinRedisVersion fails startup on a Redis server older than

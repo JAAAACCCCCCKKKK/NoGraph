@@ -47,19 +47,36 @@ type Handler struct {
 
 	// AuthCache caches RequireAuth's token lookups, built from Redis in New.
 	AuthCache *authcache.Cache
+
+	// Misses remembers hashes that name no token, so a flood of unknown ones
+	// - the only verify traffic an attacker fully controls - costs one
+	// database read each rather than one per request. In process and hard
+	// bounded, deliberately; see authcache.MissCache. Nil is valid and simply
+	// remembers nothing.
+	Misses *authcache.MissCache
+
+	// Toucher buffers the last_used_at writes that authentication and
+	// /auth/verify generate, so neither pays for one inline. Nil is valid and
+	// simply records no last use.
+	Toucher *authz.Toucher
 }
 
-// New builds the handler from the dependencies it needs.
-func New(db *gorm.DB, cfg *config.Config, redisClient redis.Cmdable) *Handler {
+// New builds the handler from the dependencies it needs. toucher may be nil,
+// in which case no last use is recorded.
+func New(db *gorm.DB, cfg *config.Config, redisClient redis.Cmdable, toucher *authz.Toucher) *Handler {
 	return &Handler{
 		DB:        db,
 		Cfg:       cfg,
 		Redis:     redisClient,
 		AuthCache: authcache.New(redisClient, cfg.AuthCacheTTL),
+		Misses:    authcache.NewMissCache(0),
+		Toucher:   toucher,
 	}
 }
 
-// Routes mounts the authentication sub-router.
+// Routes mounts the authentication sub-router - every route in this package
+// except POST /auth/verify, which VerifyRoutes mounts separately so it can be
+// given a rate-limit budget of its own.
 //
 // There is no login and no session. GitHub is contacted for exactly one
 // purpose — issuing a new token — so /github/issue is the only entrance and the
@@ -75,35 +92,50 @@ func (h *Handler) Routes(r chi.Router) {
 		r.Get("/github/callback", h.handleGitHubCallback)
 		r.Post("/exchange", h.handleExchange)
 
-		// Public, and POST rather than GET: the hash rides in the body, so it
-		// stays out of access logs, proxy logs and browser history the way
-		// /exchange's handoff code does. A GET carrying a JSON body is also
-		// the one shape HTTP clients disagree about most.
-		//
-		// Unauthenticated is a deliberate choice, not an oversight: a caller
-		// must already hold the hash, which is a SHA-256 digest nobody can
-		// reverse or enumerate, so requiring a credential to ask about one
-		// would buy little and would mean every downstream service needed a
-		// token of its own before it could check anybody else's.
-		r.Post("/verify", h.handleVerify)
-
 		// Public by necessity: recovery exists for a caller with no usable
 		// token, so requiring one would defeat it (see recovery.go).
 		h.recoveryRoutes(r)
 
 		// Protected: listing or deleting a token requires holding one.
 		r.Group(func(r chi.Router) {
-			r.Use(authz.RequireAuth(h.DB, h.AuthCache))
+			r.Use(authz.RequireAuth(h.DB, h.AuthCache, h.Toucher))
 			// Authenticated callers get their own budget, keyed by user ID
 			// rather than IP, so several accounts behind the same NAT/proxy
 			// don't compete for one shared bucket. This is on top of the
-			// global IP-based limiter in router.go, not instead of it.
-			r.Use(ratelimit.Limit(ratelimit.Config{RequestsPerSecond: 20, Burst: 50, Redis: h.Redis}))
+			// global IP-based limiter in router.go, not instead of it, and
+			// the Scope is what keeps the two from being one bucket.
+			r.Use(ratelimit.Limit(ratelimit.Config{
+				Scope: "authed", RequestsPerSecond: 20, Burst: 50, Redis: h.Redis,
+			}))
 			r.Get("/me", h.handleMe)
 			// Token management sub-router (see tokens.go)
 			h.tokenRoutes(r)
 		})
 	})
+}
+
+// VerifyRoutes mounts POST /auth/verify, deliberately apart from Routes so
+// router.go can give it a budget of its own. It is the one route in this
+// package that serves other services rather than people, and the two want
+// very different rate limits; see NewRouter.
+//
+// POST rather than GET: the hash rides in the body, so it stays out of access
+// logs, proxy logs and browser history the way /exchange's handoff code does.
+// A GET carrying a JSON body is also the one shape HTTP clients disagree
+// about most.
+//
+// Unauthenticated is a deliberate choice, not an oversight: a caller must
+// already hold the hash, which is a SHA-256 digest nobody can reverse or
+// enumerate, so requiring a credential to ask about one would buy little and
+// would mean every downstream service needed a token of its own before it
+// could check anybody else's.
+//
+// The path is written out in full rather than mounted under a /auth
+// sub-router: Routes already mounts one there, and chi allows only one Mount
+// per pattern. A static route beside a mount is matched first, being the more
+// specific of the two.
+func (h *Handler) VerifyRoutes(r chi.Router) {
+	r.Post("/auth/verify", h.handleVerify)
 }
 
 // github builds the provider from configured credentials. The callback path is
@@ -519,6 +551,12 @@ func (h *Handler) issueToken(ctx context.Context, userID uuid.UUID, intent issue
 		return nil, nil, err
 	}
 
+	// This hash now names a token. It could not have been remembered as naming
+	// none - the plaintext was random until a moment ago - so this is belt and
+	// braces, and cheap enough to be worth having the invariant enforced here
+	// rather than only argued from the size of the random space.
+	h.Misses.Forget(pat.Hash)
+
 	return pat, granted, nil
 }
 
@@ -766,12 +804,31 @@ func (h *Handler) handleVerify(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// Asked first because it is the cheapest answer available - no Redis round
+	// trip, no query - and because the hashes it holds are exactly the ones an
+	// anonymous caller can generate at will. A hash that names nothing can
+	// never come to name something, so there is nothing here to go stale; see
+	// authcache.MissCache.
+	if h.Misses.Has(hash) {
+		httpx.WriteError(w, http.StatusUnauthorized, "no token matches this hash")
+		return
+	}
+
 	body, ok, err := h.verifyFromCache(r.Context(), hash)
 	if !ok {
 		body, err = h.verifyFromDatabase(r.Context(), hash)
 	}
 	switch {
 	case errors.Is(err, errNoSuchToken):
+		// Remembered only when the database is what said so. The same branch
+		// is reached from a deletion tombstone in the auth cache (ok true),
+		// and caching that would be caching a cache: a permanent in-process
+		// fact inferred from a TTL'd Redis one, so any bug in how tombstones
+		// are written would outlive the entry that carried it. What goes in
+		// here has to come from the source of truth.
+		if !ok {
+			h.Misses.Add(hash)
+		}
 		httpx.WriteError(w, http.StatusUnauthorized, "no token matches this hash")
 		return
 	case err != nil:
@@ -790,13 +847,18 @@ func (h *Handler) handleVerify(w http.ResponseWriter, r *http.Request) {
 	// untouched forever - which is precisely the signal someone reads before
 	// deciding whether a token is worth keeping.
 	//
+	// Buffered, not written here: this is the per-request call of every
+	// service in the platform, so an inline UPDATE would put a database write
+	// on the critical path of all of them and spend most of what the answer
+	// cache saves. See authz.Toucher.
+	//
 	// Deliberately only on the success path, matching RequireAuth: a token
 	// that is refused was not used. And deliberately only after the lookup
 	// succeeded, which is what keeps an unauthenticated endpoint from being a
 	// write amplifier - a caller with no valid hash is answered 400 or 401
-	// having caused no write at all, and a caller who does hold one could
+	// having recorded nothing at all, and a caller who does hold one could
 	// already drive the same write against any authenticated route.
-	authz.Touch(h.DB, hash)
+	h.Toucher.Touch(hash)
 
 	httpx.WriteJSON(w, http.StatusOK, body)
 }
@@ -861,6 +923,11 @@ func (h *Handler) verifyFromCache(ctx context.Context, hash string) (verifyRespo
 func (h *Handler) verifyFromDatabase(ctx context.Context, hash string) (verifyResponse, error) {
 	var record models.APIToken
 	err := h.DB.WithContext(ctx).
+		// Only the four columns the answer is built from. SELECT * on this
+		// path would drag the token hash and the free-text name back over the
+		// wire on every downstream request in the platform, and the hash is
+		// the one column that must travel as little as possible.
+		Select("id", "user_id", "suspended", "revoked_at").
 		Where("token_hash = ?", hash).
 		First(&record).Error
 	if errors.Is(err, gorm.ErrRecordNotFound) {

@@ -17,6 +17,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/joho/godotenv"
 	"gorm.io/driver/postgres"
@@ -96,6 +97,20 @@ func connectAndMigrate(dsn string) (*gorm.DB, error) {
 	if err != nil {
 		return nil, fmt.Errorf("connecting: %w", err)
 	}
+
+	// Mirror internal/db's pool, MaxIdleConns above all. Left at
+	// database/sql's defaults this connection keeps two idle connections and
+	// closes every other one it is handed back, so any test that puts
+	// concurrent load through the handlers measures Postgres handshakes
+	// rather than the code under test - and would go on reporting a
+	// bottleneck the service itself no longer has.
+	sqlDB, err := db.DB()
+	if err != nil {
+		return nil, fmt.Errorf("accessing connection pool: %w", err)
+	}
+	sqlDB.SetMaxOpenConns(25)
+	sqlDB.SetMaxIdleConns(25)
+	sqlDB.SetConnMaxIdleTime(5 * time.Minute)
 
 	// Start from a known-empty schema so a stale table from an older migration
 	// can never make a test pass or fail spuriously.

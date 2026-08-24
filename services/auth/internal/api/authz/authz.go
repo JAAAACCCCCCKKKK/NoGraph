@@ -10,6 +10,7 @@ import (
 	"log"
 	"net/http"
 	"sort"
+	"sync"
 	"time"
 
 	"github.com/JAAAACCCCCCKKKK/nograph-auth/internal/api/authcache"
@@ -94,7 +95,10 @@ func (p *Principal) PermissionNames() []string {
 // cache (or one built with a nil Redis client) is a valid, always-miss cache,
 // so every request simply falls back to the database as it did before
 // caching existed.
-func RequireAuth(db *gorm.DB, cache *authcache.Cache) func(http.Handler) http.Handler {
+//
+// toucher records last use, off the request path; a nil one skips that
+// bookkeeping entirely. See Toucher.
+func RequireAuth(db *gorm.DB, cache *authcache.Cache, toucher *Toucher) func(http.Handler) http.Handler {
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			token, err := TokenFromRequest(r)
@@ -110,7 +114,7 @@ func RequireAuth(db *gorm.DB, cache *authcache.Cache) func(http.Handler) http.Ha
 				return
 			}
 
-			Touch(db, hash)
+			toucher.Touch(hash)
 
 			principal := &Principal{User: user, Token: &models.APIToken{ID: tokenID}, permissions: granted, usable: usable}
 			ctx := context.WithValue(r.Context(), principalContextKey, principal)
@@ -293,18 +297,155 @@ func authenticate(ctx context.Context, db *gorm.DB, hash string) (*models.User, 
 	return &user, &record, nil
 }
 
-// Touch records last use, keyed by hash rather than the token's row ID so it
-// works identically whether this request's identity came from the database
-// or from cache. It is best-effort: a failed bookkeeping write must never
-// reject an otherwise valid request, and it deliberately runs outside the
-// request context so a client disconnect does not cancel it.
-func Touch(db *gorm.DB, hash string) {
-	if err := db.Model(&models.APIToken{}).
-		Where("token_hash = ?", hash).
-		UpdateColumn("last_used_at", time.Now().UTC()).Error; err != nil &&
-		!errors.Is(err, gorm.ErrRecordNotFound) {
-		// Intentionally silent: noisy logging here would be attacker-triggerable.
-		_ = err
+// Toucher records tokens' last use away from the request path.
+//
+// Every authenticated request, and every successful /auth/verify, is a token
+// being used - and downstream services are told to verify once per inbound
+// request, so this is the busiest write in the service by a wide margin.
+// Issued inline it also lands squarely on the critical path of every request
+// in the platform: the auth cache spares the read, but a synchronous UPDATE
+// here would survive it, so every downstream request would still pay for one.
+//
+// So it is buffered instead. Touch only records an intent in memory; a
+// goroutine scheduled one interval later writes the whole batch at once. Two
+// things fall out of that:
+//
+//   - a token used 500 times a second costs one UPDATE per interval, not 500,
+//     because repeated touches of one hash collapse into a single entry; and
+//   - unrelated tokens touched in the same window are written by one
+//     statement rather than one apiece.
+//
+// The cost is precision, which this field can afford: last_used_at is
+// documented as best-effort, and this makes it lag by up to one interval and
+// round a batch up to the newest use in it. Nothing reads it but a human
+// deciding whether a credential looks dormant.
+//
+// A pending batch is lost if the process dies before its flush. That is the
+// same bargain "best-effort" already describes, and the window is one
+// interval; Flush drains it early where that matters (shutdown, and tests).
+//
+// The zero value is not usable - build one with NewToucher. A nil *Toucher
+// is, though, and silently discards every Touch, which is what lets a handler
+// under test run without one.
+type Toucher struct {
+	db       *gorm.DB
+	interval time.Duration
+
+	mu sync.Mutex
+	// pending maps a token hash to the newest time it was used. It is bounded
+	// by the number of *distinct live tokens* used within one interval rather
+	// than by request volume: only a request that has already authenticated,
+	// or a verify that has already resolved, ever reaches Touch, so an
+	// anonymous caller cannot grow it at all.
+	pending map[string]time.Time
+	// scheduled is true while a flush is already on its way, so a busy
+	// interval schedules one goroutine rather than one per request.
+	scheduled bool
+}
+
+// touchInterval is how long a use waits before being written. Short enough
+// that last_used_at is still current to the second for anyone reading it,
+// long enough to collapse a hot token's writes.
+const touchInterval = time.Second
+
+// NewToucher builds a Toucher writing to db. A nil db yields a nil *Toucher,
+// which discards touches - the same "no bookkeeping" behaviour as a handler
+// wired without one.
+func NewToucher(db *gorm.DB) *Toucher {
+	if db == nil {
+		return nil
+	}
+	return &Toucher{db: db, interval: touchInterval, pending: map[string]time.Time{}}
+}
+
+// Touch records that the token with this hash has just been used. It never
+// blocks on the database and never fails: bookkeeping must not be able to
+// reject an otherwise valid request.
+//
+// Keyed by hash rather than by the token's row ID so it works identically
+// whether the request's identity came from the database or from cache.
+func (t *Toucher) Touch(hash string) {
+	if t == nil {
+		return
+	}
+
+	t.mu.Lock()
+	defer t.mu.Unlock()
+
+	now := time.Now().UTC()
+	if prev, ok := t.pending[hash]; !ok || now.After(prev) {
+		t.pending[hash] = now
+	}
+	if t.scheduled {
+		return
+	}
+	t.scheduled = true
+	go func() {
+		time.Sleep(t.interval)
+		t.Flush()
+	}()
+}
+
+// Pending reports how many rows the next flush will write - the number of
+// *distinct* tokens touched since the last one, not the number of touches. It
+// exists so a test can assert that coalescing happens rather than infer it.
+func (t *Toucher) Pending() int {
+	if t == nil {
+		return 0
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return len(t.pending)
+}
+
+// Flush writes every pending touch now, rather than waiting for the batch's
+// scheduled write. Callers needing last_used_at to be readable immediately -
+// a graceful shutdown, a test asserting on the column - call it; nothing on
+// the request path does.
+//
+// It is best-effort in the same way Touch is: a failed write is dropped, not
+// retried and not logged, because logging here would be attacker-triggerable
+// noise on paths anyone can reach.
+func (t *Toucher) Flush() {
+	if t == nil {
+		return
+	}
+
+	t.mu.Lock()
+	batch := t.pending
+	t.pending = map[string]time.Time{}
+	t.scheduled = false
+	t.mu.Unlock()
+
+	if len(batch) == 0 {
+		return
+	}
+
+	// One statement for the batch, stamped with the newest use in it. Writing
+	// each hash's own timestamp would mean one UPDATE per hash and undo the
+	// batching; rounding a batch up by at most one interval is the trade, and
+	// the column is best-effort precisely so it can be made.
+	hashes := make([]string, 0, len(batch))
+	var newest time.Time
+	for hash, at := range batch {
+		hashes = append(hashes, hash)
+		if at.After(newest) {
+			newest = at
+		}
+	}
+
+	// Chunked so a burst of distinct tokens cannot build one enormous
+	// statement, and deliberately outside any request context so a client
+	// disconnect cannot cancel a write it already earned.
+	const chunk = 500
+	for start := 0; start < len(hashes); start += chunk {
+		end := min(start+chunk, len(hashes))
+		if err := t.db.Model(&models.APIToken{}).
+			Where("token_hash IN ?", hashes[start:end]).
+			UpdateColumn("last_used_at", newest).Error; err != nil {
+			// Intentionally silent, as above.
+			_ = err
+		}
 	}
 }
 

@@ -83,3 +83,60 @@ func TestWriteRateLimitedSetsRetryAfter(t *testing.T) {
 		t.Errorf("expected Retry-After rounded up to 3, got %q", got)
 	}
 }
+
+// TestScopeSeparatesBudgets pins what Config.Scope buys, and it is not a
+// nicety: two Limits mounted side by side derive the same rate-limit key for
+// the same caller — an unauthenticated request keys on IP in both — so without
+// a scope they would share one Redis bucket, and the one with the smaller
+// budget would silently cap the other. That is exactly the shape of the
+// global limiter and /auth/verify's dedicated one.
+func TestScopeSeparatesBudgets(t *testing.T) {
+	shared := testRedis(t)
+
+	tight := limitedRouter(t, Config{Scope: "tight", RequestsPerSecond: 0.0001, Burst: 1, Redis: shared})
+	roomy := limitedRouter(t, Config{Scope: "roomy", RequestsPerSecond: 100, Burst: 50, Redis: shared})
+
+	ping := func(handler http.Handler) int {
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/ping", nil))
+		return rec.Code
+	}
+
+	// Spend the tight budget completely.
+	if code := ping(tight); code != http.StatusOK {
+		t.Fatalf("first tight request: expected 200, got %d", code)
+	}
+	if code := ping(tight); code != http.StatusTooManyRequests {
+		t.Fatalf("second tight request: expected the budget spent (429), got %d", code)
+	}
+
+	// The roomy budget belongs to the same IP and the same Redis, and must be
+	// untouched by that.
+	for i := range 10 {
+		if code := ping(roomy); code != http.StatusOK {
+			t.Fatalf("roomy request %d: expected 200, got %d — the buckets merged", i, code)
+		}
+	}
+}
+
+// TestUnscopedLimitsShareOneBucket is the other half of the same fact, kept so
+// the default is documented rather than merely inherited: an empty Scope means
+// "the un-namespaced keyspace", which is one bucket however many Limits use it.
+func TestUnscopedLimitsShareOneBucket(t *testing.T) {
+	shared := testRedis(t)
+
+	first := limitedRouter(t, Config{RequestsPerSecond: 0.0001, Burst: 1, Redis: shared})
+	second := limitedRouter(t, Config{RequestsPerSecond: 0.0001, Burst: 1, Redis: shared})
+
+	rec := httptest.NewRecorder()
+	first.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/ping", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("first request: expected 200, got %d", rec.Code)
+	}
+
+	rec = httptest.NewRecorder()
+	second.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/ping", nil))
+	if rec.Code != http.StatusTooManyRequests {
+		t.Errorf("expected the second, unscoped limiter to draw on the same bucket, got %d", rec.Code)
+	}
+}

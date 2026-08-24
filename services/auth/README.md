@@ -337,8 +337,10 @@ present. A missing required variable fails startup by name.
 | `FIRST_SUPERUSER_GITHUB_EMAIL` | no | — | Grants the whole permission catalogue to the next **new** account with this verified address. Fires once, at account creation. |
 | `SPA_REDIRECT_URL` | no | — | Empty returns the token as JSON. Set it for the handoff flow above. |
 | `CORS_ALLOWED_ORIGINS` | no | — | Comma-separated exact origins. Empty disables CORS. |
-| `RATE_LIMIT_RPS` | no | `5` | Per-key budget: per user when authenticated, per IP otherwise. |
+| `RATE_LIMIT_RPS` | no | `5` | Per-key budget: per user when authenticated, per IP otherwise. Covers every route except the two probes and `/auth/verify`. |
 | `RATE_LIMIT_BURST` | no | `20` | Instantaneous allowance. |
+| `VERIFY_RATE_LIMIT_RPS` | no | `2000` | `/auth/verify`'s own budget, independent of the two above. It is unauthenticated by design so it always keys on IP — and that IP is a whole downstream service calling once per inbound request, not one person. Sized as an abuse backstop, not a capacity limit. |
+| `VERIFY_RATE_LIMIT_BURST` | no | `4000` | Instantaneous allowance for the same. |
 | `AUTH_CACHE_TTL_SECONDS` | no | `60` | How long a token lookup is cached. Revocation does not wait for it. |
 
 Optional variables fall back to their default when unset **or unparsable**, so

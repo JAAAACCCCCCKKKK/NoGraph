@@ -7,6 +7,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/JAAAACCCCCCKKKK/nograph-auth/internal/api/authcache"
 	"github.com/JAAAACCCCCCKKKK/nograph-auth/internal/config"
 	"github.com/alicebob/miniredis/v2"
 	"github.com/go-chi/chi/v5"
@@ -32,6 +33,10 @@ func testHandler(t *testing.T) *Handler {
 			PublicBaseURL:      "http://127.0.0.1:8080",
 		},
 		Redis: testRedis(t),
+		// Built here as New does, rather than left nil: a nil MissCache is
+		// valid and remembers nothing, so leaving it out would quietly take
+		// the negative cache out of every test that exercises the miss path.
+		Misses: authcache.NewMissCache(0),
 	}
 }
 
@@ -90,8 +95,12 @@ func TestIssueRequiresBrowserNavigation(t *testing.T) {
 }
 
 // newRouter mounts only this package's routes, which is all these tests need.
+// Verify is mounted alongside them because the real router mounts both — it
+// lives in its own method purely so NewRouter can give it its own rate-limit
+// budget, not because it is a separate surface.
 func newRouter(h *Handler) http.Handler {
 	r := chi.NewRouter()
+	h.VerifyRoutes(r)
 	h.Routes(r)
 	return r
 }

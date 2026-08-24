@@ -167,6 +167,7 @@ func TestLastUsedUpdatesOnCachedRequestToo(t *testing.T) {
 	if rec.Code != http.StatusOK {
 		t.Fatalf("expected 200, got %d", rec.Code)
 	}
+	flushTouches(t, s)
 
 	var before models.APIToken
 	if err := db.Where("token_hash = ?", srvauth.HashToken(token)).First(&before).Error; err != nil {
@@ -188,6 +189,7 @@ func TestLastUsedUpdatesOnCachedRequestToo(t *testing.T) {
 	if rec.Code != http.StatusOK {
 		t.Fatalf("expected 200, got %d", rec.Code)
 	}
+	flushTouches(t, s)
 
 	var after models.APIToken
 	if err := db.Where("token_hash = ?", srvauth.HashToken(token)).First(&after).Error; err != nil {

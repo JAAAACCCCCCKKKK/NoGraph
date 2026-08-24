@@ -6,6 +6,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/JAAAACCCCCCKKKK/nograph-auth/internal/api/authz"
 	"github.com/JAAAACCCCCCKKKK/nograph-auth/internal/models"
 	srvauth "github.com/JAAAACCCCCCKKKK/nograph-auth/internal/srv/auth"
 	"github.com/JAAAACCCCCCKKKK/nograph-auth/internal/testdb"
@@ -21,7 +22,16 @@ func dbServer(t *testing.T) (*Handler, *gorm.DB) {
 	db := testdb.New(t)
 	s := testHandler(t)
 	s.DB = db
+	s.Toucher = authz.NewToucher(db)
 	return s, db
+}
+
+// flushTouches makes the buffered last_used_at writes readable now. They are
+// batched off the request path (see authz.Toucher), so a test that asserts on
+// the column has to drain the batch first rather than race the timer.
+func flushTouches(t *testing.T, s *Handler) {
+	t.Helper()
+	s.Toucher.Flush()
 }
 
 // seedUser inserts a user directly, standing in for a completed OAuth login.
@@ -224,6 +234,7 @@ func TestRequireAuthAcceptsAndRejects(t *testing.T) {
 		if rec.Code != http.StatusOK {
 			t.Fatalf("expected 200, got %d", rec.Code)
 		}
+		flushTouches(t, s)
 
 		var after models.APIToken
 		if err := db.Where("token_hash = ?", srvauth.HashToken(token)).First(&after).Error; err != nil {

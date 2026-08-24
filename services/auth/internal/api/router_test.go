@@ -3,6 +3,7 @@ package api
 import (
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 )
 
@@ -28,6 +29,7 @@ func TestRouterMountsEveryPackage(t *testing.T) {
 		{"public auth route", http.MethodGet, "/auth/github/issue", true, http.StatusTemporaryRedirect},
 		{"protected auth route", http.MethodGet, "/auth/me", false, http.StatusUnauthorized},
 		{"protected token route", http.MethodGet, "/auth/tokens", false, http.StatusUnauthorized},
+		{"verify", http.MethodPost, "/auth/verify", false, http.StatusBadRequest},
 		{"unknown path", http.MethodGet, "/nope", false, http.StatusNotFound},
 	}
 
@@ -81,5 +83,94 @@ func TestProbesAreNotRateLimited(t *testing.T) {
 				t.Errorf("%s was rate limited on request %d", path, i+1)
 			}
 		}
+	}
+}
+
+// TestVerifyHasItsOwnBudget pins the second exemption NewRouter makes, and the
+// reason it exists.
+//
+// /auth/verify is unauthenticated by design, so it always keys on IP — and its
+// caller is a downstream service, one address fronting every end user it
+// serves, told by docs/API.md to call here once per inbound request. Sharing
+// the user-facing bucket would throttle such a service by how popular it is
+// rather than by anything any caller did, and because downstream services fail
+// closed, each 429 would reach a real person as a 503.
+//
+// So the shared budget being spent to nothing must leave verify answering, and
+// verify's traffic must not spend the shared budget either — a service
+// resolving tokens cannot be allowed to evict the user-facing routes on its
+// own address.
+func TestVerifyHasItsOwnBudget(t *testing.T) {
+	s := testServer(t)
+	// A shared budget of one request, so anything drawing on it is refused
+	// immediately. Verify's own budget is left at its (high) default.
+	s.Cfg.RateLimitRPS = 0.0001
+	s.Cfg.RateLimitBurst = 1
+	s.Cfg.VerifyRateLimitRPS = 2000
+	s.Cfg.VerifyRateLimitBurst = 4000
+	handler := NewRouter(s)
+
+	post := func(path, body string) int {
+		req := httptest.NewRequest(http.MethodPost, path, strings.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+		return rec.Code
+	}
+	get := func(path string) int {
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, path, nil))
+		return rec.Code
+	}
+
+	// Verify runs well past the shared burst of 1. A malformed hash is enough:
+	// it is answered 400 before any lookup, so this needs no database, and a
+	// 429 would displace that 400 visibly.
+	const malformed = `{"hash":"not-a-hash"}`
+	for i := range 25 {
+		if code := post("/auth/verify", malformed); code != http.StatusBadRequest {
+			t.Fatalf("verify %d: expected 400, got %d — verify is drawing on the shared budget", i, code)
+		}
+	}
+
+	// And none of that spent the user-facing budget, which is still whole.
+	if code := get("/"); code != http.StatusOK {
+		t.Fatalf("first user-facing request: expected 200, got %d — verify ate the shared budget", code)
+	}
+	if code := get("/"); code != http.StatusTooManyRequests {
+		t.Fatalf("expected the shared budget to be spent after one request, got %d", code)
+	}
+
+	// The shared budget being exhausted must not reach verify at all: this is
+	// the case where a busy user-facing route would otherwise take a whole
+	// platform's authentication down with it.
+	if code := post("/auth/verify", malformed); code != http.StatusBadRequest {
+		t.Errorf("verify answered %d once the shared budget was spent; it must have its own", code)
+	}
+}
+
+// TestVerifyIsStillRateLimited: its own budget, not no budget. The endpoint is
+// unauthenticated and public, so something has to remain as an abuse backstop
+// — the change is that the ceiling is sized for service-to-service traffic
+// rather than for one human with a browser.
+func TestVerifyIsStillRateLimited(t *testing.T) {
+	s := testServer(t)
+	s.Cfg.VerifyRateLimitRPS = 0.0001
+	s.Cfg.VerifyRateLimitBurst = 1
+	handler := NewRouter(s)
+
+	verify := func() int {
+		req := httptest.NewRequest(http.MethodPost, "/auth/verify", strings.NewReader(`{"hash":"not-a-hash"}`))
+		req.Header.Set("Content-Type", "application/json")
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+		return rec.Code
+	}
+
+	if code := verify(); code != http.StatusBadRequest {
+		t.Fatalf("first verify: expected 400, got %d", code)
+	}
+	if code := verify(); code != http.StatusTooManyRequests {
+		t.Errorf("expected verify's own budget to be enforced (429), got %d", code)
 	}
 }

@@ -7,6 +7,7 @@ import (
 	"net/http"
 
 	"github.com/JAAAACCCCCCKKKK/nograph-auth/internal/api/auth"
+	"github.com/JAAAACCCCCCKKKK/nograph-auth/internal/api/authz"
 	"github.com/JAAAACCCCCCKKKK/nograph-auth/internal/api/docs"
 	"github.com/JAAAACCCCCCKKKK/nograph-auth/internal/api/health"
 	"github.com/JAAAACCCCCCKKKK/nograph-auth/internal/api/ratelimit"
@@ -25,6 +26,12 @@ type Server struct {
 	// RedisURL, which is required). Must be non-nil: neither has an
 	// in-process fallback.
 	Redis redis.Cmdable
+
+	// Toucher buffers last_used_at writes off the request path. Optional:
+	// NewRouter builds one from DB when this is nil. Supply one to keep a
+	// handle on it, which is what lets the process drain the last batch at
+	// shutdown - see cmd/server.
+	Toucher *authz.Toucher
 }
 
 // NewRouter builds the application router and mounts every feature package.
@@ -42,7 +49,13 @@ func NewRouter(s *Server) http.Handler {
 	r.Use(middleware.Logger)
 	r.Use(middleware.Recoverer)
 
+	toucher := s.Toucher
+	if toucher == nil {
+		toucher = authz.NewToucher(s.DB)
+	}
+
 	healthz := health.New(s.DB, s.Redis)
+	authH := auth.New(s.DB, s.Cfg, s.Redis, toucher)
 
 	// The orchestrator's probes are mounted before the rate limiter and are
 	// the only routes exempt from it. A throttled probe is indistinguishable
@@ -50,6 +63,28 @@ func NewRouter(s *Server) http.Handler {
 	// a healthy process restarted or drained. /readyz pays for the exemption
 	// by caching its dependency checks; see internal/api/health.
 	healthz.Probes(r)
+
+	// /auth/verify gets its own budget, for a different reason: it is not
+	// user-facing traffic at all. It is unauthenticated by design, so it
+	// always keys on IP - and the IP is a downstream service fronting every
+	// end user it serves, calling here once per inbound request because that
+	// is what this API tells it to do. Metered against the budget below it
+	// would throttle a service by how popular it is, starve any sibling
+	// service sharing an egress IP, and spend the user-facing budget of
+	// whatever else runs on that address. See config.VerifyRateLimitRPS.
+	//
+	// The distinct Scope is load-bearing: without it this bucket and the one
+	// below would be the same Redis key for the same IP.
+	r.Group(func(r chi.Router) {
+		r.Use(ratelimit.Limit(ratelimit.Config{
+			Scope:             "verify",
+			RequestsPerSecond: s.Cfg.VerifyRateLimitRPS,
+			Burst:             s.Cfg.VerifyRateLimitBurst,
+			Redis:             s.Redis,
+		}))
+
+		authH.VerifyRoutes(r)
+	})
 
 	// Everything else shares one budget.
 	r.Group(func(r chi.Router) {
@@ -61,7 +96,7 @@ func NewRouter(s *Server) http.Handler {
 
 		healthz.Routes(r)
 		docs.New().Routes(r)
-		auth.New(s.DB, s.Cfg, s.Redis).Routes(r)
+		authH.Routes(r)
 	})
 
 	return r

@@ -34,6 +34,17 @@ type store interface {
 
 // Config controls one Limit middleware's budget and bookkeeping.
 type Config struct {
+	// Scope namespaces this middleware's buckets in Redis, and is what makes
+	// "each Limit owns an independent bucket" true rather than aspirational.
+	// Two Limits without it derive the same Redis key whenever they derive
+	// the same rate-limit key, so their budgets silently merge and whichever
+	// script runs last writes the bucket - which is exactly what happens to
+	// two unauthenticated route groups metering the same IP.
+	//
+	// Optional. Empty keeps the un-namespaced keyspace the global limiter has
+	// always used, so mounting one Limit needs no ceremony.
+	Scope string
+
 	// RequestsPerSecond is the sustained rate allowed per key.
 	RequestsPerSecond float64
 	// Burst is the number of requests a key may make instantaneously before
@@ -67,8 +78,10 @@ func (c Config) withDefaults() Config {
 // The key is the authenticated user's ID when authz.RequireAuth has already
 // run earlier in the chain (i.e. this is mounted inside a protected route
 // group), otherwise the caller's IP address. Each call to Limit owns an
-// independent bucket of state; call it once per desired budget (e.g. once
-// globally in router.go, optionally again inside a stricter route group).
+// independent bucket of state as long as the budgets that must not merge
+// carry distinct Config.Scope values; call it once per desired budget (e.g.
+// once globally in router.go, optionally again inside a route group needing
+// its own).
 //
 // State lives in Redis, shared by every replica using the same
 // client/keyspace. Limit panics if cfg.Redis is nil - a missing Redis client
@@ -83,7 +96,7 @@ func Limit(cfg Config) func(http.Handler) http.Handler {
 
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			allowed, retryAfter := st.allow(keyFor(r))
+			allowed, retryAfter := st.allow(cfg.scoped(keyFor(r)))
 			if !allowed {
 				WriteRateLimited(w, retryAfter)
 				return
@@ -91,6 +104,15 @@ func Limit(cfg Config) func(http.Handler) http.Handler {
 			next.ServeHTTP(w, r)
 		})
 	}
+}
+
+// scoped qualifies a rate-limit key with this middleware's scope, so budgets
+// mounted side by side never draw on one another's bucket.
+func (c Config) scoped(key string) string {
+	if c.Scope == "" {
+		return key
+	}
+	return c.Scope + ":" + key
 }
 
 // keyFor picks the rate-limit bucket for a request.
