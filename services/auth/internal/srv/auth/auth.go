@@ -55,6 +55,35 @@ func (p *Profile) HasVerifiedEmail(address string) bool {
 	return false
 }
 
+// Provider is what a supported OAuth identity source implements. Each
+// implementation drives one provider's own authorization-code flow and hands
+// back only the provider-agnostic Profile above - nothing provider-specific
+// (a username, an access token, a raw provider payload) ever crosses this
+// boundary into the rest of the service.
+//
+// Adding a provider means adding an implementation of this interface and
+// nothing else here: internal/api/auth mounts routes and drives the flow
+// purely against this shape.
+type Provider interface {
+	// Name is the value stored in models.OAuthIdentity.Provider and the path
+	// segment /auth/{name}/issue and /auth/{name}/callback are mounted under.
+	// It is written to the database, so once a provider ships this must never
+	// change - doing so would orphan every identity row already stored under
+	// the old name.
+	Name() string
+
+	// DisplayName is the human-readable form used in messages a caller sees,
+	// e.g. "GitHub authorization was denied".
+	DisplayName() string
+
+	// AuthCodeURL is where the browser should be sent to begin authorization.
+	// state is echoed back to the callback and must be verified there.
+	AuthCodeURL(state string) string
+
+	// Authenticate trades an authorization code for the account's profile.
+	Authenticate(ctx context.Context, code string) (*Profile, error)
+}
+
 // GitHub drives the GitHub OAuth2 authorization-code flow.
 type GitHub struct {
 	cfg *oauth2.Config
@@ -93,6 +122,13 @@ func NewGitHub(clientID, clientSecret, redirectURL string, withEmails bool) *Git
 	}
 }
 
+// Name is the value stored in models.OAuthIdentity.Provider and the path
+// segment this provider is mounted under.
+func (g *GitHub) Name() string { return ProviderGitHub }
+
+// DisplayName is the human-readable form used in messages a caller sees.
+func (g *GitHub) DisplayName() string { return "GitHub" }
+
 // AuthCodeURL is where the browser should be sent to begin authorization.
 // state is echoed back to the callback and must be verified there.
 func (g *GitHub) AuthCodeURL(state string) string {
@@ -107,6 +143,8 @@ func (g *GitHub) Authenticate(ctx context.Context, code string) (*Profile, error
 	}
 	return fetchProfile(ctx, g.cfg.Client(ctx, token), g.withEmails)
 }
+
+var _ Provider = (*GitHub)(nil)
 
 // githubUser is the subset of GitHub's /user payload that matters here, which
 // is the immutable numeric ID. The response carries a login, a name, and an
@@ -123,9 +161,13 @@ type githubEmail struct {
 
 // fetchProfile reads the authenticated account's identifier, and its verified
 // addresses when asked.
+// githubAccept is the vendor media type GitHub's REST API expects; unrelated
+// to any other provider sharing getJSON below.
+const githubAccept = "application/vnd.github+json"
+
 func fetchProfile(ctx context.Context, client *http.Client, withEmails bool) (*Profile, error) {
 	var user githubUser
-	if err := getJSON(ctx, client, "https://api.github.com/user", &user); err != nil {
+	if err := getJSON(ctx, client, "https://api.github.com/user", githubAccept, &user); err != nil {
 		return nil, fmt.Errorf("read github profile: %w", err)
 	}
 	if user.ID == 0 {
@@ -141,7 +183,7 @@ func fetchProfile(ctx context.Context, client *http.Client, withEmails bool) (*P
 	// A refused or revoked user:email scope is not fatal: it only means no
 	// address matches, so the bootstrap does not fire and issuance continues
 	// as an ordinary one.
-	if err := getJSON(ctx, client, "https://api.github.com/user/emails", &emails); err != nil {
+	if err := getJSON(ctx, client, "https://api.github.com/user/emails", githubAccept, &emails); err != nil {
 		return profile, nil
 	}
 	for _, entry := range emails {
@@ -153,12 +195,17 @@ func fetchProfile(ctx context.Context, client *http.Client, withEmails bool) (*P
 	return profile, nil
 }
 
-func getJSON(ctx context.Context, client *http.Client, url string, dst any) error {
+// getJSON GETs url with the already-authorized client and decodes a JSON
+// response into dst. Shared by every provider in this package, each of which
+// passes its own Accept value - GitHub's REST API is version-gated on a
+// vendor media type, and nothing here should assume another provider's API
+// wants the same one.
+func getJSON(ctx context.Context, client *http.Client, url, accept string, dst any) error {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 	if err != nil {
 		return err
 	}
-	req.Header.Set("Accept", "application/vnd.github+json")
+	req.Header.Set("Accept", accept)
 
 	resp, err := client.Do(req)
 	if err != nil {

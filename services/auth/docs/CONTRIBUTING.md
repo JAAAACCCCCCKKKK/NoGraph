@@ -28,6 +28,12 @@ URL set to `http://127.0.0.1:8080/auth/github/callback`. Use `127.0.0.1`, never
 `localhost` — cookies are host-scoped, and mixing the two produces a confusing
 "session expired" that is not a bug.
 
+Google is optional and off by default. If your change touches provider logic,
+you likely want a [Google OAuth client](https://console.cloud.google.com/apis/credentials)
+too, with its authorized redirect URI set to
+`http://127.0.0.1:8080/auth/google/callback`, and `GOOGLE_CLIENT_ID`/
+`GOOGLE_CLIENT_SECRET` filled in alongside the GitHub pair.
+
 ## Running the tests
 
 ```sh
@@ -93,9 +99,10 @@ worth filing on its own.
 These look like details and are load-bearing. Each has a test, so you will find
 out — but it is cheaper to know first.
 
-- **Nothing but the GitHub callback may mint a token.** There is deliberately
-  no authenticated "create another token" route. Holding a token must never be
-  sufficient to produce another one.
+- **Nothing but a provider's own callback may mint a token.** There is
+  deliberately no authenticated "create another token" route. Holding a token
+  must never be sufficient to produce another one, whichever provider issued
+  it.
 - **Never widen a permission outside the database.** `?permissions=` is a
   request that gets intersected with the account's ceiling in SQL. The only
   exception in the entire codebase is the first-superuser bootstrap, and it

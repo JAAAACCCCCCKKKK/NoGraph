@@ -16,7 +16,7 @@ import (
 func newAccount(t *testing.T, s *Handler, providerUserID string) (*models.User, []string) {
 	t.Helper()
 
-	resolved, err := s.resolveUser(t.Context(), &srvauth.Profile{ProviderUserID: providerUserID})
+	resolved, err := s.resolveUser(t.Context(), srvauth.ProviderGitHub, "", &srvauth.Profile{ProviderUserID: providerUserID})
 	if err != nil {
 		t.Fatalf("creating account: %v", err)
 	}

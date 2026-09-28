@@ -31,8 +31,12 @@ rest of the platform: **who is calling, and what may they do?**
 
 It owns three things and nothing else:
 
-1. **Issuing tokens** through a GitHub OAuth flow. That flow is the only way a
-   token is ever created.
+1. **Issuing tokens** through an OAuth flow against a configured identity
+   provider — GitHub, and optionally Google; see
+   [`GET /auth/github/issue`](#get-authgithubissue--request-a-token) and
+   [`GET /auth/google/issue`](#get-authgoogleissue--request-a-token-via-google). That
+   flow is the only way a token is ever created, whichever provider handles
+   it.
 2. **Token lifecycle** — listing, renaming, deleting, revoking, suspending, and
    recovery when every credential is lost.
 3. **Resolving a token for another service**, via
@@ -213,8 +217,10 @@ un-usable.
 | [`GET /healthz`](#get-healthz--liveness) | — | Liveness probe |
 | [`GET /readyz`](#get-readyz--readiness) | — | Readiness probe |
 | [`GET /docs`](#get-docs--this-document) | — | This document |
-| [`GET /auth/github/issue`](#get-authgithubissue--request-a-token) | — | Request a token |
-| [`GET /auth/github/callback`](#get-authgithubcallback--issuance-completes) | — | Issuance completes |
+| [`GET /auth/github/issue`](#get-authgithubissue--request-a-token) | — | Request a token via GitHub |
+| [`GET /auth/github/callback`](#get-authgithubcallback--issuance-completes) | — | GitHub issuance completes |
+| [`GET /auth/google/issue`](#get-authgoogleissue--request-a-token-via-google) | — | Request a token via Google, if configured |
+| [`GET /auth/google/callback`](#get-authgooglecallback--issuance-completes) | — | Google issuance completes, if configured |
 | [`POST /auth/exchange`](#post-authexchange--trade-a-handoff-code-for-a-token) | — | Trade a handoff code |
 | [`POST /auth/verify`](#post-authverify--resolve-a-token-hash-for-another-service) | — | Resolve a token hash |
 | [`GET /auth/me`](#get-authme--this-account-and-this-token) | token | Account + this token |
@@ -336,6 +342,15 @@ Public. **This is the only way a token is ever created** — there is no
 authenticated "create another token" endpoint, so holding a token is never
 sufficient to mint one. Redirects the browser to GitHub.
 
+This is one of potentially several identity providers mounted at
+`/auth/{provider}/issue` and `/auth/{provider}/callback` — GitHub is always
+available; [Google](#get-authgoogleissue--request-a-token-via-google) is
+mounted alongside it when configured. Every provider goes through the exact
+same anonymous-token logic below: one round trip, no session, and nothing
+persisted beyond a stable per-provider identifier. A route for a provider
+that is not configured does not exist — **404**, not an error naming the
+missing configuration.
+
 **Must be opened as a top-level browser navigation.** The response is a redirect
 to a consent page only a browser can render, so a `fetch`/XHR call or an API
 client is refused with a 400 explaining why, rather than being left with an
@@ -385,6 +400,51 @@ access logs, browser history, and `Referer` headers.
 | **400** | `token request expired, please try again` · `invalid OAuth state` · `GitHub authorization was denied` · `missing authorization code` |
 | **403** | `token quota reached: delete an existing token, or contact an administrator if yours were revoked` |
 | **502** | `could not reach GitHub to issue a token` |
+| **500** | `could not issue a token` |
+
+---
+
+### `GET /auth/google/issue` — request a token via Google
+
+Public, and **only mounted when `GOOGLE_CLIENT_ID` and `GOOGLE_CLIENT_SECRET`
+are both set** — otherwise this path is a plain 404, as if the route did not
+exist. Where present, it behaves exactly like
+[`GET /auth/github/issue`](#get-authgithubissue--request-a-token): same query
+params (`name`, `permissions`), same state-cookie mechanism, same
+browser-navigation requirement, same response shape at the callback. The only
+differences are provider-specific:
+
+- Redirects to `accounts.google.com` rather than `github.com`.
+- Requests the `openid` scope unconditionally — Google's stable account
+  identifier is only available through its OpenID Connect userinfo endpoint,
+  which requires it — plus `email` when `FIRST_SUPERUSER_GOOGLE_EMAIL` is
+  configured.
+
+| Status | Body |
+| --- | --- |
+| **307** | Redirect to `accounts.google.com/o/oauth2/auth` |
+| **400** | Same messages as the GitHub route, see above |
+| **404** | Not mounted: Google credentials are not configured |
+| **500** | `could not start token issuance` |
+
+---
+
+### `GET /auth/google/callback` — issuance completes
+
+Public, mounted only alongside `/auth/google/issue`. Behaves exactly like
+[`GET /auth/github/callback`](#get-authgithubcallback--issuance-completes):
+same two outcomes depending on `SPA_REDIRECT_URL`, same reasoning for
+returning the token in a body rather than a redirect. The only differences are
+the messages that name the provider:
+
+| Status | Body |
+| --- | --- |
+| **200** | `TokenResponse` |
+| **302** | Redirect to the SPA, carrying a handoff code |
+| **400** | `token request expired, please try again` · `invalid OAuth state` · `Google authorization was denied` · `missing authorization code` |
+| **403** | `token quota reached: delete an existing token, or contact an administrator if yours were revoked` |
+| **404** | Not mounted: Google credentials are not configured |
+| **502** | `could not reach Google to issue a token` |
 | **500** | `could not issue a token` |
 
 ---
@@ -836,9 +896,11 @@ anything above is silently dropped, and the granted set is reported back in
 `TokenResponse.permissions`.
 
 **Permissions are granted only in the database.** There is no endpoint that
-widens an account's ceiling. The single exception is
-`FIRST_SUPERUSER_GITHUB_EMAIL`, which fires once, when an account is *created*,
-for a verified matching address.
+widens an account's ceiling. The single exception is the first-superuser
+bootstrap (`FIRST_SUPERUSER_GITHUB_EMAIL`, and `FIRST_SUPERUSER_GOOGLE_EMAIL`
+for the Google flow), which fires once per provider, when an account is
+*created* through that provider, for a verified matching address. The two
+variables are independent — each fires only for its own provider's accounts.
 
 **Recovery codes are shown exactly once**, ten per account, at creation. They
 are stored as hashes and are never reissued, so ten is the total number of times

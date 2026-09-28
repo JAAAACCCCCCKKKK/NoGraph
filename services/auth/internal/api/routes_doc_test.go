@@ -34,6 +34,10 @@ func TestAPIDocDocumentsEveryRoute(t *testing.T) {
 			AppEnv:             "test",
 			GitHubClientID:     "id",
 			GitHubClientSecret: "secret",
+			// Both providers configured, so this walk - and therefore the doc
+			// check below - covers Google's routes too, not just GitHub's.
+			GoogleClientID:     "id",
+			GoogleClientSecret: "secret",
 			PublicBaseURL:      "http://127.0.0.1:8080",
 		},
 		Redis: testRedis(t),

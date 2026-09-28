@@ -75,10 +75,17 @@ services:
       # letting the service fail its own config validation seconds later.
       GITHUB_CLIENT_ID: ${GITHUB_CLIENT_ID:?set GITHUB_CLIENT_ID in .env}
       GITHUB_CLIENT_SECRET: ${GITHUB_CLIENT_SECRET:?set GITHUB_CLIENT_SECRET in .env}
+      # Optional second provider. Left blank by default rather than :?, since
+      # a GitHub-only deployment must keep starting without it; the service
+      # mounts /auth/google/* only once both are non-empty.
+      GOOGLE_CLIENT_ID: ${GOOGLE_CLIENT_ID:-}
+      GOOGLE_CLIENT_SECRET: ${GOOGLE_CLIENT_SECRET:-}
       # 127.0.0.1, never localhost: the OAuth state cookie is host-scoped, and
-      # this must match the callback URL registered on the GitHub OAuth app.
+      # this must match the callback URL registered on each provider's OAuth
+      # app.
       PUBLIC_BASE_URL: ${PUBLIC_BASE_URL:-http://127.0.0.1:8080}
       FIRST_SUPERUSER_GITHUB_EMAIL: ${FIRST_SUPERUSER_GITHUB_EMAIL:-}
+      FIRST_SUPERUSER_GOOGLE_EMAIL: ${FIRST_SUPERUSER_GOOGLE_EMAIL:-}
       SPA_REDIRECT_URL: ${SPA_REDIRECT_URL:-}
       CORS_ALLOWED_ORIGINS: ${CORS_ALLOWED_ORIGINS:-}
       RATE_LIMIT_RPS: ${RATE_LIMIT_RPS:-5}

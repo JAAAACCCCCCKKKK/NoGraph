@@ -78,18 +78,23 @@ func New(db *gorm.DB, cfg *config.Config, redisClient redis.Cmdable, toucher *au
 // except POST /auth/verify, which VerifyRoutes mounts separately so it can be
 // given a rate-limit budget of its own.
 //
-// There is no login and no session. GitHub is contacted for exactly one
-// purpose — issuing a new token — so /github/issue is the only entrance and the
-// callback is the only place a token is ever created. There is no authenticated
-// "create another token" endpoint either, because holding a token is not
-// evidence of anything the provider has not already been asked. That makes
-// every credential traceable to one consent screen, and makes the quota in
-// issueToken the single choke point on how many can exist.
+// There is no login and no session. A provider is contacted for exactly one
+// purpose — issuing a new token — so /{provider}/issue is the only entrance
+// and the callback is the only place a token is ever created. There is no
+// authenticated "create another token" endpoint either, because holding a
+// token is not evidence of anything the provider has not already been asked.
+// That makes every credential traceable to one consent screen, and makes the
+// quota in issueToken the single choke point on how many can exist.
 func (h *Handler) Routes(r chi.Router) {
 	r.Route("/auth", func(r chi.Router) {
 		// Public: these are how a caller obtains a token in the first place.
-		r.Get("/github/issue", h.handleGitHubIssue)
-		r.Get("/github/callback", h.handleGitHubCallback)
+		// One provider whose credentials are unset is one provider not
+		// mounted - see providers() - so a GitHub-only deployment exposes
+		// exactly the two routes it always has, unchanged.
+		for _, p := range h.providers() {
+			r.Get("/"+p.Name()+"/issue", h.handleIssue(p))
+			r.Get("/"+p.Name()+"/callback", h.handleCallback(p))
+		}
 		r.Post("/exchange", h.handleExchange)
 
 		// Public by necessity: recovery exists for a caller with no usable
@@ -138,21 +143,57 @@ func (h *Handler) VerifyRoutes(r chi.Router) {
 	r.Post("/auth/verify", h.handleVerify)
 }
 
-// github builds the provider from configured credentials. The callback path is
-// fixed here and must match the GitHub OAuth app registration.
-func (h *Handler) github() *srvauth.GitHub {
-	return srvauth.NewGitHub(
-		h.Cfg.GitHubClientID,
-		h.Cfg.GitHubClientSecret,
-		h.Cfg.PublicBaseURL+"/auth/github/callback",
-		// Verified addresses are needed only to recognise the bootstrap
-		// superuser, so the scope is requested only while that is configured.
-		h.Cfg.FirstSuperuserGitHubEmail != "",
-	)
+// registeredProvider pairs a provider driver with the one additional setting
+// handleCallback needs beyond what srvauth.Provider exposes: the address, if
+// any, that bootstraps this deployment's first superuser through *this*
+// provider. Kept alongside the driver rather than looked up again by name so
+// a route's callback can never accidentally consult a different provider's
+// bootstrap configuration.
+type registeredProvider struct {
+	srvauth.Provider
+	firstSuperuserEmail string
 }
 
-// issueIntent is what the caller asked for at /github/issue, carried across the
-// provider round trip so the callback can honour it.
+// providers returns every identity provider this deployment has credentials
+// for, in a fixed order. A provider whose client ID or secret is unset is left
+// out entirely — its issue/callback routes are not mounted, exactly as if the
+// feature did not exist, rather than being mounted and failing at the
+// provider's own consent screen.
+func (h *Handler) providers() []registeredProvider {
+	var out []registeredProvider
+
+	if h.Cfg.GitHubClientID != "" && h.Cfg.GitHubClientSecret != "" {
+		out = append(out, registeredProvider{
+			Provider: srvauth.NewGitHub(
+				h.Cfg.GitHubClientID,
+				h.Cfg.GitHubClientSecret,
+				h.Cfg.PublicBaseURL+"/auth/github/callback",
+				// Verified addresses are needed only to recognise the
+				// bootstrap superuser, so the scope is requested only while
+				// that is configured.
+				h.Cfg.FirstSuperuserGitHubEmail != "",
+			),
+			firstSuperuserEmail: h.Cfg.FirstSuperuserGitHubEmail,
+		})
+	}
+
+	if h.Cfg.GoogleClientID != "" && h.Cfg.GoogleClientSecret != "" {
+		out = append(out, registeredProvider{
+			Provider: srvauth.NewGoogle(
+				h.Cfg.GoogleClientID,
+				h.Cfg.GoogleClientSecret,
+				h.Cfg.PublicBaseURL+"/auth/google/callback",
+				h.Cfg.FirstSuperuserGoogleEmail != "",
+			),
+			firstSuperuserEmail: h.Cfg.FirstSuperuserGoogleEmail,
+		})
+	}
+
+	return out
+}
+
+// issueIntent is what the caller asked for at /{provider}/issue, carried
+// across the provider round trip so the callback can honour it.
 type issueIntent struct {
 	Name string `json:"n"`
 
@@ -162,57 +203,61 @@ type issueIntent struct {
 	Permissions []string `json:"p,omitempty"`
 }
 
-// handleGitHubIssue starts token issuance: mint a state token, remember the
-// request in a cookie, and bounce the browser to GitHub.
+// handleIssue starts token issuance for provider p: mint a state token,
+// remember the request in a cookie, and bounce the browser to the provider.
 //
 // This is not a login. Nothing about the provider account is kept beyond the
-// identifier, no session begins, and the only outcome is one new token.
+// identifier, no session begins, and the only outcome is one new token. Every
+// provider shares this same handler — none needs behaviour of its own here,
+// because everything provider-specific already happened inside p.
 //
 // An optional ?name= labels the token, and an optional ?permissions= (comma
 // separated) asks for powers beyond the general ones. Both ride in the state
-// cookie rather than through GitHub's state parameter, so neither leaves this
-// origin; base64 keeps arbitrary user text out of a header where a ';' would
-// truncate the cookie.
-func (h *Handler) handleGitHubIssue(w http.ResponseWriter, r *http.Request) {
-	if !requireBrowserNavigation(w, r) {
-		return
-	}
+// cookie rather than through the provider's own state parameter, so neither
+// leaves this origin; base64 keeps arbitrary user text out of a header where a
+// ';' would truncate the cookie.
+func (h *Handler) handleIssue(p registeredProvider) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if !requireBrowserNavigation(w, r) {
+			return
+		}
 
-	name := strings.TrimSpace(r.URL.Query().Get("name"))
-	if name == "" {
-		name = defaultTokenName
-	}
-	if len(name) > maxTokenNameLen {
-		httpx.WriteError(w, http.StatusBadRequest, "name is too long")
-		return
-	}
+		name := strings.TrimSpace(r.URL.Query().Get("name"))
+		if name == "" {
+			name = defaultTokenName
+		}
+		if len(name) > maxTokenNameLen {
+			httpx.WriteError(w, http.StatusBadRequest, "name is too long")
+			return
+		}
 
-	intent := issueIntent{Name: name, Permissions: splitPermissions(r.URL.Query().Get("permissions"))}
-	encoded, err := json.Marshal(intent)
-	if err != nil {
-		log.Printf("auth: encoding issue intent: %v", err)
-		httpx.WriteError(w, http.StatusInternalServerError, "could not start token issuance")
-		return
+		intent := issueIntent{Name: name, Permissions: splitPermissions(r.URL.Query().Get("permissions"))}
+		encoded, err := json.Marshal(intent)
+		if err != nil {
+			log.Printf("auth: encoding issue intent: %v", err)
+			httpx.WriteError(w, http.StatusInternalServerError, "could not start token issuance")
+			return
+		}
+
+		state, err := randomToken()
+		if err != nil {
+			log.Printf("auth: generating state: %v", err)
+			httpx.WriteError(w, http.StatusInternalServerError, "could not start token issuance")
+			return
+		}
+
+		http.SetCookie(w, &http.Cookie{
+			Name:     stateCookie,
+			Value:    state + "|" + base64.RawURLEncoding.EncodeToString(encoded),
+			Path:     "/auth",
+			MaxAge:   int(stateTTL.Seconds()),
+			HttpOnly: true,
+			Secure:   h.secureCookies(),
+			SameSite: http.SameSiteLaxMode,
+		})
+
+		http.Redirect(w, r, p.AuthCodeURL(state), http.StatusTemporaryRedirect)
 	}
-
-	state, err := randomToken()
-	if err != nil {
-		log.Printf("auth: generating state: %v", err)
-		httpx.WriteError(w, http.StatusInternalServerError, "could not start token issuance")
-		return
-	}
-
-	http.SetCookie(w, &http.Cookie{
-		Name:     stateCookie,
-		Value:    state + "|" + base64.RawURLEncoding.EncodeToString(encoded),
-		Path:     "/auth",
-		MaxAge:   int(stateTTL.Seconds()),
-		HttpOnly: true,
-		Secure:   h.secureCookies(),
-		SameSite: http.SameSiteLaxMode,
-	})
-
-	http.Redirect(w, r, h.github().AuthCodeURL(state), http.StatusTemporaryRedirect)
 }
 
 // requireBrowserNavigation rejects anything that is not a top-level browser
@@ -254,7 +299,7 @@ func splitPermissions(raw string) []string {
 	return out
 }
 
-// parseStateCookie splits the value written by handleGitHubIssue back into the
+// parseStateCookie splits the value written by handleIssue back into the
 // CSRF state and the issuance request.
 func parseStateCookie(value string) (state string, intent issueIntent) {
 	state, encoded, found := strings.Cut(value, "|")
@@ -307,114 +352,117 @@ func warnNewToken(recoveryCodes []string) string {
 	return warning
 }
 
-// handleGitHubCallback verifies state, trades the code for a provider
-// identifier, resolves it to a local User, mints one API token, and returns it
-// exactly once.
+// handleCallback verifies state, trades the code for provider p's profile,
+// resolves it to a local User, mints one API token, and returns it exactly
+// once. Every provider shares this same handler; p is the only thing that
+// varies.
 //
 // This responds with the token rather than redirecting anywhere on purpose: a
 // redirect can only carry the secret in a query string or a fragment, and query
 // strings are written to access logs, browser history, and Referer headers.
-func (h *Handler) handleGitHubCallback(w http.ResponseWriter, r *http.Request) {
-	ctx := r.Context()
+func (h *Handler) handleCallback(p registeredProvider) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		ctx := r.Context()
 
-	// The state cookie is single-use, whatever the outcome below.
-	cookie, err := r.Cookie(stateCookie)
-	h.clearCookie(w, stateCookie, "/auth")
-	if err != nil {
-		httpx.WriteError(w, http.StatusBadRequest, "token request expired, please try again")
-		return
-	}
-	state, intent := parseStateCookie(cookie.Value)
-
-	// Constant-time: state is a CSRF defence, so don't leak it through timing.
-	if subtle.ConstantTimeCompare([]byte(state), []byte(r.URL.Query().Get("state"))) != 1 {
-		httpx.WriteError(w, http.StatusBadRequest, "invalid OAuth state")
-		return
-	}
-
-	// GitHub reports a user declining consent in the query string, not as a
-	// transport error.
-	if r.URL.Query().Get("error") != "" {
-		httpx.WriteError(w, http.StatusBadRequest, "GitHub authorization was denied")
-		return
-	}
-
-	code := r.URL.Query().Get("code")
-	if code == "" {
-		httpx.WriteError(w, http.StatusBadRequest, "missing authorization code")
-		return
-	}
-
-	profile, err := h.github().Authenticate(ctx, code)
-	if err != nil {
-		log.Printf("auth: authenticating with github: %v", err)
-		httpx.WriteError(w, http.StatusBadGateway, "could not reach GitHub to issue a token")
-		return
-	}
-
-	resolved, err := h.resolveUser(ctx, profile)
-	if err != nil {
-		log.Printf("auth: resolving user: %v", err)
-		httpx.WriteError(w, http.StatusInternalServerError, "could not issue a token")
-		return
-	}
-	user := resolved.User
-
-	// The bootstrap superuser's very first token carries everything its new
-	// ceiling allows, without having to ask: the account was created by this
-	// same request, so there was no earlier opportunity to pass ?permissions=.
-	// issueToken still caps against the ceiling, so this widens the *request*
-	// and never the limit.
-	if resolved.Bootstrapped {
-		ceiling, err := h.accountPermissions(ctx, user.ID)
+		// The state cookie is single-use, whatever the outcome below.
+		cookie, err := r.Cookie(stateCookie)
+		h.clearCookie(w, stateCookie, "/auth")
 		if err != nil {
-			log.Printf("auth: loading bootstrap permissions: %v", err)
+			httpx.WriteError(w, http.StatusBadRequest, "token request expired, please try again")
+			return
+		}
+		state, intent := parseStateCookie(cookie.Value)
+
+		// Constant-time: state is a CSRF defence, so don't leak it through timing.
+		if subtle.ConstantTimeCompare([]byte(state), []byte(r.URL.Query().Get("state"))) != 1 {
+			httpx.WriteError(w, http.StatusBadRequest, "invalid OAuth state")
+			return
+		}
+
+		// The provider reports a user declining consent in the query string,
+		// not as a transport error.
+		if r.URL.Query().Get("error") != "" {
+			httpx.WriteError(w, http.StatusBadRequest, p.DisplayName()+" authorization was denied")
+			return
+		}
+
+		code := r.URL.Query().Get("code")
+		if code == "" {
+			httpx.WriteError(w, http.StatusBadRequest, "missing authorization code")
+			return
+		}
+
+		profile, err := p.Authenticate(ctx, code)
+		if err != nil {
+			log.Printf("auth: authenticating with %s: %v", p.Name(), err)
+			httpx.WriteError(w, http.StatusBadGateway, "could not reach "+p.DisplayName()+" to issue a token")
+			return
+		}
+
+		resolved, err := h.resolveUser(ctx, p.Name(), p.firstSuperuserEmail, profile)
+		if err != nil {
+			log.Printf("auth: resolving user: %v", err)
 			httpx.WriteError(w, http.StatusInternalServerError, "could not issue a token")
 			return
 		}
-		intent.Permissions = ceiling
-	}
+		user := resolved.User
 
-	// SPA flow: hand back a single-use code the app can trade for a token over
-	// a fetch it can actually read. No token exists yet, so nothing secret
-	// travels in this redirect.
-	if h.Cfg.SPARedirectURL != "" {
-		// Check the quota before sending the browser away. handleExchange
-		// re-checks it authoritatively; this only exists so an exhausted user
-		// is told so here, instead of bouncing into the app to fail there.
-		if err := h.checkQuota(ctx, user.ID); err != nil {
+		// The bootstrap superuser's very first token carries everything its new
+		// ceiling allows, without having to ask: the account was created by this
+		// same request, so there was no earlier opportunity to pass ?permissions=.
+		// issueToken still caps against the ceiling, so this widens the *request*
+		// and never the limit.
+		if resolved.Bootstrapped {
+			ceiling, err := h.accountPermissions(ctx, user.ID)
+			if err != nil {
+				log.Printf("auth: loading bootstrap permissions: %v", err)
+				httpx.WriteError(w, http.StatusInternalServerError, "could not issue a token")
+				return
+			}
+			intent.Permissions = ceiling
+		}
+
+		// SPA flow: hand back a single-use code the app can trade for a token over
+		// a fetch it can actually read. No token exists yet, so nothing secret
+		// travels in this redirect.
+		if h.Cfg.SPARedirectURL != "" {
+			// Check the quota before sending the browser away. handleExchange
+			// re-checks it authoritatively; this only exists so an exhausted user
+			// is told so here, instead of bouncing into the app to fail there.
+			if err := h.checkQuota(ctx, user.ID); err != nil {
+				h.writeIssueError(w, err, "could not issue a token")
+				return
+			}
+
+			handoff, err := h.issueHandoff(ctx, user, intent, resolved.RecoveryCodes)
+			if err != nil {
+				log.Printf("auth: issuing handoff: %v", err)
+				httpx.WriteError(w, http.StatusInternalServerError, "could not issue a token")
+				return
+			}
+
+			target := h.Cfg.SPARedirectURL + "?handoff=" + url.QueryEscape(handoff.Plaintext)
+			http.Redirect(w, r, target, http.StatusFound)
+			return
+		}
+
+		pat, granted, err := h.issueToken(ctx, user.ID, intent)
+		if err != nil {
 			h.writeIssueError(w, err, "could not issue a token")
 			return
 		}
 
-		handoff, err := h.issueHandoff(ctx, user, intent, resolved.RecoveryCodes)
-		if err != nil {
-			log.Printf("auth: issuing handoff: %v", err)
-			httpx.WriteError(w, http.StatusInternalServerError, "could not issue a token")
-			return
-		}
-
-		target := h.Cfg.SPARedirectURL + "?handoff=" + url.QueryEscape(handoff.Plaintext)
-		http.Redirect(w, r, target, http.StatusFound)
-		return
+		// No session cookie is set. The token travels in this body and nowhere
+		// else, so the client decides where it lives and when it stops being sent.
+		httpx.WriteJSON(w, http.StatusOK, tokenResponse{
+			Token:         pat.Plaintext,
+			TokenType:     "Bearer",
+			Prefix:        pat.Prefix,
+			Permissions:   granted,
+			RecoveryCodes: resolved.RecoveryCodes,
+			Warning:       warnNewToken(resolved.RecoveryCodes),
+		})
 	}
-
-	pat, granted, err := h.issueToken(ctx, user.ID, intent)
-	if err != nil {
-		h.writeIssueError(w, err, "could not issue a token")
-		return
-	}
-
-	// No session cookie is set. The token travels in this body and nowhere
-	// else, so the client decides where it lives and when it stops being sent.
-	httpx.WriteJSON(w, http.StatusOK, tokenResponse{
-		Token:         pat.Plaintext,
-		TokenType:     "Bearer",
-		Prefix:        pat.Prefix,
-		Permissions:   granted,
-		RecoveryCodes: resolved.RecoveryCodes,
-		Warning:       warnNewToken(resolved.RecoveryCodes),
-	})
 }
 
 // writeIssueError maps a minting failure to a response. An exhausted quota is
@@ -1013,16 +1061,20 @@ func (h *Handler) accountPermissions(ctx context.Context, userID uuid.UUID) ([]s
 	return names, nil
 }
 
-// resolveUser maps an external identifier to a local User, creating one the
-// first time that provider account asks for a token. The (provider,
-// provider_user_id) unique index is the authority on identity, so a later
-// request always finds the existing row — which is what makes a quota, and
-// therefore a ban, stick to a person rather than to a credential.
+// resolveUser maps an external identifier from provider providerName to a
+// local User, creating one the first time that provider account asks for a
+// token. The (provider, provider_user_id) unique index is the authority on
+// identity, so a later request always finds the existing row — which is what
+// makes a quota, and therefore a ban, stick to a person rather than to a
+// credential. Two different providers never collide on the same User unless a
+// caller happens to authenticate through both — each is its own account.
 //
 // The one exception to "permissions are granted only in the database" lives
-// here: FIRST_SUPERUSER_GITHUB_EMAIL. It fires only in the branch that *creates*
-// an account, so it cannot re-privilege an existing one, and it matches only a
-// verified address.
+// here: firstSuperuserEmail, which the caller resolves from whichever of
+// FIRST_SUPERUSER_GITHUB_EMAIL / FIRST_SUPERUSER_GOOGLE_EMAIL matches
+// providerName (see registeredProvider). It fires only in the branch that
+// *creates* an account, so it cannot re-privilege an existing one, and it
+// matches only a verified address.
 //
 // Account creation also mints recovery codes. Both live in the creation branch
 // and in the account's own transaction, so an account is never half-made: it
@@ -1038,7 +1090,7 @@ type resolvedUser struct {
 	RecoveryCodes []string
 }
 
-func (h *Handler) resolveUser(ctx context.Context, profile *srvauth.Profile) (*resolvedUser, error) {
+func (h *Handler) resolveUser(ctx context.Context, providerName, firstSuperuserEmail string, profile *srvauth.Profile) (*resolvedUser, error) {
 	// Two concurrent first-time requests for the same account can race between
 	// the lookup and the insert. The loser hits the unique index, and the retry
 	// falls into the lookup path.
@@ -1054,7 +1106,7 @@ func (h *Handler) resolveUser(ctx context.Context, profile *srvauth.Profile) (*r
 
 			var identity models.OAuthIdentity
 			err := tx.Where("provider = ? AND provider_user_id = ?",
-				srvauth.ProviderGitHub, profile.ProviderUserID).First(&identity).Error
+				providerName, profile.ProviderUserID).First(&identity).Error
 
 			switch {
 			case err == nil:
@@ -1077,7 +1129,7 @@ func (h *Handler) resolveUser(ctx context.Context, profile *srvauth.Profile) (*r
 			}
 			if err := tx.Create(&models.OAuthIdentity{
 				UserID:         resolved.ID,
-				Provider:       srvauth.ProviderGitHub,
+				Provider:       providerName,
 				ProviderUserID: profile.ProviderUserID,
 			}).Error; err != nil {
 				return err
@@ -1087,8 +1139,8 @@ func (h *Handler) resolveUser(ctx context.Context, profile *srvauth.Profile) (*r
 			// Bootstrap. Deliberately inside the creation branch and inside this
 			// transaction: the account either comes into existence already
 			// privileged or not at all.
-			if h.Cfg.FirstSuperuserGitHubEmail == "" ||
-				!profile.HasVerifiedEmail(h.Cfg.FirstSuperuserGitHubEmail) {
+			if firstSuperuserEmail == "" ||
+				!profile.HasVerifiedEmail(firstSuperuserEmail) {
 				return nil
 			}
 			granted, err := grantWholeCatalog(tx, resolved.ID)
@@ -1096,8 +1148,8 @@ func (h *Handler) resolveUser(ctx context.Context, profile *srvauth.Profile) (*r
 				return err
 			}
 			out.Bootstrapped = true
-			log.Printf("auth: bootstrapped first superuser %s with %v "+
-				"(FIRST_SUPERUSER_GITHUB_EMAIL matched a verified address)", resolved.ID, granted)
+			log.Printf("auth: bootstrapped first superuser %s via %s with %v "+
+				"(a first-superuser email matched a verified address)", resolved.ID, providerName, granted)
 			return nil
 		})
 

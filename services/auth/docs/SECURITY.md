@@ -60,9 +60,9 @@ will be a link back here:
   durable rather than a speed bump.
 - **`tokens.immune` cannot be overridden by any permission.** No override
   exists by design; clearing it means editing the database.
-- **The browser-only guard on `/auth/github/issue`** is a usability guard, not
-  a security control. CSRF protection is the state cookie checked at the
-  callback.
+- **The browser-only guard on `/auth/{provider}/issue`** (every mounted
+  provider, not just GitHub) is a usability guard, not a security control.
+  CSRF protection is the state cookie checked at the callback.
 
 ## Scope
 

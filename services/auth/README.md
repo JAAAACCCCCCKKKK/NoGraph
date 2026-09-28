@@ -9,7 +9,10 @@ carry several tokens at once — one per laptop, script, or bot — see them all
 name them, and throw any of them away.
 
 **What it knows about you:** almost nothing. Your account is a UUID, a token
-count, and ten recovery code hashes. No name, no email, not even from GitHub.
+count, and ten recovery code hashes. No name, no email, not even from the
+provider you signed in with — GitHub by default, or Google when a deployment
+configures it. Both go through the exact same logic below; swap `github` for
+`google` in any URL if that is what your deployment offers.
 
 - [Quickstart](#quickstart)
 - [Understanding your tokens](#understanding-your-tokens)
@@ -40,6 +43,12 @@ http://127.0.0.1:8080/auth/github/issue?name=laptop
 
 `name` is a label for your own benefit, so you can tell this token apart from
 the others later. Approve on GitHub, and you land back on a JSON response:
+
+If the deployment you're talking to also offers Google, `/auth/google/issue`
+works identically — same query params, same response shape, same everything
+except which consent screen you land on. Ask whoever runs the instance which
+providers are enabled; an unconfigured one answers 404 rather than a
+confusing error.
 
 ```json
 {
@@ -247,7 +256,7 @@ having simply mistyped something.
 
 | Status | Message | What it means |
 | --- | --- | --- |
-| **400** | `Open this URL in a browser…` | You called `/auth/github/issue` with curl or fetch. It has to be a real browser navigation. |
+| **400** | `Open this URL in a browser…` | You called `/auth/{provider}/issue` with curl or fetch. It has to be a real browser navigation. |
 | **401** | `a valid API token is required` | Unknown, malformed, or revoked token. The message is identical for all three on purpose. |
 | **403** | `token quota reached…` | Delete a token to free a slot. |
 | **403** | `this token is suspended…` | See above. |
@@ -316,6 +325,13 @@ You will need a [GitHub OAuth app](https://github.com/settings/developers) with
 its callback URL set to `<PUBLIC_BASE_URL>/auth/github/callback` — exactly, or
 GitHub refuses the redirect.
 
+Google is optional. To offer it too, add a
+[Google OAuth client](https://console.cloud.google.com/apis/credentials) with
+its authorized redirect URI set to `<PUBLIC_BASE_URL>/auth/google/callback`,
+and set `GOOGLE_CLIENT_ID`/`GOOGLE_CLIENT_SECRET` below. Leaving either unset
+leaves `/auth/google/*` unmounted entirely, so an existing GitHub-only
+deployment is unaffected by their absence.
+
 ### From source
 
 ```sh
@@ -332,9 +348,12 @@ present. A missing required variable fails startup by name.
 | `REDIS_URL` | yes | — | Redis 5.0+. Backs rate limiting and the token cache; there is no in-process fallback, so startup fails without it. |
 | `GITHUB_CLIENT_ID` | yes | — | From your GitHub OAuth app. |
 | `GITHUB_CLIENT_SECRET` | yes | — | |
+| `GOOGLE_CLIENT_ID` | no | — | From your Google OAuth client. Both this and `GOOGLE_CLIENT_SECRET` must be set for `/auth/google/*` to be mounted at all. |
+| `GOOGLE_CLIENT_SECRET` | no | — | |
 | `PORT` | no | `8080` | |
-| `PUBLIC_BASE_URL` | no | `http://127.0.0.1:8080` | The callback URL is derived from this and must match the OAuth app exactly. Use `127.0.0.1`, not `localhost` — cookies are host-scoped, and mixing the two drops the login state mid-flow. |
-| `FIRST_SUPERUSER_GITHUB_EMAIL` | no | — | Grants the whole permission catalogue to the next **new** account with this verified address. Fires once, at account creation. |
+| `PUBLIC_BASE_URL` | no | `http://127.0.0.1:8080` | Every provider's callback URL is derived from this and must match that provider's OAuth app exactly. Use `127.0.0.1`, not `localhost` — cookies are host-scoped, and mixing the two drops the login state mid-flow. |
+| `FIRST_SUPERUSER_GITHUB_EMAIL` | no | — | Grants the whole permission catalogue to the next **new** GitHub-created account with this verified address. Fires once, at account creation. |
+| `FIRST_SUPERUSER_GOOGLE_EMAIL` | no | — | Google's counterpart, for accounts created through the Google flow. Independent of the GitHub variable. |
 | `SPA_REDIRECT_URL` | no | — | Empty returns the token as JSON. Set it for the handoff flow above. |
 | `CORS_ALLOWED_ORIGINS` | no | — | Comma-separated exact origins. Empty disables CORS. |
 | `RATE_LIMIT_RPS` | no | `5` | Per-key budget: per user when authenticated, per IP otherwise. Covers every route except the two probes and `/auth/verify`. |
@@ -382,6 +401,10 @@ WHERE oi.provider = 'github' AND oi.provider_user_id = '<github numeric id>'
 
 That raises the account's ceiling. They must then request the permission when
 asking for a token, and their existing tokens are unaffected.
+
+For a Google-created account, the same query works with `oi.provider =
+'google'` and the account's Google `sub` claim in place of the GitHub numeric
+ID — `oauth_identities` holds both providers side by side.
 
 ---
 

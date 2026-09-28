@@ -20,11 +20,11 @@ func TestResolveUserIsIdempotent(t *testing.T) {
 
 	profile := &srvauth.Profile{ProviderUserID: "12345"}
 
-	first, err := s.resolveUser(t.Context(), profile)
+	first, err := s.resolveUser(t.Context(), srvauth.ProviderGitHub, "", profile)
 	if err != nil {
 		t.Fatalf("first login: %v", err)
 	}
-	second, err := s.resolveUser(t.Context(), profile)
+	second, err := s.resolveUser(t.Context(), srvauth.ProviderGitHub, "", profile)
 	if err != nil {
 		t.Fatalf("second login: %v", err)
 	}
@@ -60,7 +60,7 @@ func TestResolveUserSurvivesConcurrentFirstLogin(t *testing.T) {
 	for i := 0; i < attempts; i++ {
 		go func() {
 			defer wg.Done()
-			resolved, err := s.resolveUser(t.Context(), profile)
+			resolved, err := s.resolveUser(t.Context(), srvauth.ProviderGitHub, "", profile)
 
 			mu.Lock()
 			defer mu.Unlock()

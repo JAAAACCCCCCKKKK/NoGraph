@@ -16,7 +16,14 @@ type Config struct {
 	DatabaseURL        string
 	GitHubClientID     string
 	GitHubClientSecret string
-	Port               string
+
+	// GoogleClientID and GoogleClientSecret are optional: Google is mounted at
+	// /auth/google/{issue,callback} only when both are set, exactly as GitHub
+	// always is. Neither provider is required by the other.
+	GoogleClientID     string
+	GoogleClientSecret string
+
+	Port string
 
 	// PublicBaseURL is the externally reachable origin of this service. The
 	// GitHub OAuth callback URL is derived from it, so it must match the
@@ -36,6 +43,15 @@ type Config struct {
 	//
 	// The address is compared in memory and never stored.
 	FirstSuperuserGitHubEmail string
+
+	// FirstSuperuserGoogleEmail is Google's counterpart to
+	// FirstSuperuserGitHubEmail, and works identically: it fires only when a
+	// *new* account is created through the Google flow and Google reports this
+	// address among its verified ones. The two are independent — an account
+	// created via GitHub is never bootstrapped by this one, and vice versa —
+	// so a deployment offering both providers configures each address on its
+	// own terms.
+	FirstSuperuserGoogleEmail string
 
 	// SPARedirectURL is where the OAuth callback sends the browser, carrying a
 	// single-use handoff code. Leave it empty to have the callback return the
@@ -98,12 +114,15 @@ func Load() (*Config, error) {
 		DatabaseURL:        os.Getenv("DATABASE_URL"),
 		GitHubClientID:     os.Getenv("GITHUB_CLIENT_ID"),
 		GitHubClientSecret: os.Getenv("GITHUB_CLIENT_SECRET"),
+		GoogleClientID:     os.Getenv("GOOGLE_CLIENT_ID"),
+		GoogleClientSecret: os.Getenv("GOOGLE_CLIENT_SECRET"),
 		Port:               getenvDefault("PORT", "8080"),
 		// 127.0.0.1 rather than localhost, deliberately and consistently:
 		// cookies are host-scoped, so mixing the two hosts silently drops the
 		// state and session cookies mid-flow.
 		PublicBaseURL:             strings.TrimRight(getenvDefault("PUBLIC_BASE_URL", "http://127.0.0.1:8080"), "/"),
 		FirstSuperuserGitHubEmail: strings.TrimSpace(os.Getenv("FIRST_SUPERUSER_GITHUB_EMAIL")),
+		FirstSuperuserGoogleEmail: strings.TrimSpace(os.Getenv("FIRST_SUPERUSER_GOOGLE_EMAIL")),
 
 		SPARedirectURL:     strings.TrimRight(os.Getenv("SPA_REDIRECT_URL"), "/"),
 		CORSAllowedOrigins: splitList(os.Getenv("CORS_ALLOWED_ORIGINS")),

@@ -32,7 +32,7 @@ func TestBootstrapGrantsFirstSuperuser(t *testing.T) {
 		VerifiedEmails: []string{"other@example.com", bootstrapEmail},
 	}
 
-	resolved, err := s.resolveUser(t.Context(), profile)
+	resolved, err := s.resolveUser(t.Context(), srvauth.ProviderGitHub, s.Cfg.FirstSuperuserGitHubEmail, profile)
 	if err != nil {
 		t.Fatalf("resolving user: %v", err)
 	}
@@ -69,7 +69,7 @@ func TestBootstrapIgnoresUnverifiedEmail(t *testing.T) {
 	// impostor's profile simply does not carry the address at all.
 	impostor := &srvauth.Profile{ProviderUserID: "500002"}
 
-	resolved, err := s.resolveUser(t.Context(), impostor)
+	resolved, err := s.resolveUser(t.Context(), srvauth.ProviderGitHub, s.Cfg.FirstSuperuserGitHubEmail, impostor)
 	if err != nil {
 		t.Fatalf("resolving user: %v", err)
 	}
@@ -93,7 +93,7 @@ func TestBootstrapFiresOnlyOnAccountCreation(t *testing.T) {
 
 	// First request: bootstrap disabled, so an ordinary account is created.
 	s.Cfg.FirstSuperuserGitHubEmail = ""
-	first, err := s.resolveUser(t.Context(), profile)
+	first, err := s.resolveUser(t.Context(), srvauth.ProviderGitHub, s.Cfg.FirstSuperuserGitHubEmail, profile)
 	if err != nil {
 		t.Fatalf("resolving user: %v", err)
 	}
@@ -103,7 +103,7 @@ func TestBootstrapFiresOnlyOnAccountCreation(t *testing.T) {
 
 	// Now configure it and come back with the same provider account.
 	s.Cfg.FirstSuperuserGitHubEmail = bootstrapEmail
-	again, err := s.resolveUser(t.Context(), profile)
+	again, err := s.resolveUser(t.Context(), srvauth.ProviderGitHub, s.Cfg.FirstSuperuserGitHubEmail, profile)
 	if err != nil {
 		t.Fatalf("resolving user again: %v", err)
 	}
@@ -141,7 +141,7 @@ func TestBootstrapIsInertWhenUnset(t *testing.T) {
 		VerifiedEmails: []string{bootstrapEmail},
 	}
 
-	resolved, err := s.resolveUser(t.Context(), profile)
+	resolved, err := s.resolveUser(t.Context(), srvauth.ProviderGitHub, s.Cfg.FirstSuperuserGitHubEmail, profile)
 	if err != nil {
 		t.Fatalf("resolving user: %v", err)
 	}
@@ -163,7 +163,7 @@ func TestBootstrapStoresNoEmail(t *testing.T) {
 		ProviderUserID: "500005",
 		VerifiedEmails: []string{bootstrapEmail},
 	}
-	if _, err := s.resolveUser(t.Context(), profile); err != nil {
+	if _, err := s.resolveUser(t.Context(), srvauth.ProviderGitHub, s.Cfg.FirstSuperuserGitHubEmail, profile); err != nil {
 		t.Fatalf("resolving user: %v", err)
 	}
 
@@ -207,7 +207,7 @@ func TestBootstrapSurvivesConcurrentCreation(t *testing.T) {
 	results := make(chan error, attempts)
 	for i := 0; i < attempts; i++ {
 		go func() {
-			_, err := s.resolveUser(t.Context(), profile)
+			_, err := s.resolveUser(t.Context(), srvauth.ProviderGitHub, s.Cfg.FirstSuperuserGitHubEmail, profile)
 			results <- err
 		}()
 	}
