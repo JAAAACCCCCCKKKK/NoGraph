@@ -461,7 +461,10 @@ func TestImmuneTokenCannotBeRevokedExternally(t *testing.T) {
 func TestPermissionConstantsExist(t *testing.T) {
 	_, db := dbServer(t)
 
-	for _, name := range []string{models.PermTokensRevoke, models.PermTokensImmune} {
+	for _, name := range []string{
+		models.PermTokensRevoke, models.PermTokensImmune,
+		models.PermForumModerate, models.PermChatModerate,
+	} {
 		var count int64
 		if err := db.Model(&models.Permission{}).Where("name = ?", name).Count(&count).Error; err != nil {
 			t.Fatalf("counting %q: %v", name, err)

@@ -28,6 +28,13 @@ const (
 	// checked on the *target* of a revocation, never on the caller, so it is
 	// the one permission that grants nothing to the token holding it.
 	PermTokensImmune = "tokens.immune"
+
+	// PermForumModerate and PermChatModerate are never checked in this
+	// service. They are exercised by the forum and chat services, which learn
+	// a token's permissions from verify; the constants exist so the catalog
+	// test covers the rows those services depend on.
+	PermForumModerate = "forum.moderate"
+	PermChatModerate  = "chat.moderate"
 )
 
 // Permission is one named power. The catalog is seeded by migration and read at

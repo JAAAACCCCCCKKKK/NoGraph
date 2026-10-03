@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"net"
 	"net/http"
 	"os"
 	"os/signal"
@@ -13,9 +14,11 @@ import (
 	"time"
 
 	"github.com/JAAAACCCCCCKKKK/nograph-auth/internal/api"
+	"github.com/JAAAACCCCCCKKKK/nograph-auth/internal/api/auth"
 	"github.com/JAAAACCCCCCKKKK/nograph-auth/internal/api/authz"
 	"github.com/JAAAACCCCCCKKKK/nograph-auth/internal/config"
 	"github.com/JAAAACCCCCCKKKK/nograph-auth/internal/db"
+	"github.com/JAAAACCCCCCKKKK/nograph-auth/internal/rpc"
 	"github.com/redis/go-redis/v9"
 )
 
@@ -69,7 +72,11 @@ func run() error {
 	// batch of last_used_at writes; see authz.Toucher.
 	toucher := authz.NewToucher(gormDB)
 
-	srv := &api.Server{DB: gormDB, Cfg: cfg, Redis: redisClient, Toucher: toucher}
+	// One handler behind both transports, so HTTP and gRPC verify through the
+	// same miss cache rather than each remembering half the misses.
+	authH := auth.New(gormDB, cfg, redisClient, toucher)
+
+	srv := &api.Server{DB: gormDB, Cfg: cfg, Redis: redisClient, Toucher: toucher, Auth: authH}
 	handler := api.NewRouter(srv)
 
 	httpServer := &http.Server{
@@ -78,8 +85,22 @@ func run() error {
 		ReadHeaderTimeout: 10 * time.Second,
 	}
 
-	// Start server in a goroutine so we can wait for shutdown signals.
-	serverErr := make(chan error, 1)
+	// Bound before either server starts, so a port already in use fails
+	// startup instead of leaving the process half serving.
+	grpcListener, err := net.Listen("tcp", ":"+cfg.GRPCPort)
+	if err != nil {
+		return fmt.Errorf("listening for grpc on :%s: %w", cfg.GRPCPort, err)
+	}
+	grpcServer := rpc.NewServer(authH)
+
+	// Start both servers in goroutines so we can wait for shutdown signals.
+	serverErr := make(chan error, 2)
+	go func() {
+		log.Printf("grpc listening on :%s", cfg.GRPCPort)
+		if err := grpcServer.Serve(grpcListener); err != nil {
+			serverErr <- fmt.Errorf("grpc server: %w", err)
+		}
+	}()
 	go func() {
 		log.Printf("listening on :%s (env=%s)", cfg.Port, cfg.AppEnv)
 		if err := httpServer.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
@@ -89,6 +110,7 @@ func run() error {
 
 	select {
 	case err := <-serverErr:
+		grpcServer.Stop()
 		return err
 	case <-ctx.Done():
 		log.Println("shutdown signal received")
@@ -98,7 +120,21 @@ func run() error {
 	defer cancel()
 	err = httpServer.Shutdown(shutdownCtx)
 
-	// After Shutdown, so the requests it drained have their use recorded too.
+	// GracefulStop waits for in-flight calls with no deadline of its own, so
+	// it is raced against the same budget and cut short if it overruns.
+	drained := make(chan struct{})
+	go func() {
+		grpcServer.GracefulStop()
+		close(drained)
+	}()
+	select {
+	case <-drained:
+	case <-shutdownCtx.Done():
+		grpcServer.Stop()
+	}
+
+	// After both have drained, so the requests they served have their use
+	// recorded too.
 	toucher.Flush()
 	return err
 }

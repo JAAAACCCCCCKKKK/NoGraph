@@ -32,6 +32,11 @@ type Server struct {
 	// handle on it, which is what lets the process drain the last batch at
 	// shutdown - see cmd/server.
 	Toucher *authz.Toucher
+
+	// Auth is the /auth feature handler. Optional: NewRouter builds one when
+	// this is nil. Supply one to share it with the gRPC server, so both
+	// transports verify through the same miss cache - see cmd/server.
+	Auth *auth.Handler
 }
 
 // NewRouter builds the application router and mounts every feature package.
@@ -55,7 +60,10 @@ func NewRouter(s *Server) http.Handler {
 	}
 
 	healthz := health.New(s.DB, s.Redis)
-	authH := auth.New(s.DB, s.Cfg, s.Redis, toucher)
+	authH := s.Auth
+	if authH == nil {
+		authH = auth.New(s.DB, s.Cfg, s.Redis, toucher)
+	}
 
 	// The orchestrator's probes are mounted before the rate limiter and are
 	// the only routes exempt from it. A throttled probe is indistinguishable

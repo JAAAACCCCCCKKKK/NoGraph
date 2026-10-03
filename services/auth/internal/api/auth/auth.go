@@ -804,14 +804,15 @@ type verifyRequest struct {
 	Hash string `json:"hash"`
 }
 
-// verifyResponse is the actor a hash resolves to.
+// VerifyResult is the actor a hash resolves to, and the body POST /auth/verify
+// answers with.
 //
 // ID is the token's row ID, not its owner's. That is the identifier a
 // downstream service should key its own records on: authorization in this
 // service hangs off the token rather than the account (see authz.Principal),
 // so two tokens of the same person are two different actors with different
 // powers, and collapsing them to a user ID would silently widen both.
-type verifyResponse struct {
+type VerifyResult struct {
 	ID          uuid.UUID `json:"id"`
 	Usable      bool      `json:"usable"`
 	Permissions []string  `json:"permissions"`
@@ -845,38 +846,13 @@ func (h *Handler) handleVerify(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	hash := strings.ToLower(strings.TrimSpace(req.Hash))
-	if !validTokenHash(hash) {
+	body, err := h.VerifyHash(r.Context(), req.Hash)
+	switch {
+	case errors.Is(err, ErrMalformedHash):
 		httpx.WriteError(w, http.StatusBadRequest,
 			"hash must be a hex-encoded SHA-256 digest of the token")
 		return
-	}
-
-	// Asked first because it is the cheapest answer available - no Redis round
-	// trip, no query - and because the hashes it holds are exactly the ones an
-	// anonymous caller can generate at will. A hash that names nothing can
-	// never come to name something, so there is nothing here to go stale; see
-	// authcache.MissCache.
-	if h.Misses.Has(hash) {
-		httpx.WriteError(w, http.StatusUnauthorized, "no token matches this hash")
-		return
-	}
-
-	body, ok, err := h.verifyFromCache(r.Context(), hash)
-	if !ok {
-		body, err = h.verifyFromDatabase(r.Context(), hash)
-	}
-	switch {
-	case errors.Is(err, errNoSuchToken):
-		// Remembered only when the database is what said so. The same branch
-		// is reached from a deletion tombstone in the auth cache (ok true),
-		// and caching that would be caching a cache: a permanent in-process
-		// fact inferred from a TTL'd Redis one, so any bug in how tombstones
-		// are written would outlive the entry that carried it. What goes in
-		// here has to come from the source of truth.
-		if !ok {
-			h.Misses.Add(hash)
-		}
+	case errors.Is(err, ErrNoSuchToken):
 		httpx.WriteError(w, http.StatusUnauthorized, "no token matches this hash")
 		return
 	case err != nil:
@@ -888,6 +864,53 @@ func (h *Handler) handleVerify(w http.ResponseWriter, r *http.Request) {
 	if !body.Usable {
 		httpx.WriteJSON(w, http.StatusForbidden, body)
 		return
+	}
+	httpx.WriteJSON(w, http.StatusOK, body)
+}
+
+// VerifyHash resolves a token hash to the actor it names. It is the whole of
+// verification, shared by POST /auth/verify and the gRPC AuthService so the
+// two cannot drift: one miss cache, one answer cache, one record of last use.
+//
+// It returns ErrMalformedHash for anything that is not a hex SHA-256 digest,
+// checked before any lookup so a malformed guess never costs one, and
+// ErrNoSuchToken when nothing has the hash. A suspended or revoked token is
+// not an error: the result names it with Usable false, and the caller decides
+// how to say so.
+func (h *Handler) VerifyHash(ctx context.Context, raw string) (VerifyResult, error) {
+	hash := strings.ToLower(strings.TrimSpace(raw))
+	if !validTokenHash(hash) {
+		return VerifyResult{}, ErrMalformedHash
+	}
+
+	// Asked first because it is the cheapest answer available - no Redis round
+	// trip, no query - and because the hashes it holds are exactly the ones an
+	// anonymous caller can generate at will. A hash that names nothing can
+	// never come to name something, so there is nothing here to go stale; see
+	// authcache.MissCache.
+	if h.Misses.Has(hash) {
+		return VerifyResult{}, ErrNoSuchToken
+	}
+
+	body, ok, err := h.verifyFromCache(ctx, hash)
+	if !ok {
+		body, err = h.verifyFromDatabase(ctx, hash)
+	}
+	if err != nil {
+		// Remembered only when the database is what said so. The same branch
+		// is reached from a deletion tombstone in the auth cache (ok true),
+		// and caching that would be caching a cache: a permanent in-process
+		// fact inferred from a TTL'd Redis one, so any bug in how tombstones
+		// are written would outlive the entry that carried it. What goes in
+		// here has to come from the source of truth.
+		if errors.Is(err, ErrNoSuchToken) && !ok {
+			h.Misses.Add(hash)
+		}
+		return VerifyResult{}, err
+	}
+
+	if !body.Usable {
+		return body, nil
 	}
 
 	// A downstream service resolving a token is that token being used, and
@@ -903,24 +926,28 @@ func (h *Handler) handleVerify(w http.ResponseWriter, r *http.Request) {
 	// Deliberately only on the success path, matching RequireAuth: a token
 	// that is refused was not used. And deliberately only after the lookup
 	// succeeded, which is what keeps an unauthenticated endpoint from being a
-	// write amplifier - a caller with no valid hash is answered 400 or 401
-	// having recorded nothing at all, and a caller who does hold one could
-	// already drive the same write against any authenticated route.
+	// write amplifier - a caller with no valid hash is answered having
+	// recorded nothing at all, and a caller who does hold one could already
+	// drive the same write against any authenticated route.
 	h.Toucher.Touch(hash)
 
-	httpx.WriteJSON(w, http.StatusOK, body)
+	return body, nil
 }
 
-// errNoSuchToken is the "nothing has this hash" case, kept distinct from a
+// ErrMalformedHash means the question itself was not well formed: the hash is
+// not a hex-encoded SHA-256 digest.
+var ErrMalformedHash = errors.New("malformed token hash")
+
+// ErrNoSuchToken is the "nothing has this hash" case, kept distinct from a
 // real failure so the caller can tell a 401 from a 500.
-var errNoSuchToken = errors.New("no such token")
+var ErrNoSuchToken = errors.New("no such token")
 
 // verifyFromCache answers a verify from a cached entry, reporting ok false
 // when the cache cannot settle the question and the database must.
 //
 // Three things can be true of an entry, and only two of them are answerable:
 //
-//   - the row was deleted, so there is nothing to report - errNoSuchToken,
+//   - the row was deleted, so there is nothing to report - ErrNoSuchToken,
 //     with no database read. This is what makes the cache usable here at all;
 //     without authcache.Delete's separate tombstone a dead entry could equally
 //     mean revoked, and the two get different status codes.
@@ -928,16 +955,16 @@ var errNoSuchToken = errors.New("no such token")
 //     needs, whether the token is live, suspended or revoked.
 //   - anything else - a bare tombstone, an entry written before this endpoint
 //     existed - is not an answer, and says so rather than guessing.
-func (h *Handler) verifyFromCache(ctx context.Context, hash string) (verifyResponse, bool, error) {
+func (h *Handler) verifyFromCache(ctx context.Context, hash string) (VerifyResult, bool, error) {
 	entry, ok := h.AuthCache.Get(ctx, hash)
 	if !ok {
-		return verifyResponse{}, false, nil
+		return VerifyResult{}, false, nil
 	}
 	if entry.Deleted {
-		return verifyResponse{}, true, errNoSuchToken
+		return VerifyResult{}, true, ErrNoSuchToken
 	}
 	if entry.TokenID == uuid.Nil {
-		return verifyResponse{}, false, nil
+		return VerifyResult{}, false, nil
 	}
 
 	names := make([]string, 0, len(entry.Permissions))
@@ -948,7 +975,7 @@ func (h *Handler) verifyFromCache(ctx context.Context, hash string) (verifyRespo
 	// a caller sees one stable order however the answer was reached.
 	sort.Strings(names)
 
-	return verifyResponse{
+	return VerifyResult{
 		ID: entry.TokenID,
 		// Valid is "may authenticate" and Usable is "may exercise its
 		// powers"; a token needs both, and revocation clears the first.
@@ -968,7 +995,7 @@ func (h *Handler) verifyFromCache(ctx context.Context, hash string) (verifyRespo
 // anyone mint an unbounded number of Redis keys by posting well-formed random
 // digests, and there is nothing to protect anyway - a hash that names nothing
 // today cannot come to name something tomorrow.
-func (h *Handler) verifyFromDatabase(ctx context.Context, hash string) (verifyResponse, error) {
+func (h *Handler) verifyFromDatabase(ctx context.Context, hash string) (VerifyResult, error) {
 	var record models.APIToken
 	err := h.DB.WithContext(ctx).
 		// Only the four columns the answer is built from. SELECT * on this
@@ -979,10 +1006,10 @@ func (h *Handler) verifyFromDatabase(ctx context.Context, hash string) (verifyRe
 		Where("token_hash = ?", hash).
 		First(&record).Error
 	if errors.Is(err, gorm.ErrRecordNotFound) {
-		return verifyResponse{}, errNoSuchToken
+		return VerifyResult{}, ErrNoSuchToken
 	}
 	if err != nil {
-		return verifyResponse{}, err
+		return VerifyResult{}, err
 	}
 
 	granted, err := permissionsByToken(h.DB.WithContext(ctx), []uuid.UUID{record.ID})
@@ -991,7 +1018,7 @@ func (h *Handler) verifyFromDatabase(ctx context.Context, hash string) (verifyRe
 		// overstate them, but a downstream service cannot tell the difference
 		// between "no permissions" and "we could not look", so this is an
 		// error rather than an empty set - the same call authz makes.
-		return verifyResponse{}, err
+		return VerifyResult{}, err
 	}
 
 	// Non-nil so an ordinary token serializes as [] rather than null.
@@ -1014,7 +1041,7 @@ func (h *Handler) verifyFromDatabase(ctx context.Context, hash string) (verifyRe
 		Usable:      record.IsUsable(),
 	})
 
-	return verifyResponse{
+	return VerifyResult{
 		ID:          record.ID,
 		Usable:      record.IsUsable(),
 		Permissions: names,

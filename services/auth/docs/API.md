@@ -20,6 +20,7 @@ route is missing from this file, so a new endpoint cannot ship undocumented.
 - [Suspension](#suspension)
 - [Endpoints](#endpoints)
 - [Integrating a downstream service](#integrating-a-downstream-service)
+- [Verifying over gRPC](#verifying-over-grpc)
 - [Rules worth knowing before integrating](#rules-worth-knowing-before-integrating)
 
 ---
@@ -161,6 +162,8 @@ hash can never leak through it.
 | *(empty set)* | Not a lesser token. Reads its own account and manages its owner's tokens. |
 | `tokens.revoke` | May revoke, suspend, and unsuspend **any** user's token. |
 | `tokens.immune` | Grants its holder nothing. Marks the token as unrevokable and unsuspendable by anyone else. |
+| `forum.moderate` | Not checked here. The forum service reads it from verify and lets the token create boards, pin and lock threads, and edit or delete any post. |
+| `chat.moderate` | Not checked here. The chat service reads it from verify and lets the token delete any message and remove any room member. |
 
 A **suspended** token keeps every permission listed above but may not exercise
 any of them: suspension is checked separately, after the permission is. See
@@ -881,6 +884,52 @@ budget either. Two things still to know:
 Failure handling generally: this service being unreachable is not the same as a
 token being invalid. Fail closed — refuse the request — but answer with a 503
 from your own service rather than a 401, so the outage is legible as an outage.
+
+---
+
+## Verifying over gRPC
+
+The same question, for services that would rather hold one multiplexed
+connection than make an HTTP request per inbound call. It listens on
+`GRPC_PORT` (default `9090`) and is what the forum and chat services use.
+
+```proto
+service AuthService {
+  rpc VerifyToken(VerifyTokenRequest) returns (VerifyTokenResponse);
+}
+
+message VerifyTokenRequest  { string hash = 1; }
+message VerifyTokenResponse {
+  string id = 1;
+  bool usable = 2;
+  repeated string permissions = 3;
+}
+```
+
+Fully qualified: `nograph.auth.v1.AuthService/VerifyToken`. The contract lives
+in `proto/nograph/auth/v1/auth.proto` at the root of the NoGraph workspace.
+
+It is the same lookup as `POST /auth/verify` — one implementation behind both
+transports, sharing the answer cache, the miss cache and the record of last
+use — so everything said above about hashing and not caching applies
+unchanged. Only the encoding of the outcome differs:
+
+| `POST /auth/verify` | `VerifyToken` | Meaning |
+| --- | --- | --- |
+| `200` | `OK`, `usable: true` | Live token. |
+| `403` | `OK`, `usable: false` | Suspended or revoked. Still names the actor. |
+| `401` | `NOT_FOUND` | No token has this hash. |
+| `400` | `INVALID_ARGUMENT` | Not a hex SHA-256 digest. |
+| `500` | `INTERNAL` | The lookup failed. Treat as an outage. |
+
+A suspended token is an `OK` rather than `PERMISSION_DENIED` so that its ID
+arrives in the ordinary response instead of in error details. **Check `usable`
+— an `OK` alone does not mean the token may be served.**
+
+Two things the HTTP route has that this does not: a rate limit, and CORS. The
+listener is unauthenticated for the reason verify always is, and with no limit
+in front of it, it must stay on the internal network. The standard
+`grpc.health.v1.Health` service is registered alongside for probes.
 
 ---
 

@@ -25,6 +25,12 @@ type Config struct {
 
 	Port string
 
+	// GRPCPort is where the internal gRPC surface (internal/rpc) listens. It
+	// is unauthenticated and not rate limited, so it is for other NoGraph
+	// services only and must not be published beyond the internal network.
+	// Optional; defaults to 9090.
+	GRPCPort string
+
 	// PublicBaseURL is the externally reachable origin of this service. The
 	// GitHub OAuth callback URL is derived from it, so it must match the
 	// "Authorization callback URL" registered on the GitHub OAuth app.
@@ -117,6 +123,7 @@ func Load() (*Config, error) {
 		GoogleClientID:     os.Getenv("GOOGLE_CLIENT_ID"),
 		GoogleClientSecret: os.Getenv("GOOGLE_CLIENT_SECRET"),
 		Port:               getenvDefault("PORT", "8080"),
+		GRPCPort:           getenvDefault("GRPC_PORT", "9090"),
 		// 127.0.0.1 rather than localhost, deliberately and consistently:
 		// cookies are host-scoped, so mixing the two hosts silently drops the
 		// state and session cookies mid-flow.

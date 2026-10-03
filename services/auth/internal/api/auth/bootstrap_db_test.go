@@ -24,8 +24,15 @@ func ceilingOf(t *testing.T, s *Handler, user *models.User) []string {
 // whose provider reports the configured address, verified, comes into existence
 // already holding the whole catalog.
 func TestBootstrapGrantsFirstSuperuser(t *testing.T) {
-	s, _ := dbServer(t)
+	s, db := dbServer(t)
 	s.Cfg.FirstSuperuserGitHubEmail = bootstrapEmail
+
+	// Counted rather than hard-coded: "the whole catalog" has to keep meaning
+	// that as migrations add permissions for other services.
+	var catalog int64
+	if err := db.Model(&models.Permission{}).Count(&catalog).Error; err != nil {
+		t.Fatalf("counting the catalog: %v", err)
+	}
 
 	profile := &srvauth.Profile{
 		ProviderUserID: "500001",
@@ -41,8 +48,8 @@ func TestBootstrapGrantsFirstSuperuser(t *testing.T) {
 	}
 
 	got := ceilingOf(t, s, resolved.User)
-	if len(got) != 2 {
-		t.Fatalf("expected the whole catalog on the ceiling, got %v", got)
+	if int64(len(got)) != catalog {
+		t.Fatalf("expected the whole catalog (%d) on the ceiling, got %v", catalog, got)
 	}
 
 	// The token issued by that same request carries what was granted.
@@ -52,8 +59,8 @@ func TestBootstrapGrantsFirstSuperuser(t *testing.T) {
 	if err != nil {
 		t.Fatalf("issuing bootstrap token: %v", err)
 	}
-	if len(granted) != 2 {
-		t.Fatalf("expected the bootstrap token to carry both permissions, got %v", granted)
+	if int64(len(granted)) != catalog {
+		t.Fatalf("expected the bootstrap token to carry the whole catalog (%d), got %v", catalog, granted)
 	}
 }
 
