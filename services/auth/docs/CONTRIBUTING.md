@@ -65,9 +65,43 @@ Three things about that tier are worth knowing before you fight it:
 - **Without `TEST_DATABASE_URL` those tests skip,** so `go test ./...` passes on
   a machine with no Postgres. CI treats a skip as a failure, because a skipped
   database test looks exactly like a passing one.
+- **Packages take turns on the database.** Each package's tests are their own
+  process and each rebuilds the schema, so `internal/testdb` holds a Postgres
+  advisory lock for the life of the process. Plain `go test ./...` is safe; you
+  do not need `-p 1`.
 
-CI runs the full suite with `-race` against Postgres 17, builds the container
-image, and fails on unformatted code.
+A third tier starts the whole service — real entrypoint, both listeners — and
+lives in `cmd/server/run_test.go`. It needs a real Redis as well, because
+startup checks the server's version and the in-memory stand-in the other
+packages use does not report one:
+
+```sh
+TEST_REDIS_URL=redis://127.0.0.1:6379/15 TEST_DATABASE_URL=… go test ./cmd/server
+```
+
+It skips without `TEST_REDIS_URL`, and CI fails on that skip too.
+
+### Coverage
+
+CI fails below **80% statement coverage**, the same floor every NoGraph module
+holds. The policy is `.testcoverage.yml`, enforced by
+[go-test-coverage](https://github.com/vladopajic/go-test-coverage); it excludes
+generated gRPC stubs (`internal/pb`) and the test-only `internal/testdb`, and
+nothing else. To check before pushing:
+
+```sh
+go test ./... -covermode=atomic -coverpkg=./... -coverprofile=coverage.out
+go run github.com/vladopajic/go-test-coverage/v2@v2.20.0 --config=.testcoverage.yml
+```
+
+The output lists every file with its uncovered lines. `-coverpkg=./...` matters:
+most of `authz` and `httpx` is exercised from the `auth` package's tests, and
+per-package coverage would not count it. If a change drops the total, add the
+test — do not add an exclusion. Widening the exclude list needs the same
+justification the two existing entries carry.
+
+CI runs the full suite with `-race` against Postgres 17 and Redis 7, enforces
+the coverage floor, builds the container image, and fails on unformatted code.
 
 ## Making a change
 

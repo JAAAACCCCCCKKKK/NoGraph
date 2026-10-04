@@ -36,8 +36,22 @@ jobs:
           --health-timeout 5s
           --health-retries 5
 
+      # The tests that start the whole service need a real Redis: startup
+      # checks the server version, which the in-memory stand-in the other
+      # packages use does not report.
+      redis:
+        image: redis:7
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+
     env:
       TEST_DATABASE_URL: postgres://postgres:postgres@127.0.0.1:5432/nograph_auth_test?sslmode=disable
+      TEST_REDIS_URL: redis://127.0.0.1:6379/15
 
     steps:
       - uses: actions/checkout@v4
@@ -67,6 +81,8 @@ jobs:
         # -race because three tests assert concurrency guarantees.
         # -coverpkg=./... so cross-package coverage counts: the auth tests
         # exercise authz and httpx, which per-package coverage would miss.
+        # Packages may run in parallel: internal/testdb serialises the ones
+        # that share the database with an advisory lock.
         # Output goes to a log so the skip check below can read it without
         # paying for a second full run.
         run: |
@@ -87,13 +103,22 @@ jobs:
         # quietly hide the coverage this workflow exists to enforce.
         run: |
           if grep -qE '^\s*--- SKIP' test.log; then
-            echo "Tests were skipped; TEST_DATABASE_URL may not be reaching the suite:"
+            echo "Tests were skipped; TEST_DATABASE_URL or TEST_REDIS_URL may not be reaching the suite:"
             grep -E '^\s*--- SKIP' test.log
             exit 1
           fi
           echo "No tests skipped."
 
+      - name: Enforce coverage floor
+        # 80% of statements, as configured in .testcoverage.yml, which also
+        # lists what is excluded (generated code and test helpers) and why.
+        # The same floor applies to every NoGraph module.
+        uses: vladopajic/go-test-coverage@v2
+        with:
+          config: ./.testcoverage.yml
+
       - name: Coverage summary
+        if: always()
         run: |
           echo '### Coverage' >> "$GITHUB_STEP_SUMMARY"
           echo '' >> "$GITHUB_STEP_SUMMARY"
@@ -103,6 +128,7 @@ jobs:
           go tool cover -func=coverage.out | tail -n 1
 
       - name: Upload coverage
+        if: always()
         uses: actions/upload-artifact@v4
         with:
           name: coverage
