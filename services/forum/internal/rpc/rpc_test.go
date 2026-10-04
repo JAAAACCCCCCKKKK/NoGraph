@@ -1,0 +1,158 @@
+package rpc
+
+import (
+	"context"
+	"net"
+	"testing"
+	"time"
+
+	"github.com/JAAAACCCCCCKKKK/nograph-forum/internal/models"
+	forumv1 "github.com/JAAAACCCCCCKKKK/nograph-forum/internal/pb/nograph/forum/v1"
+	"github.com/JAAAACCCCCCKKKK/nograph-forum/internal/testdb"
+	"github.com/google/uuid"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/credentials/insecure"
+	healthpb "google.golang.org/grpc/health/grpc_health_v1"
+	"google.golang.org/grpc/status"
+	"google.golang.org/grpc/test/bufconn"
+	"gorm.io/gorm"
+)
+
+// serve runs a ForumService on an in-memory listener and returns a connection
+// presenting clientSecret, built the way a real peer builds one.
+func serve(t *testing.T, db *gorm.DB, serverSecret, clientSecret string) *grpc.ClientConn {
+	t.Helper()
+
+	lis := bufconn.Listen(1 << 16)
+	srv := NewForumServer(db, serverSecret)
+	go func() { _ = srv.Serve(lis) }()
+	t.Cleanup(srv.Stop)
+
+	opts := []grpc.DialOption{
+		grpc.WithContextDialer(func(context.Context, string) (net.Conn, error) { return lis.Dial() }),
+		grpc.WithTransportCredentials(insecure.NewCredentials()),
+	}
+	if clientSecret != "" {
+		opts = append(opts, grpc.WithPerRPCCredentials(secretCredentials{secret: clientSecret}))
+	}
+	conn, err := grpc.NewClient("passthrough:///bufnet", opts...)
+	if err != nil {
+		t.Fatalf("dialling: %v", err)
+	}
+	t.Cleanup(func() { _ = conn.Close() })
+	return conn
+}
+
+// The secret is checked before the handler runs, so these need no database:
+// a refused call never reaches it, and an admitted one fails on its argument.
+func TestSharedSecret(t *testing.T) {
+	cases := []struct {
+		name                       string
+		serverSecret, clientSecret string
+		want                       codes.Code
+	}{
+		{"right secret", "s3cret", "s3cret", codes.InvalidArgument},
+		{"wrong secret", "s3cret", "guess", codes.Unauthenticated},
+		{"no secret presented", "s3cret", "", codes.Unauthenticated},
+		{"check disabled", "", "", codes.InvalidArgument},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			client := forumv1.NewForumServiceClient(serve(t, nil, tc.serverSecret, tc.clientSecret))
+			_, err := client.GetThread(context.Background(), &forumv1.GetThreadRequest{Id: "not-a-uuid"})
+			if got := status.Code(err); got != tc.want {
+				t.Fatalf("code = %s, want %s", got, tc.want)
+			}
+		})
+	}
+}
+
+// A probe holds no secret, and must not need one.
+func TestHealthNeedsNoSecret(t *testing.T) {
+	client := healthpb.NewHealthClient(serve(t, nil, "s3cret", ""))
+	resp, err := client.Check(context.Background(), &healthpb.HealthCheckRequest{
+		Service: forumv1.ForumService_ServiceDesc.ServiceName,
+	})
+	if err != nil {
+		t.Fatalf("Check: %v", err)
+	}
+	if resp.GetStatus() != healthpb.HealthCheckResponse_SERVING {
+		t.Errorf("status = %s, want SERVING", resp.GetStatus())
+	}
+}
+
+func TestGetThread(t *testing.T) {
+	db := testdb.New(t)
+	client := forumv1.NewForumServiceClient(serve(t, db, "", ""))
+	ctx := context.Background()
+
+	author := uuid.New()
+	board := models.Board{Slug: "general", Name: "General", CreatedBy: author}
+	if err := db.Create(&board).Error; err != nil {
+		t.Fatalf("seeding board: %v", err)
+	}
+	thread := models.Thread{BoardID: board.ID, AuthorID: author, Title: "Hello", Locked: true}
+	if err := db.Create(&thread).Error; err != nil {
+		t.Fatalf("seeding thread: %v", err)
+	}
+
+	resp, err := client.GetThread(ctx, &forumv1.GetThreadRequest{Id: thread.ID.String()})
+	if err != nil {
+		t.Fatalf("GetThread: %v", err)
+	}
+	got := resp.GetThread()
+	if got.GetTitle() != "Hello" || got.GetBoardSlug() != "general" || got.GetAuthorId() != author.String() || !got.GetLocked() {
+		t.Errorf("thread = %+v", got)
+	}
+
+	if _, err := client.GetThread(ctx, &forumv1.GetThreadRequest{Id: uuid.NewString()}); status.Code(err) != codes.NotFound {
+		t.Errorf("unknown thread: code = %s, want NOT_FOUND", status.Code(err))
+	}
+
+	// A deleted thread is gone to other services exactly as it is to REST.
+	if err := db.Model(&thread).Update("deleted_at", time.Now()).Error; err != nil {
+		t.Fatalf("deleting thread: %v", err)
+	}
+	if _, err := client.GetThread(ctx, &forumv1.GetThreadRequest{Id: thread.ID.String()}); status.Code(err) != codes.NotFound {
+		t.Errorf("deleted thread: code = %s, want NOT_FOUND", status.Code(err))
+	}
+}
+
+func TestGetProfiles(t *testing.T) {
+	db := testdb.New(t)
+	client := forumv1.NewForumServiceClient(serve(t, db, "", ""))
+	ctx := context.Background()
+
+	alice, bob, nobody := uuid.New(), uuid.New(), uuid.New()
+	for id, name := range map[uuid.UUID]string{alice: "Alice", bob: "Bob"} {
+		if err := db.Create(&models.Profile{ActorID: id, DisplayName: name}).Error; err != nil {
+			t.Fatalf("seeding profile: %v", err)
+		}
+	}
+
+	resp, err := client.GetProfiles(ctx, &forumv1.GetProfilesRequest{
+		ActorIds: []string{alice.String(), nobody.String(), bob.String()},
+	})
+	if err != nil {
+		t.Fatalf("GetProfiles: %v", err)
+	}
+	names := map[string]string{}
+	for _, p := range resp.GetProfiles() {
+		names[p.GetActorId()] = p.GetDisplayName()
+	}
+	// An actor with no profile is absent, not an error.
+	if len(names) != 2 || names[alice.String()] != "Alice" || names[bob.String()] != "Bob" {
+		t.Errorf("profiles = %v", names)
+	}
+
+	if resp, err := client.GetProfiles(ctx, &forumv1.GetProfilesRequest{}); err != nil || len(resp.GetProfiles()) != 0 {
+		t.Errorf("empty request: %v, %v; want an empty answer", resp, err)
+	}
+	if _, err := client.GetProfiles(ctx, &forumv1.GetProfilesRequest{ActorIds: []string{"nope"}}); status.Code(err) != codes.InvalidArgument {
+		t.Errorf("malformed id: code = %s, want INVALID_ARGUMENT", status.Code(err))
+	}
+	if _, err := client.GetProfiles(ctx, &forumv1.GetProfilesRequest{ActorIds: make([]string, maxBatch+1)}); status.Code(err) != codes.InvalidArgument {
+		t.Errorf("oversized batch: code = %s, want INVALID_ARGUMENT", status.Code(err))
+	}
+}
