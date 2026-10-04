@@ -159,6 +159,15 @@ golangci-lint run
 CI runs the same checks on Go 1.22 and current stable, plus an 80% coverage
 floor and a `govulncheck` scan.
 
+The coverage floor is the one every NoGraph module holds. The policy is
+`.testcoverage.yml`, enforced by
+[go-test-coverage](https://github.com/vladopajic/go-test-coverage); to check it
+before pushing:
+
+```sh
+go run github.com/vladopajic/go-test-coverage/v2@v2.20.0 --config=.testcoverage.yml
+```
+
 The vulnerability scan blocks a merge only on findings that are *reachable from
 this code* and have a published fix, since those are the ones an author can
 clear by bumping the toolchain or a dependency. A reachable vulnerability with

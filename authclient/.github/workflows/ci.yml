@@ -71,14 +71,14 @@ jobs:
       - name: Test (race, coverage)
         run: go test ./... -race -count=1 -shuffle=on -timeout 120s -covermode=atomic -coverprofile=coverage.out
 
+      # 80% of statements, as configured in .testcoverage.yml. The same floor,
+      # enforced by the same tool, applies to every NoGraph module. The action
+      # ships its own binary, so it is unaffected by GOTOOLCHAIN=local and by
+      # which leg of the matrix it runs on.
       - name: Enforce coverage floor
-        run: |
-          total="$(go tool cover -func=coverage.out | awk '/^total:/ {print $3}' | tr -d '%')"
-          echo "total coverage: ${total}%"
-          awk -v t="$total" 'BEGIN { exit (t+0 >= 80) ? 0 : 1 }' || {
-            echo "::error::coverage ${total}% is below the 80% floor"
-            exit 1
-          }
+        uses: vladopajic/go-test-coverage@v2
+        with:
+          config: ./.testcoverage.yml
 
       - name: Upload coverage
         if: always() && matrix.go == 'stable'
