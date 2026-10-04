@@ -212,18 +212,27 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		defer s.OnClose(c)
 	}
 
-	var wg sync.WaitGroup
-	wg.Add(2)
-	go func() { defer wg.Done(); s.writeLoop(ctx, c) }()
-	go func() { defer wg.Done(); s.keepalive(ctx, c) }()
+	writerDone := make(chan struct{})
+	keepaliveDone := make(chan struct{})
+	go func() { defer close(writerDone); s.writeLoop(ctx, c) }()
+	go func() { defer close(keepaliveDone); s.keepalive(ctx, c) }()
 
 	s.readLoop(ctx, c)
 
-	// The reader has returned, so the peer is gone or the socket was closed
-	// from this side. Stop the other two before the deferred cleanup runs.
+	// The reader has returned: the peer is gone, or this side decided to
+	// close. Mark the connection closed (a no-op if it already carries a
+	// close code) and let the writer finish before anything is cancelled.
+	//
+	// The order matters. The writer is what sends the close frame, and it
+	// learns of the close from c.closed. Cancelling first would make its
+	// context ready at the same moment, and it would pick between the two at
+	// random - so a reader-side close, such as refusing a binary frame, would
+	// reach the client as its close code only some of the time and as a bare
+	// dropped connection the rest.
 	c.Close(websocket.StatusNormalClosure, "")
+	<-writerDone
 	cancel()
-	wg.Wait()
+	<-keepaliveDone
 }
 
 // handshake waits for the first frame to carry the token.
