@@ -144,7 +144,8 @@ send this as the first frame within five seconds:
 ```
 
 The token is never accepted in the URL. Once authenticated the server sends
-`{"type": "ready", "data": {"actor_id": "…"}}`.
+`{"type": "ready", "data": {"actor_id": "…"}}`, and that is always the first
+frame on the socket.
 
 **There is nothing to subscribe to.** A socket follows every room its actor is
 in, and keeps following as that changes: join a room over REST and the open
@@ -159,7 +160,8 @@ socket starts receiving it; leave, and it stops.
 | `{"type":"ping"}` | Answered with `pong`. |
 
 `ref` is optional and echoed on the `ack`, `pong` or `error` that answers the
-frame. A message sent here and one sent with `POST /rooms/{id}/messages` take
+frame. On the sender's own socket the `ack` always arrives before the
+`message.created` for the same message. A message sent here and one sent with `POST /rooms/{id}/messages` take
 the same path and produce the same event.
 
 **Server events**
@@ -258,6 +260,32 @@ TEST_DATABASE_URL=postgres://…/nograph_chat_test?sslmode=disable go test -race
 
 Database-backed tests run the real migrations against a real Postgres. The
 database name must contain `test`, because the schema is dropped and rebuilt.
+Packages take turns on it through an advisory lock, so plain `go test ./...`
+is safe without `-p 1`.
+
+The suite has three layers:
+
+| Layer | Where | Needs |
+| --- | --- | --- |
+| Unit | `config`, `httpx`, `authn`, `ratelimit`, `realtime`, `presence`, `health` | Nothing; Redis is in-memory |
+| Integration | `internal/api/chat`, `internal/rpc` | Postgres. The real router, hub and gRPC server on real listeners, with auth and the forum service faked at the client boundary. One test runs two replicas against one database and Redis |
+| Boot | `cmd/server` | Postgres. The real entrypoint, started and shut down |
+
+### Coverage
+
+CI fails below **80% statement coverage**, the same floor every NoGraph module
+holds. The policy is [`.testcoverage.yml`](.testcoverage.yml), enforced by
+[go-test-coverage](https://github.com/vladopajic/go-test-coverage). It excludes
+generated gRPC stubs and test-support packages, and nothing else.
+
+```sh
+go test ./... -covermode=atomic -coverpkg=./... -coverprofile=coverage.out
+go run github.com/vladopajic/go-test-coverage/v2@v2.20.0 --config=.testcoverage.yml
+```
+
+CI (`.github/workflows/ci.yml`) checks formatting and `go mod tidy`, runs the
+suite with `-race` against Postgres 17, fails if any test was skipped, enforces
+the coverage floor, and builds and smoke-tests the container image.
 
 After editing a `.proto`, regenerate the stubs from the workspace root with
 `proto/generate.ps1`.

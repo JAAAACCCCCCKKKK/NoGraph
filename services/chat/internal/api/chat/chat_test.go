@@ -8,6 +8,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strings"
 	"sync"
 	"testing"
@@ -31,6 +32,9 @@ import (
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/status"
 	"google.golang.org/grpc/test/bufconn"
+	"gorm.io/driver/postgres"
+	"gorm.io/gorm"
+	"gorm.io/gorm/logger"
 )
 
 // stubForum is the forum service as chat sees it.
@@ -78,7 +82,10 @@ func (s *stubForum) setDown(down bool) {
 // real hub and presence over an in-memory Redis, and the real gRPC server on
 // an in-memory listener. Auth and forum are faked at the client boundary.
 type env struct {
-	t     *testing.T
+	t *testing.T
+	// db is the connection the service is using, for tests that need to
+	// arrange rows the API would not let one caller write.
+	db    *gorm.DB
 	auth  *authntest.Fake
 	forum *stubForum
 	url   string
@@ -89,13 +96,36 @@ type env struct {
 
 func newEnv(t *testing.T) *env {
 	t.Helper()
-	db := testdb.New(t)
+	return newEnvWithDB(t, testdb.New(t))
+}
 
-	mr := miniredis.RunT(t)
-	rdb := redis.NewClient(&redis.Options{Addr: mr.Addr()})
+// newEnvWithDB is newEnv over a database connection the test supplies, which
+// is how a test puts the service in front of a database that is down.
+func newEnvWithDB(t *testing.T, db *gorm.DB) *env {
+	t.Helper()
+	return newReplica(t, db, miniredis.RunT(t).Addr(),
+		authntest.New(), &stubForum{threads: map[string]bool{}, names: map[string]string{}})
+}
+
+// newReplicas returns two instances of the service - two routers, two hubs,
+// two gRPC servers - sharing one database, one Redis, and the same auth and
+// forum. That is what two replicas behind a load balancer are.
+func newReplicas(t *testing.T) (a, b *env) {
+	t.Helper()
+	db, redisAddr := testdb.New(t), miniredis.RunT(t).Addr()
+	auth, forum := authntest.New(), &stubForum{threads: map[string]bool{}, names: map[string]string{}}
+	return newReplica(t, db, redisAddr, auth, forum), newReplica(t, db, redisAddr, auth, forum)
+}
+
+// newReplica starts one instance of the service against the given
+// dependencies.
+func newReplica(t *testing.T, db *gorm.DB, redisAddr string, auth *authntest.Fake, forum *stubForum) *env {
+	t.Helper()
+
+	rdb := redis.NewClient(&redis.Options{Addr: redisAddr})
 	t.Cleanup(func() { _ = rdb.Close() })
 
-	e := &env{t: t, auth: authntest.New(), forum: &stubForum{threads: map[string]bool{}, names: map[string]string{}}}
+	e := &env{t: t, db: db, auth: auth, forum: forum}
 
 	hub := realtime.NewHub(rdb, "test:chat:events")
 	handler, chatH := api.NewRouter(&api.Server{
@@ -780,4 +810,26 @@ func TestNotifyAndPresenceOverGRPC(t *testing.T) {
 			t.Errorf("%s: code = %s, want INVALID_ARGUMENT", name, status.Code(err))
 		}
 	}
+}
+
+// brokenDB returns a connection to the test database whose pool has been
+// closed, so every query fails the way it would with Postgres gone.
+func brokenDB(t *testing.T) *gorm.DB {
+	t.Helper()
+	testdb.New(t) // skips without a test database, and loads its DSN
+
+	db, err := gorm.Open(postgres.Open(os.Getenv(testdb.EnvVar)), &gorm.Config{
+		Logger: logger.Default.LogMode(logger.Silent),
+	})
+	if err != nil {
+		t.Fatalf("connecting: %v", err)
+	}
+	sqlDB, err := db.DB()
+	if err != nil {
+		t.Fatalf("accessing pool: %v", err)
+	}
+	if err := sqlDB.Close(); err != nil {
+		t.Fatalf("closing pool: %v", err)
+	}
+	return db
 }

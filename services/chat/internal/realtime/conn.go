@@ -194,6 +194,13 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	c := newConn(ws, identity, hash)
 	defer s.Hub.Remove(c)
 
+	// Queued before OnOpen, not after. OnOpen subscribes the connection, and
+	// from that moment a published event can be queued for it; "ready" has to
+	// already be at the head of the queue for it to be the first frame a
+	// client sees, which is what lets a client treat everything before it as
+	// a protocol error.
+	c.SendFrame(Frame{Type: "ready", Data: map[string]string{"actor_id": identity.ID.String()}})
+
 	if s.OnOpen != nil {
 		if err := s.OnOpen(ctx, c); err != nil {
 			log.Printf("realtime: opening session for %s: %v", identity.ID, err)
@@ -204,8 +211,6 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if s.OnClose != nil {
 		defer s.OnClose(c)
 	}
-
-	c.SendFrame(Frame{Type: "ready", Data: map[string]string{"actor_id": identity.ID.String()}})
 
 	var wg sync.WaitGroup
 	wg.Add(2)

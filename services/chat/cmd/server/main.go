@@ -29,18 +29,21 @@ import (
 const eventsChannel = "nograph:chat:events"
 
 func main() {
-	if err := run(); err != nil {
+	if err := run(context.Background()); err != nil {
 		log.Fatalf("fatal: %v", err)
 	}
 }
 
-func run() error {
+// run is the whole process: it returns when parent is cancelled, when a
+// shutdown signal arrives, or when a server fails. Taking the context is what
+// lets a test start the service and stop it again without sending a signal.
+func run(parent context.Context) error {
 	cfg, err := config.Load()
 	if err != nil {
 		return err
 	}
 
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	ctx, stop := signal.NotifyContext(parent, os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
 	gormDB, err := db.New(ctx, cfg.DatabaseURL)

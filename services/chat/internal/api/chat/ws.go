@@ -125,7 +125,7 @@ func (h *Handler) onFrame(ctx context.Context, c *realtime.Conn, frameType, ref 
 	// The same path REST takes, membership check against the database
 	// included: a message is durable, so it is authorized by the source of
 	// truth rather than by what this socket happens to be subscribed to.
-	msg, err := h.send(ctx, c.Identity, roomID, frame.Body)
+	msg, err := h.store(ctx, c.Identity, roomID, frame.Body)
 	switch {
 	case errors.Is(err, errBadBody):
 		c.SendError(ref, "bad_body", err.Error())
@@ -135,9 +135,13 @@ func (h *Handler) onFrame(ctx context.Context, c *realtime.Conn, frameType, ref 
 		log.Printf("chat: sending message over socket: %v", err)
 		c.SendError(ref, "internal", "internal server error")
 	default:
-		// The ack answers the sender's ref with the stored message; the
-		// message.created the whole room receives, sender included, follows.
+		// The ack is queued for the sender before the room is told, so on
+		// the sender's own socket it always precedes the message.created
+		// that the whole room, sender included, receives. A client can
+		// therefore reconcile its optimistic copy on the ack and treat the
+		// event that follows as already seen.
 		c.SendFrame(realtime.Frame{Type: "ack", Ref: ref, Data: msg})
+		h.announce(ctx, msg)
 	}
 }
 

@@ -20,15 +20,17 @@ var (
 	errBadBody   = errors.New("body must be 1-4000 characters")
 )
 
-// send writes a message to a room and announces it.
+// store validates and writes a message. Together with announce it is the
+// single path a message takes, whether it arrived over REST or over the
+// socket, so the two cannot disagree about who may post, what a valid body
+// is, or what the room is told.
 //
-// It is the single path a message takes, whether it arrived over REST or
-// over the socket, so the two cannot disagree about who may post, what a
-// valid body is, or what the room is told.
+// The two halves are separate so that a caller can answer the sender between
+// them: the socket acknowledges a message before the room hears of it.
 //
 // A caller who is not in the room gets errNotMember whether or not the room
 // exists, so sending cannot be used to probe for private rooms.
-func (h *Handler) send(ctx context.Context, caller authn.Identity, roomID uuid.UUID, body string) (messageDTO, error) {
+func (h *Handler) store(ctx context.Context, caller authn.Identity, roomID uuid.UUID, body string) (messageDTO, error) {
 	body, ok := cleanText(body, maxBodyRunes)
 	if !ok {
 		return messageDTO{}, errBadBody
@@ -47,9 +49,12 @@ func (h *Handler) send(ctx context.Context, caller authn.Identity, roomID uuid.U
 		return messageDTO{}, err
 	}
 
-	out := toMessageDTO(msg)
-	h.Hub.Emit(ctx, roomTopic(roomID), "message.created", out)
-	return out, nil
+	return toMessageDTO(msg), nil
+}
+
+// announce tells a room about a stored message.
+func (h *Handler) announce(ctx context.Context, msg messageDTO) {
+	h.Hub.Emit(ctx, roomTopic(msg.RoomID), "message.created", msg)
 }
 
 type messageRequest struct {
@@ -67,7 +72,7 @@ func (h *Handler) postMessage(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	out, err := h.send(r.Context(), actor(r), roomID, req.Body)
+	out, err := h.store(r.Context(), actor(r), roomID, req.Body)
 	switch {
 	case errors.Is(err, errBadBody):
 		httpx.WriteError(w, http.StatusBadRequest, err.Error())
@@ -76,6 +81,7 @@ func (h *Handler) postMessage(w http.ResponseWriter, r *http.Request) {
 	case err != nil:
 		httpx.ServerError(w, "sending message", err)
 	default:
+		h.announce(r.Context(), out)
 		httpx.WriteJSON(w, http.StatusCreated, out)
 	}
 }
