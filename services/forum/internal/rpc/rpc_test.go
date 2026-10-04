@@ -3,6 +3,8 @@ package rpc
 import (
 	"context"
 	"net"
+	"os"
+	"strings"
 	"testing"
 	"time"
 
@@ -16,7 +18,9 @@ import (
 	healthpb "google.golang.org/grpc/health/grpc_health_v1"
 	"google.golang.org/grpc/status"
 	"google.golang.org/grpc/test/bufconn"
+	"gorm.io/driver/postgres"
 	"gorm.io/gorm"
+	"gorm.io/gorm/logger"
 )
 
 // serve runs a ForumService on an in-memory listener and returns a connection
@@ -154,5 +158,113 @@ func TestGetProfiles(t *testing.T) {
 	}
 	if _, err := client.GetProfiles(ctx, &forumv1.GetProfilesRequest{ActorIds: make([]string, maxBatch+1)}); status.Code(err) != codes.InvalidArgument {
 		t.Errorf("oversized batch: code = %s, want INVALID_ARGUMENT", status.Code(err))
+	}
+}
+
+// Dial is how a real peer connects: over TCP, presenting the secret on every
+// call. This goes through it end to end rather than through a hand-built
+// connection.
+func TestDialPresentsTheSecret(t *testing.T) {
+	lis, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listening: %v", err)
+	}
+	srv := NewForumServer(nil, "s3cret")
+	go func() { _ = srv.Serve(lis) }()
+	t.Cleanup(srv.Stop)
+
+	call := func(secret string) codes.Code {
+		conn, err := Dial(lis.Addr().String(), secret)
+		if err != nil {
+			t.Fatalf("Dial: %v", err)
+		}
+		defer func() { _ = conn.Close() }()
+
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_, err = forumv1.NewForumServiceClient(conn).GetThread(ctx, &forumv1.GetThreadRequest{Id: "not-a-uuid"})
+		return status.Code(err)
+	}
+
+	// INVALID_ARGUMENT means the call got past the secret and was judged on
+	// its argument.
+	if got := call("s3cret"); got != codes.InvalidArgument {
+		t.Errorf("with the secret: code = %s, want INVALID_ARGUMENT", got)
+	}
+	if got := call("wrong"); got != codes.Unauthenticated {
+		t.Errorf("with the wrong secret: code = %s, want UNAUTHENTICATED", got)
+	}
+	if got := call(""); got != codes.Unauthenticated {
+		t.Errorf("with no secret: code = %s, want UNAUTHENTICATED", got)
+	}
+}
+
+// Dialling does not connect, so a peer that is down is not a startup failure:
+// it surfaces as UNAVAILABLE on the call that needed it.
+func TestDialIsLazy(t *testing.T) {
+	conn, err := Dial("127.0.0.1:1", "s3cret")
+	if err != nil {
+		t.Fatalf("Dial to a dead address failed at dial time: %v", err)
+	}
+	defer func() { _ = conn.Close() }()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	_, err = forumv1.NewForumServiceClient(conn).GetProfiles(ctx, &forumv1.GetProfilesRequest{})
+	if got := status.Code(err); got != codes.Unavailable && got != codes.DeadlineExceeded {
+		t.Errorf("a call to a dead peer: code = %s, want UNAVAILABLE", got)
+	}
+}
+
+// A handler that panics costs that one call an INTERNAL, not the process -
+// and the next call is served as if nothing happened.
+func TestPanicInAHandlerIsContained(t *testing.T) {
+	// A nil database makes the handler dereference nil once it gets past
+	// argument validation.
+	client := forumv1.NewForumServiceClient(serve(t, nil, "", ""))
+	ctx := context.Background()
+
+	_, err := client.GetThread(ctx, &forumv1.GetThreadRequest{Id: uuid.NewString()})
+	if got := status.Code(err); got != codes.Internal {
+		t.Fatalf("code = %s, want INTERNAL", got)
+	}
+	if msg := status.Convert(err).Message(); msg != "internal error" {
+		t.Errorf("message = %q; a panic must not describe itself to the caller", msg)
+	}
+
+	if _, err := client.GetThread(ctx, &forumv1.GetThreadRequest{Id: "not-a-uuid"}); status.Code(err) != codes.InvalidArgument {
+		t.Errorf("the server did not survive the panic: next call returned %v", err)
+	}
+}
+
+func TestGetThreadRejectsAMalformedID(t *testing.T) {
+	client := forumv1.NewForumServiceClient(serve(t, nil, "", ""))
+	for _, id := range []string{"", "nope", "123"} {
+		if _, err := client.GetThread(context.Background(), &forumv1.GetThreadRequest{Id: id}); status.Code(err) != codes.InvalidArgument {
+			t.Errorf("id %q: code = %s, want INVALID_ARGUMENT", id, status.Code(err))
+		}
+	}
+}
+
+// With the database gone both RPCs answer INTERNAL, and say nothing about why.
+func TestDatabaseOutageIsInternal(t *testing.T) {
+	testdb.New(t) // skips without a test database, and loads its DSN
+	broken, err := gorm.Open(postgres.Open(os.Getenv(testdb.EnvVar)), &gorm.Config{Logger: logger.Default.LogMode(logger.Silent)})
+	if err != nil {
+		t.Fatalf("connecting: %v", err)
+	}
+	sqlDB, _ := broken.DB()
+	_ = sqlDB.Close()
+
+	client := forumv1.NewForumServiceClient(serve(t, broken, "", ""))
+	ctx := context.Background()
+
+	_, err = client.GetThread(ctx, &forumv1.GetThreadRequest{Id: uuid.NewString()})
+	if status.Code(err) != codes.Internal || strings.Contains(status.Convert(err).Message(), "sql") {
+		t.Errorf("GetThread: %v, want an opaque INTERNAL", err)
+	}
+	_, err = client.GetProfiles(ctx, &forumv1.GetProfilesRequest{ActorIds: []string{uuid.NewString()}})
+	if status.Code(err) != codes.Internal || strings.Contains(status.Convert(err).Message(), "sql") {
+		t.Errorf("GetProfiles: %v, want an opaque INTERNAL", err)
 	}
 }

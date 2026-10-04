@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strings"
 	"sync"
 	"testing"
@@ -25,6 +26,9 @@ import (
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
+	"gorm.io/driver/postgres"
+	"gorm.io/gorm"
+	"gorm.io/gorm/logger"
 )
 
 // stubChat is the chat service as the forum sees it. It records notifications
@@ -71,7 +75,10 @@ func (s *stubChat) notifications() []*chatv1.NotifyRequest {
 // real hub over an in-memory Redis, with auth and chat faked at the gRPC
 // client boundary.
 type env struct {
-	t    *testing.T
+	t *testing.T
+	// db is the connection the service is using, for tests that need to
+	// arrange rows the API would not let one caller write.
+	db   *gorm.DB
 	auth *authntest.Fake
 	chat *stubChat
 	url  string
@@ -79,7 +86,13 @@ type env struct {
 
 func newEnv(t *testing.T) *env {
 	t.Helper()
-	db := testdb.New(t)
+	return newEnvWithDB(t, testdb.New(t))
+}
+
+// newEnvWithDB is newEnv over a database connection the test supplies, which
+// is how a test puts the service in front of a database that is down.
+func newEnvWithDB(t *testing.T, db *gorm.DB) *env {
+	t.Helper()
 
 	mr := miniredis.RunT(t)
 	rdb := redis.NewClient(&redis.Options{Addr: mr.Addr()})
@@ -92,7 +105,7 @@ func newEnv(t *testing.T) *env {
 		t.Fatalf("starting hub: %v", err)
 	}
 
-	e := &env{t: t, auth: authntest.New(), chat: &stubChat{online: map[string]bool{}}}
+	e := &env{t: t, db: db, auth: authntest.New(), chat: &stubChat{online: map[string]bool{}}}
 	ts := httptest.NewServer(api.NewRouter(&api.Server{
 		DB: db, Redis: rdb, Hub: hub, Verifier: e.auth, Chat: e.chat,
 		// High enough that no test trips the limiter by accident.
@@ -564,4 +577,26 @@ func TestSocketDeliversForumEvents(t *testing.T) {
 	if gone := next("thread.deleted"); gone["data"].(obj)["id"] != threadID {
 		t.Errorf("thread.deleted = %v", gone)
 	}
+}
+
+// brokenDB returns a connection to the test database whose pool has been
+// closed, so every query fails the way it would with Postgres gone.
+func brokenDB(t *testing.T) *gorm.DB {
+	t.Helper()
+	testdb.New(t) // skips without a test database, and loads its DSN
+
+	db, err := gorm.Open(postgres.Open(os.Getenv(testdb.EnvVar)), &gorm.Config{
+		Logger: logger.Default.LogMode(logger.Silent),
+	})
+	if err != nil {
+		t.Fatalf("connecting: %v", err)
+	}
+	sqlDB, err := db.DB()
+	if err != nil {
+		t.Fatalf("accessing pool: %v", err)
+	}
+	if err := sqlDB.Close(); err != nil {
+		t.Fatalf("closing pool: %v", err)
+	}
+	return db
 }

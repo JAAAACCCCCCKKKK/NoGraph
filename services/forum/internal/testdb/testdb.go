@@ -9,6 +9,8 @@
 package testdb
 
 import (
+	"context"
+	"database/sql"
 	"fmt"
 	"net/url"
 	"os"
@@ -112,6 +114,10 @@ func connectAndMigrate(dsn string) (*gorm.DB, error) {
 	sqlDB.SetMaxIdleConns(25)
 	sqlDB.SetConnMaxIdleTime(5 * time.Minute)
 
+	if err := lockDatabase(sqlDB); err != nil {
+		return nil, err
+	}
+
 	// Start from a known-empty schema so a stale table from an older migration
 	// can never make a test pass or fail spuriously.
 	if err := db.Exec(`DROP SCHEMA IF EXISTS public CASCADE; CREATE SCHEMA public;`).Error; err != nil {
@@ -133,6 +139,37 @@ func connectAndMigrate(dsn string) (*gorm.DB, error) {
 	}
 
 	return db, nil
+}
+
+// lockKey is an arbitrary constant naming the advisory lock below. Every
+// NoGraph service uses its own test database, so they never contend for it.
+const lockKey = 7274_0001
+
+// lockConn holds the advisory lock for the life of the test binary. It is
+// never released explicitly: Postgres drops the lock when the connection
+// closes, which is when the process exits.
+var lockConn *sql.Conn
+
+// lockDatabase makes the test binaries of different packages take turns.
+//
+// `go test ./...` runs each package as its own process, several at once, and
+// every one that uses this package drops and rebuilds the same schema. Two of
+// them doing that concurrently destroy each other's tables mid-test, and the
+// failures look like anything but what they are. A session-level advisory
+// lock, taken before the schema is touched and held until the process exits,
+// serialises them on the database itself - so plain `go test ./...` is safe,
+// with no -p 1 to remember.
+func lockDatabase(sqlDB *sql.DB) error {
+	conn, err := sqlDB.Conn(context.Background())
+	if err != nil {
+		return fmt.Errorf("reserving a connection for the test lock: %w", err)
+	}
+	if _, err := conn.ExecContext(context.Background(), `SELECT pg_advisory_lock($1)`, lockKey); err != nil {
+		_ = conn.Close()
+		return fmt.Errorf("taking the test database lock: %w", err)
+	}
+	lockConn = conn
+	return nil
 }
 
 // migrationFiles returns the .up.sql files in version order. Running the real

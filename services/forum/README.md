@@ -143,7 +143,8 @@ send this as the first frame within five seconds:
 ```
 
 The token is never accepted in the URL. Once authenticated the server sends
-`{"type": "ready", "data": {"actor_id": "…"}}`.
+`{"type": "ready", "data": {"actor_id": "…"}}`, and that is always the first
+frame on the socket.
 
 **Client frames**
 
@@ -235,6 +236,32 @@ TEST_DATABASE_URL=postgres://…/nograph_forum_test?sslmode=disable go test -rac
 
 Database-backed tests run the real migrations against a real Postgres. The
 database name must contain `test`, because the schema is dropped and rebuilt.
+Packages take turns on it through an advisory lock, so plain `go test ./...`
+is safe without `-p 1`.
+
+The suite has three layers:
+
+| Layer | Where | Needs |
+| --- | --- | --- |
+| Unit | `config`, `httpx`, `authn`, `ratelimit`, `realtime`, `health` | Nothing; Redis is in-memory |
+| Integration | `internal/api/forum`, `internal/rpc` | Postgres. The real router, hub and gRPC server on real listeners, with auth and the chat service faked at the client boundary |
+| Boot | `cmd/server` | Postgres. The real entrypoint, started and shut down |
+
+### Coverage
+
+CI fails below **80% statement coverage**, the same floor every NoGraph module
+holds. The policy is [`.testcoverage.yml`](.testcoverage.yml), enforced by
+[go-test-coverage](https://github.com/vladopajic/go-test-coverage). It excludes
+generated gRPC stubs and test-support packages, and nothing else.
+
+```sh
+go test ./... -covermode=atomic -coverpkg=./... -coverprofile=coverage.out
+go run github.com/vladopajic/go-test-coverage/v2@v2.20.0 --config=.testcoverage.yml
+```
+
+CI (`.github/workflows/ci.yml`) checks formatting and `go mod tidy`, runs the
+suite with `-race` against Postgres 17, fails if any test was skipped, enforces
+the coverage floor, and builds and smoke-tests the container image.
 
 After editing a `.proto`, regenerate the stubs from the workspace root with
 `proto/generate.ps1`.
