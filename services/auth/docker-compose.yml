@@ -49,7 +49,7 @@ services:
   # Schema is owned by the versioned SQL in migrations/; the service never
   # auto-migrates. This runs to completion before the service starts.
   migrate:
-    image: migrate/migrate:v4.19.0
+    image: migrate/migrate:v4.20.1
     volumes:
       - ./migrations:/migrations:ro
     command:
