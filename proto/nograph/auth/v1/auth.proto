@@ -1,0 +1,31 @@
+syntax = "proto3";
+
+package nograph.auth.v1;
+
+// AuthService is the auth service's internal surface: what the rest of the
+// platform asks it, as opposed to what a person holding a token asks it over
+// HTTP.
+service AuthService {
+  // VerifyToken resolves a token hash to the actor it names. It is the gRPC
+  // twin of POST /auth/verify and answers from the same cache.
+  //
+  //   OK                a token has this hash; check `usable` before serving
+  //   NOT_FOUND         no token has this hash
+  //   INVALID_ARGUMENT  the hash is not a hex-encoded SHA-256 digest
+  rpc VerifyToken(VerifyTokenRequest) returns (VerifyTokenResponse);
+}
+
+message VerifyTokenRequest {
+  // Hex-encoded SHA-256 digest of the token. Never the token itself: the
+  // plaintext stops at the service that received it.
+  string hash = 1;
+}
+
+message VerifyTokenResponse {
+  // The token's ID, not its owner's. Downstream records are keyed on this.
+  string id = 1;
+  // False for a suspended or revoked token. The actor is still named so a
+  // refusing service can record who it turned away.
+  bool usable = 2;
+  repeated string permissions = 3;
+}

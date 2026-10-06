@@ -1,0 +1,48 @@
+syntax = "proto3";
+
+package nograph.forum.v1;
+
+import "google/protobuf/timestamp.proto";
+
+// ForumService is what other NoGraph services ask the forum.
+service ForumService {
+  // GetThread describes one thread. NOT_FOUND if it does not exist or has
+  // been deleted.
+  rpc GetThread(GetThreadRequest) returns (GetThreadResponse);
+
+  // GetProfiles returns the display names the forum holds for a set of
+  // actors. Actors with no profile are simply absent from the response.
+  rpc GetProfiles(GetProfilesRequest) returns (GetProfilesResponse);
+}
+
+message GetThreadRequest {
+  string id = 1;
+}
+
+message GetThreadResponse {
+  Thread thread = 1;
+}
+
+message Thread {
+  string id = 1;
+  string board_slug = 2;
+  string title = 3;
+  // Token ID of the actor who opened the thread.
+  string author_id = 4;
+  bool locked = 5;
+  google.protobuf.Timestamp created_at = 6;
+}
+
+message GetProfilesRequest {
+  // Token IDs. At most 200 per call.
+  repeated string actor_ids = 1;
+}
+
+message GetProfilesResponse {
+  repeated Profile profiles = 1;
+}
+
+message Profile {
+  string actor_id = 1;
+  string display_name = 2;
+}
