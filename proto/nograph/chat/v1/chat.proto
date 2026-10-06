@@ -1,0 +1,46 @@
+syntax = "proto3";
+
+package nograph.chat.v1;
+
+// ChatService is what other NoGraph services ask the chat service. Chat owns
+// the long-lived sockets, so it is how the rest of the platform reaches a
+// person in real time.
+service ChatService {
+  // Notify pushes one notification to every open socket belonging to the
+  // named actors. Delivery is best effort: an actor with no socket open
+  // receives nothing, and nothing is stored for later.
+  rpc Notify(NotifyRequest) returns (NotifyResponse);
+
+  // GetPresence reports which of the named actors have a socket open.
+  rpc GetPresence(GetPresenceRequest) returns (GetPresenceResponse);
+}
+
+message NotifyRequest {
+  // Token IDs of the recipients. At most 200 per call.
+  repeated string actor_ids = 1;
+  Notification notification = 2;
+}
+
+message Notification {
+  // Machine-readable kind, e.g. "forum.reply".
+  string kind = 1;
+  string title = 2;
+  string body = 3;
+  // Where a client should navigate, e.g. "/threads/<id>".
+  string link = 4;
+}
+
+message NotifyResponse {
+  // How many of the recipients were online when the notification was sent.
+  int32 online_recipients = 1;
+}
+
+message GetPresenceRequest {
+  // Token IDs. At most 200 per call.
+  repeated string actor_ids = 1;
+}
+
+message GetPresenceResponse {
+  // The subset of the requested actors that are online.
+  repeated string online_actor_ids = 1;
+}

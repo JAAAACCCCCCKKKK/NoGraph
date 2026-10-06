@@ -1,0 +1,158 @@
+# The whole NoGraph platform on one machine: Postgres, Redis, each service's
+# migrations, and the three services.
+#
+#   cp .env.example .env    # fill in POSTGRES_PASSWORD, GITHUB_CLIENT_ID, GITHUB_CLIENT_SECRET
+#   docker compose up --build
+#
+# Each service is built from its own directory with its own Dockerfile, exactly
+# as it would be from a checkout of its own repository. Nothing here is needed
+# to build a service on its own.
+#
+# Only the HTTP ports are published. The gRPC ports (9090 inside each
+# container) are reachable on the compose network alone: auth's is
+# unauthenticated, and none of them is rate limited.
+
+name: nograph
+
+services:
+  postgres:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-nograph}
+      # No default, deliberately: a fallback would ship the same guessable
+      # password to everyone who runs this unedited.
+      POSTGRES_PASSWORD: "${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env, see .env.example}"
+      POSTGRES_DB: nograph_auth
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+      # Creates the forum and chat databases alongside auth's. Runs only when
+      # the volume is first initialised.
+      - ./deploy/postgres-init.sql:/docker-entrypoint-initdb.d/10-databases.sql:ro
+    healthcheck:
+      # -U matters: pg_isready defaults to the host user, which does not
+      # exist in this image. -d nograph_chat because that database is created
+      # last, by the init script: once it accepts connections, all three do.
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-nograph} -d nograph_chat"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+
+  redis:
+    image: redis:7-alpine
+    # Everything kept here is reconstructible - rate-limit buckets, auth's
+    # token cache, presence - so persistence buys nothing.
+    command: ["redis-server", "--save", "", "--appendonly", "no"]
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  # ---- migrations: each runs to completion before its service starts -------
+
+  migrate-auth:
+    image: migrate/migrate:v4.19.0
+    volumes: ["./NoGraph_Auth/migrations:/migrations:ro"]
+    command: ["-path=/migrations", "-database=postgres://${POSTGRES_USER:-nograph}:${POSTGRES_PASSWORD}@postgres:5432/nograph_auth?sslmode=disable", "up"]
+    depends_on:
+      postgres: { condition: service_healthy }
+
+  migrate-forum:
+    image: migrate/migrate:v4.19.0
+    volumes: ["./NoGraph_Forum/migrations:/migrations:ro"]
+    command: ["-path=/migrations", "-database=postgres://${POSTGRES_USER:-nograph}:${POSTGRES_PASSWORD}@postgres:5432/nograph_forum?sslmode=disable", "up"]
+    depends_on:
+      postgres: { condition: service_healthy }
+
+  migrate-chat:
+    image: migrate/migrate:v4.19.0
+    volumes: ["./NoGraph_Chat/migrations:/migrations:ro"]
+    command: ["-path=/migrations", "-database=postgres://${POSTGRES_USER:-nograph}:${POSTGRES_PASSWORD}@postgres:5432/nograph_chat?sslmode=disable", "up"]
+    depends_on:
+      postgres: { condition: service_healthy }
+
+  # ---- services ------------------------------------------------------------
+
+  auth:
+    build:
+      context: ./NoGraph_Auth
+      args: { VERSION: "${VERSION:-dev}" }
+    ports:
+      - "${AUTH_PORT:-8080}:8080"
+    environment:
+      APP_ENV: ${APP_ENV:-development}
+      PORT: "8080"
+      GRPC_PORT: "9090"
+      DATABASE_URL: postgres://${POSTGRES_USER:-nograph}:${POSTGRES_PASSWORD}@postgres:5432/nograph_auth?sslmode=disable
+      REDIS_URL: redis://redis:6379/0
+      GITHUB_CLIENT_ID: ${GITHUB_CLIENT_ID:?set GITHUB_CLIENT_ID in .env}
+      GITHUB_CLIENT_SECRET: ${GITHUB_CLIENT_SECRET:?set GITHUB_CLIENT_SECRET in .env}
+      GOOGLE_CLIENT_ID: ${GOOGLE_CLIENT_ID:-}
+      GOOGLE_CLIENT_SECRET: ${GOOGLE_CLIENT_SECRET:-}
+      # 127.0.0.1, never localhost: the OAuth state cookie is host-scoped, and
+      # this must match the callback URL registered on the OAuth app.
+      PUBLIC_BASE_URL: ${PUBLIC_BASE_URL:-http://127.0.0.1:8080}
+      FIRST_SUPERUSER_GITHUB_EMAIL: ${FIRST_SUPERUSER_GITHUB_EMAIL:-}
+      FIRST_SUPERUSER_GOOGLE_EMAIL: ${FIRST_SUPERUSER_GOOGLE_EMAIL:-}
+      SPA_REDIRECT_URL: ${SPA_REDIRECT_URL:-}
+      CORS_ALLOWED_ORIGINS: ${CORS_ALLOWED_ORIGINS:-}
+    depends_on:
+      postgres: { condition: service_healthy }
+      redis: { condition: service_healthy }
+      migrate-auth: { condition: service_completed_successfully }
+    restart: unless-stopped
+
+  forum:
+    build:
+      context: ./NoGraph_Forum
+      args: { VERSION: "${VERSION:-dev}" }
+    ports:
+      - "${FORUM_PORT:-8081}:8080"
+    environment:
+      APP_ENV: ${APP_ENV:-development}
+      PORT: "8080"
+      GRPC_PORT: "9090"
+      DATABASE_URL: postgres://${POSTGRES_USER:-nograph}:${POSTGRES_PASSWORD}@postgres:5432/nograph_forum?sslmode=disable
+      # A Redis database of its own. Keys are namespaced per service as well;
+      # this keeps one service's FLUSHDB from being another's outage.
+      REDIS_URL: redis://redis:6379/1
+      AUTH_GRPC_ADDR: auth:9090
+      CHAT_GRPC_ADDR: chat:9090
+      INTERNAL_GRPC_SECRET: ${INTERNAL_GRPC_SECRET:?set INTERNAL_GRPC_SECRET in .env}
+      CORS_ALLOWED_ORIGINS: ${CORS_ALLOWED_ORIGINS:-}
+      WS_REVERIFY_SECONDS: ${WS_REVERIFY_SECONDS:-30}
+    depends_on:
+      postgres: { condition: service_healthy }
+      redis: { condition: service_healthy }
+      migrate-forum: { condition: service_completed_successfully }
+      # Started, not healthy: gRPC dials lazily and reconnects, so forum and
+      # chat - which call each other - can come up in either order.
+      auth: { condition: service_started }
+    restart: unless-stopped
+
+  chat:
+    build:
+      context: ./NoGraph_Chat
+      args: { VERSION: "${VERSION:-dev}" }
+    ports:
+      - "${CHAT_PORT:-8082}:8080"
+    environment:
+      APP_ENV: ${APP_ENV:-development}
+      PORT: "8080"
+      GRPC_PORT: "9090"
+      DATABASE_URL: postgres://${POSTGRES_USER:-nograph}:${POSTGRES_PASSWORD}@postgres:5432/nograph_chat?sslmode=disable
+      REDIS_URL: redis://redis:6379/2
+      AUTH_GRPC_ADDR: auth:9090
+      FORUM_GRPC_ADDR: forum:9090
+      INTERNAL_GRPC_SECRET: ${INTERNAL_GRPC_SECRET:?set INTERNAL_GRPC_SECRET in .env}
+      CORS_ALLOWED_ORIGINS: ${CORS_ALLOWED_ORIGINS:-}
+      WS_REVERIFY_SECONDS: ${WS_REVERIFY_SECONDS:-30}
+    depends_on:
+      postgres: { condition: service_healthy }
+      redis: { condition: service_healthy }
+      migrate-chat: { condition: service_completed_successfully }
+      auth: { condition: service_started }
+    restart: unless-stopped
+
+volumes:
+  postgres-data:
