@@ -1,0 +1,50 @@
+# Dependency updates. The same policy as NoGraph_Auth's, which is where the
+# reasoning for each rule is written down in full.
+#
+# Routine Go module and GitHub Actions bumps are grouped into one PR each per
+# week. Major versions are left out of the groups, so each arrives alone.
+# Nothing here merges automatically.
+
+version: 2
+
+updates:
+  - package-ecosystem: gomod
+    directory: /
+    schedule:
+      interval: weekly
+      day: monday
+      time: "05:00"
+      timezone: Europe/London
+    open-pull-requests-limit: 5
+    labels: [dependencies]
+    # Produces "chore(deps): bump ...".
+    commit-message:
+      prefix: chore
+      include: scope
+    groups:
+      # The module has no dependencies today. This is here so the first one
+      # added is tracked from the day it lands.
+      go-modules:
+        patterns: ["*"]
+        update-types: [minor, patch]
+    # go mod tidy runs as part of every gomod update; there is no option for
+    # it. The go directive is not a dependency to Dependabot and is never
+    # proposed on its own - the toolchain version stays a deliberate choice.
+
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+      day: monday
+      time: "05:00"
+      timezone: Europe/London
+    open-pull-requests-limit: 5
+    labels: [dependencies]
+    commit-message:
+      prefix: chore
+      include: scope
+    groups:
+      # Grouped. Majors arrive alone.
+      github-actions:
+        patterns: ["*"]
+        update-types: [minor, patch]
