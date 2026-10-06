@@ -14,8 +14,9 @@
 #     Security updates are a repository setting, not something this file
 #     configures, and they already ignore the schedule here.
 #
-# Auto-merge is not a Dependabot feature at all. The one rule that used it
-# lives in .github/workflows/dependabot-automerge.yml.
+# Nothing here merges automatically, and no workflow does it on Dependabot's
+# behalf. Every update is merged by a person, so that a newer version carrying
+# a vulnerability cannot arrive unread just because CI was green.
 
 version: 2
 
@@ -74,8 +75,7 @@ updates:
       prefix: chore
       include: scope
     groups:
-      # Grouped, and merged automatically once CI is green - see
-      # dependabot-automerge.yml. Majors arrive alone and are not auto-merged.
+      # Grouped. Majors arrive alone.
       github-actions:
         patterns: ["*"]
         update-types: [minor, patch]
