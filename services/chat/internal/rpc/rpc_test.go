@@ -1,0 +1,254 @@
+package rpc
+
+import (
+	"context"
+	"net"
+	"testing"
+	"time"
+
+	chatv1 "github.com/JAAAACCCCCCKKKK/nograph-chat/internal/pb/nograph/chat/v1"
+	"github.com/JAAAACCCCCCKKKK/nograph-chat/internal/presence"
+	"github.com/JAAAACCCCCCKKKK/nograph-chat/internal/realtime"
+	"github.com/alicebob/miniredis/v2"
+	"github.com/google/uuid"
+	"github.com/redis/go-redis/v9"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/credentials/insecure"
+	healthpb "google.golang.org/grpc/health/grpc_health_v1"
+	"google.golang.org/grpc/status"
+	"google.golang.org/grpc/test/bufconn"
+)
+
+// backend is the Redis-backed half of a ChatService: a hub and a presence
+// tracker over one in-memory Redis.
+func backend(t *testing.T) (*realtime.Hub, *presence.Tracker, *miniredis.Miniredis) {
+	t.Helper()
+	mr := miniredis.RunT(t)
+	rdb := redis.NewClient(&redis.Options{Addr: mr.Addr(), MaxRetries: -1})
+	t.Cleanup(func() { _ = rdb.Close() })
+	return realtime.NewHub(rdb, "test:rpc"), presence.New(rdb), mr
+}
+
+// serve runs a ChatService on an in-memory listener and returns a connection
+// presenting clientSecret, built the way a real peer builds one.
+func serve(t *testing.T, hub *realtime.Hub, tracker *presence.Tracker, serverSecret, clientSecret string) *grpc.ClientConn {
+	t.Helper()
+
+	lis := bufconn.Listen(1 << 16)
+	srv := NewChatServer(hub, tracker, serverSecret)
+	go func() { _ = srv.Serve(lis) }()
+	t.Cleanup(srv.Stop)
+
+	opts := []grpc.DialOption{
+		grpc.WithContextDialer(func(context.Context, string) (net.Conn, error) { return lis.Dial() }),
+		grpc.WithTransportCredentials(insecure.NewCredentials()),
+	}
+	if clientSecret != "" {
+		opts = append(opts, grpc.WithPerRPCCredentials(secretCredentials{secret: clientSecret}))
+	}
+	conn, err := grpc.NewClient("passthrough:///bufnet", opts...)
+	if err != nil {
+		t.Fatalf("dialling: %v", err)
+	}
+	t.Cleanup(func() { _ = conn.Close() })
+	return conn
+}
+
+func badRequest() *chatv1.GetPresenceRequest {
+	return &chatv1.GetPresenceRequest{ActorIds: []string{"not-a-uuid"}}
+}
+
+// Notify can put text on a person's screen, so the secret is the difference
+// between an internal RPC and an open one. It is checked before the handler
+// runs: a refused call is UNAUTHENTICATED, an admitted one is judged on its
+// argument.
+func TestSharedSecret(t *testing.T) {
+	cases := []struct {
+		name                       string
+		serverSecret, clientSecret string
+		want                       codes.Code
+	}{
+		{"right secret", "s3cret", "s3cret", codes.InvalidArgument},
+		{"wrong secret", "s3cret", "guess", codes.Unauthenticated},
+		{"prefix of the secret", "s3cret", "s3c", codes.Unauthenticated},
+		{"no secret presented", "s3cret", "", codes.Unauthenticated},
+		{"check disabled", "", "", codes.InvalidArgument},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			client := chatv1.NewChatServiceClient(serve(t, nil, nil, tc.serverSecret, tc.clientSecret))
+			_, err := client.GetPresence(context.Background(), badRequest())
+			if got := status.Code(err); got != tc.want {
+				t.Fatalf("code = %s, want %s", got, tc.want)
+			}
+		})
+	}
+}
+
+// A probe holds no secret, and must not need one.
+func TestHealthNeedsNoSecret(t *testing.T) {
+	client := healthpb.NewHealthClient(serve(t, nil, nil, "s3cret", ""))
+	resp, err := client.Check(context.Background(), &healthpb.HealthCheckRequest{
+		Service: chatv1.ChatService_ServiceDesc.ServiceName,
+	})
+	if err != nil {
+		t.Fatalf("Check: %v", err)
+	}
+	if resp.GetStatus() != healthpb.HealthCheckResponse_SERVING {
+		t.Errorf("status = %s, want SERVING", resp.GetStatus())
+	}
+}
+
+// Dial is how a real peer connects: over TCP, presenting the secret on every
+// call.
+func TestDialPresentsTheSecret(t *testing.T) {
+	lis, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listening: %v", err)
+	}
+	srv := NewChatServer(nil, nil, "s3cret")
+	go func() { _ = srv.Serve(lis) }()
+	t.Cleanup(srv.Stop)
+
+	call := func(secret string) codes.Code {
+		conn, err := Dial(lis.Addr().String(), secret)
+		if err != nil {
+			t.Fatalf("Dial: %v", err)
+		}
+		defer func() { _ = conn.Close() }()
+
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_, err = chatv1.NewChatServiceClient(conn).GetPresence(ctx, badRequest())
+		return status.Code(err)
+	}
+
+	if got := call("s3cret"); got != codes.InvalidArgument {
+		t.Errorf("with the secret: code = %s, want INVALID_ARGUMENT", got)
+	}
+	if got := call("wrong"); got != codes.Unauthenticated {
+		t.Errorf("with the wrong secret: code = %s, want UNAUTHENTICATED", got)
+	}
+	if got := call(""); got != codes.Unauthenticated {
+		t.Errorf("with no secret: code = %s, want UNAUTHENTICATED", got)
+	}
+}
+
+// Dialling does not connect, so a peer that is down is not a startup failure:
+// it surfaces as UNAVAILABLE on the call that needed it.
+func TestDialIsLazy(t *testing.T) {
+	conn, err := Dial("127.0.0.1:1", "s3cret")
+	if err != nil {
+		t.Fatalf("Dial to a dead address failed at dial time: %v", err)
+	}
+	defer func() { _ = conn.Close() }()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	_, err = chatv1.NewChatServiceClient(conn).GetPresence(ctx, &chatv1.GetPresenceRequest{})
+	if got := status.Code(err); got != codes.Unavailable && got != codes.DeadlineExceeded {
+		t.Errorf("a call to a dead peer: code = %s, want UNAVAILABLE", got)
+	}
+}
+
+// A handler that panics costs that one call an INTERNAL, not the process -
+// and the next call is served as if nothing happened.
+func TestPanicInAHandlerIsContained(t *testing.T) {
+	// A nil presence tracker makes the handler dereference nil once it gets
+	// past argument validation.
+	client := chatv1.NewChatServiceClient(serve(t, nil, nil, "", ""))
+	ctx := context.Background()
+
+	_, err := client.GetPresence(ctx, &chatv1.GetPresenceRequest{ActorIds: []string{uuid.NewString()}})
+	if got := status.Code(err); got != codes.Internal {
+		t.Fatalf("code = %s, want INTERNAL", got)
+	}
+	if msg := status.Convert(err).Message(); msg != "internal error" {
+		t.Errorf("message = %q; a panic must not describe itself to the caller", msg)
+	}
+
+	if _, err := client.GetPresence(ctx, badRequest()); status.Code(err) != codes.InvalidArgument {
+		t.Errorf("the server did not survive the panic: next call returned %v", err)
+	}
+}
+
+func TestGetPresence(t *testing.T) {
+	hub, tracker, _ := backend(t)
+	client := chatv1.NewChatServiceClient(serve(t, hub, tracker, "", ""))
+	ctx := context.Background()
+
+	online, offline := uuid.New(), uuid.New()
+	if _, err := tracker.Touch(ctx, online, "conn-1"); err != nil {
+		t.Fatalf("Touch: %v", err)
+	}
+
+	// Asked about the same actor twice, the answer names them once.
+	resp, err := client.GetPresence(ctx, &chatv1.GetPresenceRequest{
+		ActorIds: []string{offline.String(), online.String(), online.String()},
+	})
+	if err != nil {
+		t.Fatalf("GetPresence: %v", err)
+	}
+	if got := resp.GetOnlineActorIds(); len(got) != 1 || got[0] != online.String() {
+		t.Errorf("online = %v, want only %s", got, online)
+	}
+
+	if resp, err := client.GetPresence(ctx, &chatv1.GetPresenceRequest{}); err != nil || len(resp.GetOnlineActorIds()) != 0 {
+		t.Errorf("empty request: %v, %v; want an empty answer", resp, err)
+	}
+	if _, err := client.GetPresence(ctx, &chatv1.GetPresenceRequest{ActorIds: make([]string, maxBatch+1)}); status.Code(err) != codes.InvalidArgument {
+		t.Errorf("oversized batch: code = %s, want INVALID_ARGUMENT", status.Code(err))
+	}
+}
+
+func TestNotifyValidation(t *testing.T) {
+	hub, tracker, _ := backend(t)
+	client := chatv1.NewChatServiceClient(serve(t, hub, tracker, "", ""))
+	ctx := context.Background()
+	someone := []string{uuid.NewString()}
+	long := func(n int) string { return string(make([]byte, n)) }
+
+	for name, req := range map[string]*chatv1.NotifyRequest{
+		"no notification": {ActorIds: someone},
+		"no kind":         {ActorIds: someone, Notification: &chatv1.Notification{Title: "t"}},
+		"no title":        {ActorIds: someone, Notification: &chatv1.Notification{Kind: "k"}},
+		"kind too long":   {ActorIds: someone, Notification: &chatv1.Notification{Kind: long(65), Title: "t"}},
+		"title too long":  {ActorIds: someone, Notification: &chatv1.Notification{Kind: "k", Title: long(201)}},
+		"body too long":   {ActorIds: someone, Notification: &chatv1.Notification{Kind: "k", Title: "t", Body: long(501)}},
+		"link too long":   {ActorIds: someone, Notification: &chatv1.Notification{Kind: "k", Title: "t", Link: long(501)}},
+		"bad actor id":    {ActorIds: []string{"nope"}, Notification: &chatv1.Notification{Kind: "k", Title: "t"}},
+	} {
+		if _, err := client.Notify(ctx, req); status.Code(err) != codes.InvalidArgument {
+			t.Errorf("%s: code = %s, want INVALID_ARGUMENT", name, status.Code(err))
+		}
+	}
+
+	// Nobody to tell is a success that told nobody, not an error.
+	resp, err := client.Notify(ctx, &chatv1.NotifyRequest{Notification: &chatv1.Notification{Kind: "k", Title: "t"}})
+	if err != nil || resp.GetOnlineRecipients() != 0 {
+		t.Errorf("no recipients: %v, %v", resp, err)
+	}
+}
+
+// With Redis gone neither RPC can do its job, and both say UNAVAILABLE - a
+// caller should treat that as "try later", which is what it is.
+func TestRedisOutageIsUnavailable(t *testing.T) {
+	hub, tracker, mr := backend(t)
+	client := chatv1.NewChatServiceClient(serve(t, hub, tracker, "", ""))
+	mr.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	someone := []string{uuid.NewString()}
+
+	if _, err := client.GetPresence(ctx, &chatv1.GetPresenceRequest{ActorIds: someone}); status.Code(err) != codes.Unavailable {
+		t.Errorf("GetPresence: code = %s, want UNAVAILABLE", status.Code(err))
+	}
+	_, err := client.Notify(ctx, &chatv1.NotifyRequest{
+		ActorIds: someone, Notification: &chatv1.Notification{Kind: "k", Title: "t"},
+	})
+	if status.Code(err) != codes.Unavailable {
+		t.Errorf("Notify: code = %s, want UNAVAILABLE", status.Code(err))
+	}
+}
