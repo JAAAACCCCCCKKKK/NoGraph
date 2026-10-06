@@ -1,0 +1,113 @@
+# Dependency updates. Replaces renovate.json; each rule below says which
+# Renovate rule it carries over, and the header lists what could not be.
+#
+# Not expressible in Dependabot, and so dropped:
+#   - The dependency dashboard issue. There is no equivalent; open update PRs
+#     are the only view.
+#   - A "breaking" label on major bumps. Labels cannot vary by update type.
+#     Majors still arrive alone, one PR each, because the groups below take
+#     only minor and patch.
+#   - A "security" label and an any-time schedule for vulnerability fixes.
+#     Security updates are a repository setting, not something this file
+#     configures, and they already ignore the schedule here.
+#
+# Auto-merge is not a Dependabot feature at all. The one rule that used it
+# lives in .github/workflows/dependabot-automerge.yml.
+
+version: 2
+
+updates:
+  - package-ecosystem: gomod
+    directory: /
+    schedule:
+      # Was: "before 6am on monday", Europe/London.
+      interval: weekly
+      day: monday
+      time: "05:00"
+      timezone: Europe/London
+    open-pull-requests-limit: 5
+    labels: [dependencies]
+    # Was ":semanticCommits". Produces "chore(deps): bump ...".
+    commit-message:
+      prefix: chore
+      include: scope
+    groups:
+      # First match wins, so this has to come before the catch-all.
+      # GORM's Postgres driver and gorm itself move together; a mismatch
+      # breaks the build in confusing ways.
+      gorm:
+        patterns:
+          - gorm.io/gorm
+          - gorm.io/driver/postgres
+      # Routine bumps in one PR so CI runs once, not five times. Majors are
+      # left out on purpose: they are where behavioural changes hide, so each
+      # lands alone and is merged by hand.
+      go-modules:
+        patterns: ["*"]
+        update-types: [minor, patch]
+    # go mod tidy runs as part of every gomod update; there is no option for
+    # it. The go directive is not a dependency to Dependabot and is never
+    # proposed on its own - the toolchain version stays a deliberate choice.
+
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+      day: monday
+      time: "05:00"
+      timezone: Europe/London
+    open-pull-requests-limit: 5
+    labels: [dependencies]
+    commit-message:
+      prefix: chore
+      include: scope
+    groups:
+      # Grouped, and merged automatically once CI is green - see
+      # dependabot-automerge.yml. Majors arrive alone and are not auto-merged.
+      github-actions:
+        patterns: ["*"]
+        update-types: [minor, patch]
+
+  # Renovate's "config:recommended" also watched the images below; these two
+  # entries keep that coverage.
+  - package-ecosystem: docker
+    directory: /
+    schedule:
+      interval: weekly
+      day: monday
+      time: "05:00"
+      timezone: Europe/London
+    open-pull-requests-limit: 5
+    labels: [dependencies]
+    commit-message:
+      prefix: chore
+      include: scope
+    ignore:
+      # The build image is pinned to the Go version in go.mod, and CI derives
+      # its own from the same file. Bumping one without the other is exactly
+      # the automatic toolchain change the gomod rule above avoids. Patch
+      # releases of the image are still proposed.
+      - dependency-name: golang
+        update-types:
+          - version-update:semver-major
+          - version-update:semver-minor
+
+  - package-ecosystem: docker-compose
+    directory: /
+    schedule:
+      interval: weekly
+      day: monday
+      time: "05:00"
+      timezone: Europe/London
+    open-pull-requests-limit: 5
+    labels: [dependencies]
+    commit-message:
+      prefix: chore
+      include: scope
+    ignore:
+      # A major version of Postgres or Redis is a data migration, not a
+      # dependency bump.
+      - dependency-name: postgres
+        update-types: [version-update:semver-major]
+      - dependency-name: redis
+        update-types: [version-update:semver-major]

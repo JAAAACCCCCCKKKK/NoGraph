@@ -1,0 +1,45 @@
+name: Dependabot auto-merge
+
+# Carries over the one Renovate rule that auto-merged: minor and patch bumps
+# of GitHub Actions, once CI is green. Dependabot has no auto-merge of its
+# own, so this asks GitHub to merge the PR when its required checks pass.
+#
+# It merges nothing by itself. "--auto" only queues the merge behind the
+# branch's required status checks, so it depends on two repository settings:
+# auto-merge allowed, and a branch protection rule on master that requires the
+# CI checks. Without required checks there is nothing to wait for, and GitHub
+# refuses to enable auto-merge on the pull request.
+
+on: pull_request
+
+# This workflow, unlike ci.yml, has to write: it enables auto-merge on a pull
+# request. Scoped to exactly that.
+permissions:
+  contents: write
+  pull-requests: write
+
+jobs:
+  automerge:
+    name: Queue merge for GitHub Actions bumps
+    runs-on: ubuntu-latest
+    # The actor check is what keeps this from running, with write access, on
+    # anyone else's pull request.
+    if: github.event.pull_request.user.login == 'dependabot[bot]'
+
+    steps:
+      - name: Read what the PR updates
+        id: metadata
+        uses: dependabot/fetch-metadata@v2
+        with:
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Enable auto-merge
+        # Go modules, images and every major bump are left for a person.
+        if: >-
+          steps.metadata.outputs.package-ecosystem == 'github_actions' &&
+          (steps.metadata.outputs.update-type == 'version-update:semver-minor' ||
+           steps.metadata.outputs.update-type == 'version-update:semver-patch')
+        run: gh pr merge --auto --squash "$PR_URL"
+        env:
+          PR_URL: ${{ github.event.pull_request.html_url }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}

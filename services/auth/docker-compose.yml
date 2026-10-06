@@ -1,0 +1,112 @@
+# A complete local deployment: Postgres, Redis, the migrations, and the
+# service. Values come from .env via Compose's own variable substitution, so
+# the same file you use for `go run ./cmd/server` supplies the secrets here.
+#
+#   cp .env.example .env   # fill in GITHUB_CLIENT_ID / GITHUB_CLIENT_SECRET
+#   docker compose up --build
+#
+# DATABASE_URL and REDIS_URL are set here rather than read from .env: inside
+# the network the hosts are service names, not localhost.
+
+name: nograph-auth
+
+services:
+  postgres:
+    # 13+ is the floor (gen_random_uuid() is a builtin from there); this
+    # matches the version CI tests against.
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-nograph_auth}
+      # No default, deliberately. A literal fallback here would both ship a
+      # guessable password to anyone running this unedited and read to a
+      # secret scanner as a credential in a connection string. Compose fails
+      # with this message before starting anything if it is unset.
+      POSTGRES_PASSWORD: "${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env, see .env.example}"
+      POSTGRES_DB: ${POSTGRES_DB:-nograph_auth}
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+    healthcheck:
+      # -U matters: pg_isready defaults to the *host* user, which does not
+      # exist in this image and would report a false negative forever.
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-nograph_auth} -d ${POSTGRES_DB:-nograph_auth}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  redis:
+    # 5.0+ is the floor: the rate limiter's Lua script calls TIME before
+    # writing, which older servers reject outright.
+    image: redis:7-alpine
+    # Rate-limit buckets and auth-cache entries are both reconstructible, so
+    # persistence buys nothing and an fsync on the auth path costs latency.
+    command: ["redis-server", "--save", "", "--appendonly", "no"]
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  # Schema is owned by the versioned SQL in migrations/; the service never
+  # auto-migrates. This runs to completion before the service starts.
+  migrate:
+    image: migrate/migrate:v4.19.0
+    volumes:
+      - ./migrations:/migrations:ro
+    command:
+      - -path=/migrations
+      - -database=postgres://${POSTGRES_USER:-nograph_auth}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-nograph_auth}?sslmode=disable
+      - up
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  auth:
+    build:
+      context: .
+      args:
+        VERSION: ${VERSION:-dev}
+    ports:
+      - "${PORT:-8080}:8080"
+    environment:
+      APP_ENV: ${APP_ENV:-development}
+      # Internal gRPC surface for other NoGraph services. Deliberately not in
+      # `ports:` above: it is unauthenticated and not rate limited.
+      GRPC_PORT: "9090"
+      DATABASE_URL: postgres://${POSTGRES_USER:-nograph_auth}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-nograph_auth}?sslmode=disable
+      REDIS_URL: redis://redis:6379/0
+      # Required. Compose refuses to start with a named error rather than
+      # letting the service fail its own config validation seconds later.
+      GITHUB_CLIENT_ID: ${GITHUB_CLIENT_ID:?set GITHUB_CLIENT_ID in .env}
+      GITHUB_CLIENT_SECRET: ${GITHUB_CLIENT_SECRET:?set GITHUB_CLIENT_SECRET in .env}
+      # Optional second provider. Left blank by default rather than :?, since
+      # a GitHub-only deployment must keep starting without it; the service
+      # mounts /auth/google/* only once both are non-empty.
+      GOOGLE_CLIENT_ID: ${GOOGLE_CLIENT_ID:-}
+      GOOGLE_CLIENT_SECRET: ${GOOGLE_CLIENT_SECRET:-}
+      # 127.0.0.1, never localhost: the OAuth state cookie is host-scoped, and
+      # this must match the callback URL registered on each provider's OAuth
+      # app.
+      PUBLIC_BASE_URL: ${PUBLIC_BASE_URL:-http://127.0.0.1:8080}
+      FIRST_SUPERUSER_GITHUB_EMAIL: ${FIRST_SUPERUSER_GITHUB_EMAIL:-}
+      FIRST_SUPERUSER_GOOGLE_EMAIL: ${FIRST_SUPERUSER_GOOGLE_EMAIL:-}
+      SPA_REDIRECT_URL: ${SPA_REDIRECT_URL:-}
+      CORS_ALLOWED_ORIGINS: ${CORS_ALLOWED_ORIGINS:-}
+      RATE_LIMIT_RPS: ${RATE_LIMIT_RPS:-5}
+      RATE_LIMIT_BURST: ${RATE_LIMIT_BURST:-20}
+      # /auth/verify's own budget: service-to-service traffic, not human.
+      VERIFY_RATE_LIMIT_RPS: ${VERIFY_RATE_LIMIT_RPS:-2000}
+      VERIFY_RATE_LIMIT_BURST: ${VERIFY_RATE_LIMIT_BURST:-4000}
+      AUTH_CACHE_TTL_SECONDS: ${AUTH_CACHE_TTL_SECONDS:-60}
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
+    # The image is distroless and has no shell, so readiness is checked from
+    # outside: curl http://127.0.0.1:8080/readyz
+    restart: unless-stopped
+
+volumes:
+  postgres-data:
