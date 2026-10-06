@@ -1,0 +1,168 @@
+package main
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"log"
+	"net"
+	"net/http"
+	"os"
+	"os/signal"
+	"syscall"
+	"time"
+
+	"github.com/JAAAACCCCCCKKKK/nograph-forum/internal/api"
+	"github.com/JAAAACCCCCCKKKK/nograph-forum/internal/authn"
+	"github.com/JAAAACCCCCCKKKK/nograph-forum/internal/config"
+	"github.com/JAAAACCCCCCKKKK/nograph-forum/internal/db"
+	authv1 "github.com/JAAAACCCCCCKKKK/nograph-forum/internal/pb/nograph/auth/v1"
+	chatv1 "github.com/JAAAACCCCCCKKKK/nograph-forum/internal/pb/nograph/chat/v1"
+	"github.com/JAAAACCCCCCKKKK/nograph-forum/internal/realtime"
+	"github.com/JAAAACCCCCCKKKK/nograph-forum/internal/rpc"
+	"github.com/redis/go-redis/v9"
+)
+
+// eventsChannel is the Redis pub/sub channel this service's replicas fan
+// socket events out through. Distinct from the chat service's, so the two can
+// share one Redis.
+const eventsChannel = "nograph:forum:events"
+
+func main() {
+	if err := run(context.Background()); err != nil {
+		log.Fatalf("fatal: %v", err)
+	}
+}
+
+// run is the whole process: it returns when parent is cancelled, when a
+// shutdown signal arrives, or when a server fails. Taking the context is what
+// lets a test start the service and stop it again without sending a signal.
+func run(parent context.Context) error {
+	cfg, err := config.Load()
+	if err != nil {
+		return err
+	}
+
+	ctx, stop := signal.NotifyContext(parent, os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	gormDB, err := db.New(ctx, cfg.DatabaseURL)
+	if err != nil {
+		return err
+	}
+	defer func() {
+		if err := db.Close(gormDB); err != nil {
+			log.Printf("closing database: %v", err)
+		}
+	}()
+	log.Println("connected to database")
+
+	opts, err := redis.ParseURL(cfg.RedisURL)
+	if err != nil {
+		return fmt.Errorf("parsing REDIS_URL: %w", err)
+	}
+	redisClient := redis.NewClient(opts)
+	if err := redisClient.Ping(ctx).Err(); err != nil {
+		return fmt.Errorf("connecting to redis: %w", err)
+	}
+	defer func() {
+		if err := redisClient.Close(); err != nil {
+			log.Printf("closing redis client: %v", err)
+		}
+	}()
+	log.Println("connected to redis")
+
+	hub := realtime.NewHub(redisClient, eventsChannel)
+	if err := hub.Start(ctx); err != nil {
+		return err
+	}
+
+	// Peers. Dialling is lazy, so neither needs to be up yet: a peer that is
+	// down shows as UNAVAILABLE on the call that needed it.
+	authConn, err := rpc.Dial(cfg.AuthGRPCAddr, "")
+	if err != nil {
+		return fmt.Errorf("dialling auth at %s: %w", cfg.AuthGRPCAddr, err)
+	}
+	defer func() { _ = authConn.Close() }()
+	verifier := authn.New(authv1.NewAuthServiceClient(authConn), authn.Config{
+		Timeout:    cfg.VerifyTimeout,
+		RetryCount: cfg.VerifyRetries,
+	})
+
+	var chat chatv1.ChatServiceClient
+	if cfg.ChatGRPCAddr != "" {
+		chatConn, err := rpc.Dial(cfg.ChatGRPCAddr, cfg.InternalGRPCSecret)
+		if err != nil {
+			return fmt.Errorf("dialling chat at %s: %w", cfg.ChatGRPCAddr, err)
+		}
+		defer func() { _ = chatConn.Close() }()
+		chat = chatv1.NewChatServiceClient(chatConn)
+	} else {
+		log.Println("CHAT_GRPC_ADDR is not set: reply notifications and presence are disabled")
+	}
+
+	handler := api.NewRouter(&api.Server{
+		DB: gormDB, Cfg: cfg, Redis: redisClient, Hub: hub, Verifier: verifier, Chat: chat,
+	})
+
+	httpServer := &http.Server{
+		Addr:              ":" + cfg.Port,
+		Handler:           handler,
+		ReadHeaderTimeout: 10 * time.Second,
+	}
+
+	// Bound before either server starts, so a port already in use fails
+	// startup instead of leaving the process half serving.
+	grpcListener, err := net.Listen("tcp", ":"+cfg.GRPCPort)
+	if err != nil {
+		return fmt.Errorf("listening for grpc on :%s: %w", cfg.GRPCPort, err)
+	}
+	if cfg.InternalGRPCSecret == "" {
+		log.Println("INTERNAL_GRPC_SECRET is not set: the gRPC surface accepts any caller that can reach it")
+	}
+	grpcServer := rpc.NewForumServer(gormDB, cfg.InternalGRPCSecret)
+
+	serverErr := make(chan error, 2)
+	go func() {
+		log.Printf("grpc listening on :%s", cfg.GRPCPort)
+		if err := grpcServer.Serve(grpcListener); err != nil {
+			serverErr <- fmt.Errorf("grpc server: %w", err)
+		}
+	}()
+	go func() {
+		log.Printf("listening on :%s (env=%s)", cfg.Port, cfg.AppEnv)
+		if err := httpServer.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			serverErr <- err
+		}
+	}()
+
+	select {
+	case err := <-serverErr:
+		grpcServer.Stop()
+		return err
+	case <-ctx.Done():
+		log.Println("shutdown signal received")
+	}
+
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	// Shutdown drains ordinary requests but does not touch hijacked
+	// connections, so open sockets are not waited for: they end when the
+	// process does, and clients reconnect to another replica.
+	err = httpServer.Shutdown(shutdownCtx)
+
+	// GracefulStop waits for in-flight calls with no deadline of its own, so
+	// it is raced against the same budget and cut short if it overruns.
+	drained := make(chan struct{})
+	go func() {
+		grpcServer.GracefulStop()
+		close(drained)
+	}()
+	select {
+	case <-drained:
+	case <-shutdownCtx.Done():
+		grpcServer.Stop()
+	}
+	return err
+}
