@@ -1,0 +1,59 @@
+name: Documentation problem
+description: docs/API.md, the README, or a code comment is wrong, unclear, or out of date
+title: "docs: "
+labels: ["documentation"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        `docs/API.md` is the contract for this service's HTTP surface — a
+        running instance serves the exact same file at `/docs`. When it
+        disagrees with the code, that is a real defect, and it is often the
+        *code* that turns out to be wrong.
+
+  - type: input
+    id: where
+    attributes:
+      label: Where
+      description: File and section, or the URL you were reading.
+      placeholder: docs/API.md → POST /auth/verify
+    validations:
+      required: true
+
+  - type: dropdown
+    id: kind
+    attributes:
+      label: What kind of problem
+      options:
+        - It contradicts what the service actually does
+        - It is ambiguous — I could read it two ways
+        - It is missing something I needed
+        - It is stale — describes something that changed
+        - Broken link or anchor
+        - Typo or wording
+    validations:
+      required: true
+
+  - type: textarea
+    id: says
+    attributes:
+      label: What it says
+      description: Quote the passage.
+    validations:
+      required: true
+
+  - type: textarea
+    id: actual
+    attributes:
+      label: What is actually true
+      description: If you found this by hitting the endpoint, the request and response settle it. Redact credentials to their prefix.
+    validations:
+      required: true
+
+  - type: textarea
+    id: suggestion
+    attributes:
+      label: Suggested wording
+      description: Optional, and very welcome. A pull request is welcome too — see docs/CONTRIBUTING.md.
+    validations:
+      required: false

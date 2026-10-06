@@ -1,0 +1,17 @@
+# Blank issues are disabled: every report here benefits from the structure the
+# forms impose, and the security link below is the one thing a blank issue
+# reliably gets wrong.
+blank_issues_enabled: false
+
+contact_links:
+  - name: Report a security vulnerability
+    url: https://github.com/JAAAACCCCCCKKKK/nograph-auth/security/advisories/new
+    about: Never report a vulnerability in a public issue. This opens a private advisory instead - see docs/SECURITY.md.
+
+  - name: Read the API reference
+    url: https://github.com/JAAAACCCCCCKKKK/nograph-auth/blob/master/docs/API.md
+    about: Every endpoint, request body, response shape and status code, with the reasoning attached. A running instance serves the same document at /docs.
+
+  - name: Ask an integration question
+    url: https://github.com/JAAAACCCCCCKKKK/nograph-auth/discussions
+    about: "\"How do I…\" for wiring this into your own service. Discussions suit that better than the issue tracker."

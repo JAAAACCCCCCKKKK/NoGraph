@@ -1,0 +1,32 @@
+# Keep the build context small and free of anything secret.
+#
+# Note what is *not* here: docs/API.md is embedded into the binary by
+# docs/embed.go, so excluding markdown would break the build rather than
+# shrink it.
+
+.git
+.github
+.idea
+.vscode
+.claude
+
+# Secrets. .env.example is deliberately still included as documentation.
+.env
+.env.local
+*.env
+
+# Build and test output
+bin/
+build/
+dist/
+tmp/
+*.exe
+*.test
+*.out
+coverage.*
+*.log
+
+# Container tooling: the build never needs to see itself.
+Dockerfile
+.dockerignore
+docker-compose.yml

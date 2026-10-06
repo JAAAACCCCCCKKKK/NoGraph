@@ -1,0 +1,14 @@
+-- Suspension: the reversible half of moderation.
+--
+-- revoked_at is deliberately one-way (see 000004), which leaves a moderator
+-- with nothing between "ignore it" and "ban this credential forever". This
+-- column is that middle step, and it is narrower than revocation: a suspended
+-- token still authenticates and its owner can still read, list and delete
+-- their own tokens. What it loses is every route behind authz.RequireUsable.
+--
+-- So this is not a ban - deleting the row frees the quota slot and lifts the
+-- hold. Revocation remains the durable one, and revoking sets this column too,
+-- so a revoked token is never merely un-usable. Unsuspending refuses to touch
+-- a revoked row, which is what keeps it from becoming a back door around the
+-- permanent ban.
+ALTER TABLE api_tokens ADD COLUMN IF NOT EXISTS suspended BOOLEAN NOT NULL DEFAULT FALSE;
