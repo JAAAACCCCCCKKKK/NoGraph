@@ -1,6 +1,6 @@
 # Build stage. Pinned to the same major the toolchain in go.mod expects; CI
 # derives its Go version from that file, so the two move together.
-FROM golang:1.25-alpine AS build
+FROM golang:1.26-alpine AS build
 
 WORKDIR /src
 
