@@ -96,7 +96,7 @@ jobs:
       TEST_REDIS_URL: redis://127.0.0.1:6379/15
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - uses: actions/setup-go@v5
         with:
@@ -204,7 +204,7 @@ jobs:
         service: [auth, forum, chat]
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - uses: docker/setup-buildx-action@v3
 
@@ -255,7 +255,7 @@ jobs:
     env:
       GOTOOLCHAIN: local
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - uses: actions/setup-go@v5
         with:
@@ -320,7 +320,7 @@ jobs:
     name: authclient - lint
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       # Lint on the Go version the module actually declares, not `stable`.
       # golangci-lint ships prebuilt binaries compiled against the Go release
@@ -351,7 +351,7 @@ jobs:
       run:
         working-directory: authclient
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: actions/setup-go@v5
         with:
           go-version: stable
@@ -382,7 +382,7 @@ jobs:
     name: Secret scan
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           # The scan walks the pushed commits, not just the tip.
           fetch-depth: 0
