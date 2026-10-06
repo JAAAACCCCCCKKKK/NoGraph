@@ -1,0 +1,28 @@
+# Keep the build context small and free of anything secret.
+
+.git
+.github
+.idea
+.vscode
+.claude
+
+# Secrets. .env.example is deliberately still included as documentation.
+.env
+.env.local
+*.env
+
+# Build and test output
+bin/
+build/
+dist/
+tmp/
+*.exe
+*.test
+*.out
+coverage.*
+*.log
+
+# Container tooling: the build never needs to see itself.
+Dockerfile
+.dockerignore
+docker-compose.yml
