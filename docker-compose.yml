@@ -51,21 +51,21 @@ services:
   # ---- migrations: each runs to completion before its service starts -------
 
   migrate-auth:
-    image: migrate/migrate:v4.19.0
+    image: migrate/migrate:v4.20.1
     volumes: ["./services/auth/migrations:/migrations:ro"]
     command: ["-path=/migrations", "-database=postgres://${POSTGRES_USER:-nograph}:${POSTGRES_PASSWORD}@postgres:5432/nograph_auth?sslmode=disable", "up"]
     depends_on:
       postgres: { condition: service_healthy }
 
   migrate-forum:
-    image: migrate/migrate:v4.19.0
+    image: migrate/migrate:v4.20.1
     volumes: ["./services/forum/migrations:/migrations:ro"]
     command: ["-path=/migrations", "-database=postgres://${POSTGRES_USER:-nograph}:${POSTGRES_PASSWORD}@postgres:5432/nograph_forum?sslmode=disable", "up"]
     depends_on:
       postgres: { condition: service_healthy }
 
   migrate-chat:
-    image: migrate/migrate:v4.19.0
+    image: migrate/migrate:v4.20.1
     volumes: ["./services/chat/migrations:/migrations:ro"]
     command: ["-path=/migrations", "-database=postgres://${POSTGRES_USER:-nograph}:${POSTGRES_PASSWORD}@postgres:5432/nograph_chat?sslmode=disable", "up"]
     depends_on:
