@@ -12,8 +12,6 @@ Three services, each with its own database, talking to each other over gRPC.
 would rather not speak gRPC. Forum and chat do not use it.
 
 Each service's README is its API reference.
-[`IMPLEMENTATION_PLAN.md`](IMPLEMENTATION_PLAN.md) records how the platform is
-put together and why.
 
 ## Layout
 
