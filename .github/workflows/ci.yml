@@ -98,7 +98,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - uses: actions/setup-go@v5
+      - uses: actions/setup-go@v7
         with:
           # Single source of truth: the toolchain follows the module's go.mod.
           go-version-file: services/${{ matrix.service }}/go.mod
@@ -257,7 +257,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - uses: actions/setup-go@v5
+      - uses: actions/setup-go@v7
         with:
           go-version: ${{ matrix.go }}
           check-latest: true
@@ -331,7 +331,7 @@ jobs:
       # supported version is what the module promises anyway. When go.mod moves
       # forward, bump the golangci-lint version below to a release built with
       # that Go or newer.
-      - uses: actions/setup-go@v5
+      - uses: actions/setup-go@v7
         with:
           go-version-file: authclient/go.mod
           check-latest: true
@@ -352,7 +352,7 @@ jobs:
         working-directory: authclient
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
+      - uses: actions/setup-go@v7
         with:
           go-version: stable
           check-latest: true
