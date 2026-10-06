@@ -1,0 +1,14 @@
+// One workspace over the four modules, so an editor and the go command see
+// the whole repository at once. The modules do not import one another: each
+// keeps its own go.mod and go.sum, and is built, tested and containerised
+// from its own directory. CI and the Dockerfiles do not use this file
+// (GOWORK=off, and a build context that does not contain it), so what ships is
+// resolved from the module's own go.mod alone.
+go 1.26.0
+
+use (
+	./authclient
+	./services/auth
+	./services/chat
+	./services/forum
+)

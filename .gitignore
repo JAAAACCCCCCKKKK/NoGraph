@@ -13,10 +13,6 @@
 coverage.txt
 coverage.html
 
-# Go workspace file
-go.work
-go.work.sum
-
 # Dependency directories (remove the comment below to include it)
 # vendor/
 
@@ -48,6 +44,13 @@ Thumbs.db
 # Log files
 *.log
 
+# CI scratch output, when the workflow's commands are run locally
+govulncheck.json
+
 # Delve debugger
 __debug_bin
 debug
+
+# Local notes and assistant state
+/TODO.md
+.claude/

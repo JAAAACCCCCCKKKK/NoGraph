@@ -5,7 +5,7 @@ names over REST, live updates over WebSocket, and a small gRPC surface for the
 other services.
 
 It holds no credentials. Callers present the `ngp_…` token the
-[auth service](../NoGraph_Auth) issued; this service hashes it and asks auth,
+[auth service](../auth) issued; this service hashes it and asks auth,
 over gRPC, who it belongs to.
 
 - [Concepts](#concepts)
@@ -259,9 +259,10 @@ go test ./... -covermode=atomic -coverpkg=./... -coverprofile=coverage.out
 go run github.com/vladopajic/go-test-coverage/v2@v2.20.0 --config=.testcoverage.yml
 ```
 
-CI (`.github/workflows/ci.yml`) checks formatting and `go mod tidy`, runs the
-suite with `-race` against Postgres 17, fails if any test was skipped, enforces
-the coverage floor, and builds and smoke-tests the container image.
+CI (`.github/workflows/ci.yml` at the repository root) checks formatting and
+`go mod tidy`, runs the suite with `-race` against Postgres 17, fails if any
+test was skipped, enforces the coverage floor, and builds and smoke-tests the
+container image.
 
-After editing a `.proto`, regenerate the stubs from the workspace root with
+After editing a `.proto`, regenerate the stubs from the repository root with
 `proto/generate.ps1`.

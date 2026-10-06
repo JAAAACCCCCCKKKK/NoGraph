@@ -3,6 +3,12 @@
 Forum and chat microservices (REST + WebSocket), and gRPC between all three
 services.
 
+> This plan was written when each service was a repository of its own, and is
+> kept as it was. The repositories have since been merged into this one:
+> `NoGraph_Auth`, `NoGraph_Forum` and `NoGraph_Chat` are now `services/auth`,
+> `services/forum` and `services/chat`, and `NoGraph_AuthClient` is
+> `authclient`. The [README](README.md#layout) describes the layout as it is.
+
 ## 1. Starting point
 
 | Directory | State |

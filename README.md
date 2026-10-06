@@ -4,16 +4,42 @@ Three services, each with its own database, talking to each other over gRPC.
 
 | Service | Directory | HTTP | What it does |
 | --- | --- | --- | --- |
-| Auth | [`NoGraph_Auth`](NoGraph_Auth) | 8080 | Issues API tokens and says who holds them. |
-| Forum | [`NoGraph_Forum`](NoGraph_Forum) | 8081 | Boards, threads, posts, display names. REST + WebSocket. |
-| Chat | [`NoGraph_Chat`](NoGraph_Chat) | 8082 | Rooms, direct messages, presence. REST + WebSocket. |
+| Auth | [`services/auth`](services/auth) | 8080 | Issues API tokens and says who holds them. |
+| Forum | [`services/forum`](services/forum) | 8081 | Boards, threads, posts, display names. REST + WebSocket. |
+| Chat | [`services/chat`](services/chat) | 8082 | Rooms, direct messages, presence. REST + WebSocket. |
 
-[`NoGraph_AuthClient`](NoGraph_AuthClient) is the HTTP verify middleware for
-services that would rather not speak gRPC. Forum and chat do not use it.
+[`authclient`](authclient) is the HTTP verify middleware for services that
+would rather not speak gRPC. Forum and chat do not use it.
 
 Each service's README is its API reference.
 [`IMPLEMENTATION_PLAN.md`](IMPLEMENTATION_PLAN.md) records how the platform is
 put together and why.
+
+## Layout
+
+One repository, four Go modules. The modules do not import one another: each
+has its own `go.mod`, and is built, tested and containerised from its own
+directory. What the repository holds once, for all of them, is everything
+around the code.
+
+```
+.
+├── services/
+│   ├── auth/             module nograph-auth
+│   ├── forum/            module nograph-forum
+│   └── chat/             module nograph-chat
+├── authclient/           module github.com/JAAAACCCCCCKKKK/NoGraph/authclient
+├── proto/                every gRPC contract, and the script that generates from them
+├── deploy/               what the compose file mounts
+├── docker-compose.yml    the whole platform on one machine
+├── go.work               the four modules as one workspace, for editors
+└── .github/              one CI workflow, one Dependabot policy, the templates
+```
+
+`go.work` is there so an editor and `go` commands run from the root see all
+four modules. It also makes the go command pick one version of each dependency
+across them, which is not what a Dockerfile building a single service gets, so
+CI sets `GOWORK=off`. Do the same when a result has to match what ships.
 
 ## How the services talk
 
@@ -77,7 +103,7 @@ Creating a forum board needs the `forum.moderate` permission. The simplest way
 to get a token that has it is to set `FIRST_SUPERUSER_GITHUB_EMAIL` to your
 GitHub address before your account is first created, then request the token
 with `?permissions=forum.moderate,chat.moderate`. See
-[Granting a moderator](NoGraph_Auth/README.md#granting-a-moderator) for an
+[Granting a moderator](services/auth/README.md#granting-a-moderator) for an
 account that already exists.
 
 Only the HTTP ports are published. The gRPC ports stay on the compose network:
@@ -87,7 +113,7 @@ auth's is unauthenticated, and none of them is rate limited.
 
 The contracts live in [`proto/`](proto) and nowhere else. Each service keeps a
 generated copy of the ones it serves or calls under `internal/pb/`, committed,
-so that it builds from a checkout of its own repository alone.
+so that it builds from its own directory alone.
 
 ```powershell
 go install github.com/bufbuild/buf/cmd/buf@latest
@@ -97,15 +123,16 @@ go install google.golang.org/grpc/cmd/protoc-gen-go-grpc@latest
 proto/generate.ps1
 ```
 
-Edit the `.proto`, run the script, and commit the regenerated files in every
-service it touched. Adding a field is safe; renumbering or removing one is not
+Edit the `.proto`, run the script, and commit the regenerated files together
+with it. Adding a field is safe; renumbering or removing one is not
 — the services deploy independently and will briefly disagree.
 
 ## Testing
 
-Each service is tested on its own, from its own directory:
+Each module is tested on its own, from its own directory:
 
 ```sh
+cd services/forum
 go test ./...                                    # database tests skip
 TEST_DATABASE_URL=postgres://…/nograph_forum_test?sslmode=disable go test -race ./...
 ```
@@ -117,8 +144,8 @@ test also needs `TEST_REDIS_URL`.
 ### Coverage policy
 
 All four modules hold the same floor: **80% statement coverage**, enforced in
-each module's CI by [go-test-coverage](https://github.com/vladopajic/go-test-coverage)
-from a `.testcoverage.yml` at the module root. The only exclusions are
+CI by [go-test-coverage](https://github.com/vladopajic/go-test-coverage)
+from a `.testcoverage.yml` at each module's root. The only exclusions are
 generated gRPC stubs (`internal/pb`) and test-support packages.
 
 ```sh
@@ -128,11 +155,12 @@ go run github.com/vladopajic/go-test-coverage/v2@v2.20.0 --config=.testcoverage.
 
 | Module | Coverage |
 | --- | --- |
-| `NoGraph_Auth` | 85.6% |
-| `NoGraph_AuthClient` | 93.8% |
-| `NoGraph_Forum` | 91.9% |
-| `NoGraph_Chat` | 93.0% |
+| `services/auth` | 85.6% |
+| `authclient` | 93.8% |
+| `services/forum` | 91.9% |
+| `services/chat` | 93.0% |
 
-Each module has its own `.github/workflows/ci.yml`. Auth's, forum's and chat's
-run against a real Postgres, fail if any test was skipped, and build the
-container image.
+One workflow, [`.github/workflows/ci.yml`](.github/workflows/ci.yml), covers
+all four. The services run as a matrix against a real Postgres, fail if any
+test was skipped, and build the container image. `authclient` is additionally
+tested on the oldest Go it supports, linted, and scanned with `govulncheck`.

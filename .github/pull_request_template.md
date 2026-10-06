@@ -3,7 +3,7 @@ Thanks for the patch. Delete any section that genuinely does not apply -
 an honest short PR beats a padded one.
 
 Security fix? Do not open a PR first: a patch is a public disclosure of the
-flaw it fixes. Start at https://github.com/JAAAACCCCCCKKKK/nograph-auth/security/advisories/new
+flaw it fixes. Start at https://github.com/JAAAACCCCCCKKKK/NoGraph/security/advisories/new
 -->
 
 ## What this changes

@@ -72,5 +72,5 @@ TLS terminator — belongs to whoever runs that instance.
 
 ## Supported versions
 
-This project has not cut a tagged release yet. Fixes land on `master`; if you
-run it, track `master` and rebuild.
+This project has not cut a tagged release yet. Fixes land on `main`; if you
+run it, track `main` and rebuild.
