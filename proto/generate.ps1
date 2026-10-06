@@ -7,7 +7,7 @@
 #   go install google.golang.org/grpc/cmd/protoc-gen-go-grpc@latest
 #
 # Each service gets only the contracts it serves or calls, written into its own
-# internal/pb so that it keeps building from a plain checkout of its own repo.
+# internal/pb so that it keeps building from its own directory alone.
 
 $ErrorActionPreference = 'Stop'
 Set-Location $PSScriptRoot

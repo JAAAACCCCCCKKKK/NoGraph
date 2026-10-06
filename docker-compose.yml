@@ -4,9 +4,9 @@
 #   cp .env.example .env    # fill in POSTGRES_PASSWORD, GITHUB_CLIENT_ID, GITHUB_CLIENT_SECRET
 #   docker compose up --build
 #
-# Each service is built from its own directory with its own Dockerfile, exactly
-# as it would be from a checkout of its own repository. Nothing here is needed
-# to build a service on its own.
+# Each service is built from its own directory with its own Dockerfile: the
+# build context is services/<name> and nothing outside it. Nothing here is
+# needed to build a service on its own.
 #
 # Only the HTTP ports are published. The gRPC ports (9090 inside each
 # container) are reachable on the compose network alone: auth's is
@@ -52,21 +52,21 @@ services:
 
   migrate-auth:
     image: migrate/migrate:v4.19.0
-    volumes: ["./NoGraph_Auth/migrations:/migrations:ro"]
+    volumes: ["./services/auth/migrations:/migrations:ro"]
     command: ["-path=/migrations", "-database=postgres://${POSTGRES_USER:-nograph}:${POSTGRES_PASSWORD}@postgres:5432/nograph_auth?sslmode=disable", "up"]
     depends_on:
       postgres: { condition: service_healthy }
 
   migrate-forum:
     image: migrate/migrate:v4.19.0
-    volumes: ["./NoGraph_Forum/migrations:/migrations:ro"]
+    volumes: ["./services/forum/migrations:/migrations:ro"]
     command: ["-path=/migrations", "-database=postgres://${POSTGRES_USER:-nograph}:${POSTGRES_PASSWORD}@postgres:5432/nograph_forum?sslmode=disable", "up"]
     depends_on:
       postgres: { condition: service_healthy }
 
   migrate-chat:
     image: migrate/migrate:v4.19.0
-    volumes: ["./NoGraph_Chat/migrations:/migrations:ro"]
+    volumes: ["./services/chat/migrations:/migrations:ro"]
     command: ["-path=/migrations", "-database=postgres://${POSTGRES_USER:-nograph}:${POSTGRES_PASSWORD}@postgres:5432/nograph_chat?sslmode=disable", "up"]
     depends_on:
       postgres: { condition: service_healthy }
@@ -75,7 +75,7 @@ services:
 
   auth:
     build:
-      context: ./NoGraph_Auth
+      context: ./services/auth
       args: { VERSION: "${VERSION:-dev}" }
     ports:
       - "${AUTH_PORT:-8080}:8080"
@@ -104,7 +104,7 @@ services:
 
   forum:
     build:
-      context: ./NoGraph_Forum
+      context: ./services/forum
       args: { VERSION: "${VERSION:-dev}" }
     ports:
       - "${FORUM_PORT:-8081}:8080"
@@ -132,7 +132,7 @@ services:
 
   chat:
     build:
-      context: ./NoGraph_Chat
+      context: ./services/chat
       args: { VERSION: "${VERSION:-dev}" }
     ports:
       - "${CHAT_PORT:-8082}:8080"

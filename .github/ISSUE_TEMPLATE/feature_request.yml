@@ -14,7 +14,7 @@ body:
         Worth knowing: several obvious-looking features are absent **on
         purpose**, not by oversight. There is no `POST /auth/tokens`, no login,
         no logout, no session, and no token expiry. The reasoning for each is in
-        [docs/API.md](https://github.com/JAAAACCCCCCKKKK/nograph-auth/blob/master/docs/API.md).
+        [docs/API.md](https://github.com/JAAAACCCCCCKKKK/NoGraph/blob/main/services/auth/docs/API.md).
         If your proposal is one of those, say why the trade-off should change —
         that is a fair argument to make, and a much stronger issue.
 

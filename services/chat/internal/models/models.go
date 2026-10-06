@@ -10,7 +10,7 @@ import (
 
 // PermModerate is the one permission this service checks. It is granted by
 // the auth service and arrives with every verified token; see
-// docs/API.md in NoGraph_Auth.
+// docs/API.md in services/auth.
 const PermModerate = "chat.moderate"
 
 // Room kinds.

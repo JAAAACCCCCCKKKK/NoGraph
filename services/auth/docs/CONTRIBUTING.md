@@ -163,7 +163,7 @@ and explain the replacement. The rule is the default, not a wall.
 
 ## Opening a pull request
 
-- Branch from `master`. Keep one concern per PR — a rename and a behaviour
+- Branch from `main`. Keep one concern per PR — a rename and a behaviour
   change in the same diff are hard to review and harder to revert.
 - Run `gofmt -l .`, `go vet ./...` and the tests before pushing.
 - Follow the existing commit style: [Conventional

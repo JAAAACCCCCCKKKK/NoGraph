@@ -1,0 +1,396 @@
+name: CI
+
+# One workflow for every module in the repository. Each module is still
+# checked on its own, from its own directory, exactly as it is built: the
+# three services through a matrix, and authclient - a library with a
+# different support promise - through jobs of its own.
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  schedule:
+    # Weekly re-scan: a vulnerability with no patch at PR time is reported as a
+    # warning, and turns into a hard failure here once a fix ships.
+    - cron: '0 6 * * 1'
+  workflow_dispatch:
+
+# Least privilege: nothing here writes to the repo.
+permissions:
+  contents: read
+
+# A new push to the same branch supersedes the previous run.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  # go.work is a convenience for editors. With it on, the go command resolves
+  # one dependency graph across all four modules, which is not what a
+  # Dockerfile building from a single service's directory gets. Off, each job
+  # sees only its module's own go.mod - the versions that actually ship.
+  GOWORK: "off"
+
+jobs:
+  # ---- services ------------------------------------------------------------
+
+  test:
+    name: ${{ matrix.service }} - build, vet and test
+    runs-on: ubuntu-latest
+
+    strategy:
+      # One service's failure says nothing about the others.
+      fail-fast: false
+      matrix:
+        include:
+          - service: auth
+            # -race because three tests assert concurrency guarantees.
+            test_flags: ""
+          - service: forum
+            # -race because the socket hub, the reply counter and the
+            # membership paths all assert concurrency guarantees.
+            test_flags: "-count=1 -shuffle=on"
+          - service: chat
+            # -race because the socket hub, presence and the membership paths
+            # all assert concurrency guarantees.
+            test_flags: "-count=1 -shuffle=on"
+
+    defaults:
+      run:
+        working-directory: services/${{ matrix.service }}
+
+    services:
+      # The database-backed tests are the ones covering authorization, the
+      # concurrency guarantees and every REST route, so CI runs a real
+      # Postgres rather than letting them skip.
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_HOST_AUTH_METHOD: trust
+          POSTGRES_DB: nograph_${{ matrix.service }}_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+
+      # Auth's tests that start the whole service need a real Redis: startup
+      # checks the server version, which the in-memory stand-in the other
+      # packages use does not report. Forum and chat do not read
+      # TEST_REDIS_URL; a service container cannot be made conditional on the
+      # matrix, and an idle Redis costs them nothing.
+      redis:
+        image: redis:7
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+
+    env:
+      TEST_DATABASE_URL: postgres://postgres:postgres@127.0.0.1:5432/nograph_${{ matrix.service }}_test?sslmode=disable
+      TEST_REDIS_URL: redis://127.0.0.1:6379/15
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          # Single source of truth: the toolchain follows the module's go.mod.
+          go-version-file: services/${{ matrix.service }}/go.mod
+          cache: true
+          cache-dependency-path: services/${{ matrix.service }}/go.sum
+
+      - name: Check formatting
+        run: |
+          unformatted=$(gofmt -l .)
+          if [ -n "$unformatted" ]; then
+            echo "These files are not gofmt'd:"
+            echo "$unformatted"
+            exit 1
+          fi
+
+      - name: Check go.mod is tidy
+        run: |
+          go mod tidy
+          if ! git diff --exit-code -- go.mod go.sum; then
+            echo "::error::go.mod or go.sum is not tidy; run 'go mod tidy'"
+            exit 1
+          fi
+
+      - name: Build
+        run: go build ./...
+
+      - name: Vet
+        run: go vet ./...
+
+      - name: Test
+        # -coverpkg=./... so cross-package coverage counts: the handler tests
+        # exercise packages that per-package coverage would miss.
+        # Packages may run in parallel: internal/testdb serialises the ones
+        # that share the database with an advisory lock.
+        # Output goes to a log so the skip check below can read it without
+        # paying for a second full run.
+        run: |
+          if ! go test ./... \
+            -race \
+            ${{ matrix.test_flags }} \
+            -covermode=atomic \
+            -coverpkg=./... \
+            -coverprofile=coverage.out \
+            -v > test.log 2>&1; then
+            # Drop the request logger's lines; they bury the actual failure.
+            grep -vE '^[0-9]{4}/[0-9]{2}/[0-9]{2}' test.log | tail -n 150
+            exit 1
+          fi
+          grep -E '^(ok|FAIL)' test.log || true
+
+      - name: Fail if any test was skipped
+        # A skipped database test looks identical to a passing one, which would
+        # quietly hide the coverage this workflow exists to enforce.
+        run: |
+          if grep -qE '^\s*--- SKIP' test.log; then
+            echo "Tests were skipped; TEST_DATABASE_URL or TEST_REDIS_URL may not be reaching the suite:"
+            grep -E '^\s*--- SKIP' test.log
+            exit 1
+          fi
+          echo "No tests skipped."
+
+      - name: Enforce coverage floor
+        # 80% of statements, as configured in the module's .testcoverage.yml,
+        # which also lists what is excluded (generated code and test helpers)
+        # and why. The same floor applies to every NoGraph module.
+        # An action step does not honour working-directory, hence the paths;
+        # source-dir is what lets the exclusions match module-relative paths.
+        uses: vladopajic/go-test-coverage@v2
+        with:
+          config: services/${{ matrix.service }}/.testcoverage.yml
+          profile: services/${{ matrix.service }}/coverage.out
+          source-dir: services/${{ matrix.service }}
+
+      - name: Coverage summary
+        if: always()
+        run: |
+          echo '### Coverage: ${{ matrix.service }}' >> "$GITHUB_STEP_SUMMARY"
+          echo '' >> "$GITHUB_STEP_SUMMARY"
+          echo '```' >> "$GITHUB_STEP_SUMMARY"
+          go tool cover -func=coverage.out | tail -n 1 >> "$GITHUB_STEP_SUMMARY"
+          echo '```' >> "$GITHUB_STEP_SUMMARY"
+          go tool cover -func=coverage.out | tail -n 1
+
+      - name: Upload coverage
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: coverage-${{ matrix.service }}
+          path: services/${{ matrix.service }}/coverage.out
+          retention-days: 14
+          if-no-files-found: warn
+
+  image:
+    name: ${{ matrix.service }} - build the container image
+    runs-on: ubuntu-latest
+    # The Dockerfile compiles the same code the test job does, so building it
+    # on a broken tree wastes a runner and reports a failure nobody caused.
+    needs: test
+
+    strategy:
+      fail-fast: false
+      matrix:
+        service: [auth, forum, chat]
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: docker/setup-buildx-action@v3
+
+      # Build only. Publishing needs a registry and credentials, which is a
+      # deployment decision rather than something CI should assume; this job
+      # exists to fail when the Dockerfile stops working, which is otherwise
+      # only discovered at deploy time.
+      - name: Build image
+        uses: docker/build-push-action@v6
+        with:
+          # The service's own directory, and nothing outside it.
+          context: services/${{ matrix.service }}
+          push: false
+          load: true
+          tags: nograph-${{ matrix.service }}:${{ github.sha }}
+          build-args: |
+            VERSION=${{ github.sha }}
+          # Scoped, or the three images would evict each other's layers.
+          cache-from: type=gha,scope=${{ matrix.service }}
+          cache-to: type=gha,mode=max,scope=${{ matrix.service }}
+
+      - name: Smoke test the image
+        # The binary must at least start and validate its configuration. With
+        # no configuration at all it must name the missing variable rather
+        # than panicking - so the assertion is on the message, not on the
+        # exit code.
+        run: |
+          output=$(docker run --rm nograph-${{ matrix.service }}:${{ github.sha }} 2>&1 || true)
+          echo "$output"
+          if ! grep -q "missing required environment variable" <<<"$output"; then
+            echo "::error::image did not report its missing configuration cleanly"
+            exit 1
+          fi
+
+  # ---- authclient ----------------------------------------------------------
+
+  authclient:
+    name: authclient - build & test (go ${{ matrix.go }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        # Oldest supported version (go.mod) and current stable.
+        go: ['1.22', 'stable']
+    defaults:
+      run:
+        working-directory: authclient
+    env:
+      GOTOOLCHAIN: local
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: ${{ matrix.go }}
+          check-latest: true
+          # No go.sum to key a cache on: the module has no dependencies.
+          cache: false
+
+      - name: Verify formatting
+        run: |
+          unformatted="$(gofmt -l .)"
+          if [ -n "$unformatted" ]; then
+            echo "::error::gofmt found unformatted files:"
+            echo "$unformatted"
+            gofmt -d .
+            exit 1
+          fi
+
+      - name: Verify go.mod is tidy
+        run: |
+          cp go.mod go.mod.bak
+          if [ -f go.sum ]; then cp go.sum go.sum.bak; fi
+          go mod tidy
+          if ! diff -q go.mod go.mod.bak >/dev/null; then
+            echo "::error::go.mod is not tidy; run 'go mod tidy'"
+            diff -u go.mod.bak go.mod || true
+            exit 1
+          fi
+          rm -f go.mod.bak go.sum.bak
+
+      - name: Build
+        run: go build ./...
+
+      - name: Vet
+        run: go vet ./...
+
+      # authclient is concurrency-sensitive (retries, per-attempt contexts,
+      # request-scoped values), so the race detector is non-negotiable.
+      - name: Test (race, coverage)
+        run: go test ./... -race -count=1 -shuffle=on -timeout 120s -covermode=atomic -coverprofile=coverage.out
+
+      # 80% of statements, as configured in .testcoverage.yml. The same floor,
+      # enforced by the same tool, applies to every NoGraph module. The action
+      # ships its own binary, so it is unaffected by GOTOOLCHAIN=local and by
+      # which leg of the matrix it runs on.
+      - name: Enforce coverage floor
+        uses: vladopajic/go-test-coverage@v2
+        with:
+          config: authclient/.testcoverage.yml
+          profile: authclient/coverage.out
+          source-dir: authclient
+
+      - name: Upload coverage
+        if: always() && matrix.go == 'stable'
+        uses: actions/upload-artifact@v4
+        with:
+          name: coverage-authclient
+          path: authclient/coverage.out
+          if-no-files-found: warn
+
+  authclient-lint:
+    name: authclient - lint
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      # Lint on the Go version the module actually declares, not `stable`.
+      # golangci-lint ships prebuilt binaries compiled against the Go release
+      # current at the time of *its* release, and its type-checker cannot read
+      # export data emitted by a newer toolchain ("export data version N is
+      # greater than maximum supported version M"). Pinning to go.mod keeps the
+      # analyzer and the toolchain compatible, and linting against the oldest
+      # supported version is what the module promises anyway. When go.mod moves
+      # forward, bump the golangci-lint version below to a release built with
+      # that Go or newer.
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: authclient/go.mod
+          check-latest: true
+          cache: false
+
+      - uses: golangci/golangci-lint-action@v6
+        with:
+          version: v1.62
+          # Picks up authclient/.golangci.yml.
+          working-directory: authclient
+          args: --timeout=5m
+
+  authclient-vuln:
+    name: authclient - vulnerability scan
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: authclient
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: stable
+          check-latest: true
+          cache: false
+
+      # Blocks only on vulnerabilities the author can actually clear (a fixed
+      # version exists). One with no patch yet is reported as a warning rather
+      # than wedging every unrelated pull request; the weekly scheduled run
+      # promotes it to a failure as soon as a fix is published.
+      - name: govulncheck
+        run: |
+          go install golang.org/x/vuln/cmd/govulncheck@v1.7.0
+          govulncheck -format json ./... > govulncheck.json
+          python3 ../.github/scripts/govulncheck_gate.py < govulncheck.json
+
+      - name: Upload scan report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: govulncheck-report
+          path: authclient/govulncheck.json
+          if-no-files-found: warn
+
+  # ---- repository ----------------------------------------------------------
+
+  secrets:
+    name: Secret scan
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          # The scan walks the pushed commits, not just the tip.
+          fetch-depth: 0
+
+      - name: GG Security Check
+        uses: GitGuardian/ggshield-action@v1
+        env:
+          GITHUB_PUSH_BEFORE_SHA: ${{ github.event.before }}
+          GITHUB_PUSH_BASE_SHA: ${{ github.event.base }}
+          GITHUB_DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          GITGUARDIAN_API_KEY: ${{ secrets.GITGUARDIAN_API_KEY }}

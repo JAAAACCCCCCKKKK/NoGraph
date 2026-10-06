@@ -1,5 +1,8 @@
-# Dependency updates. Replaces renovate.json; each rule below says which
-# Renovate rule it carries over, and the header lists what could not be.
+# Dependency updates for every module in the repository. One policy, written
+# down once; each entry lists the directories it applies to.
+#
+# Replaces renovate.json; each rule below says which Renovate rule it carries
+# over, and the header lists what could not be.
 #
 # Not expressible in Dependabot, and so dropped:
 #   - The dependency dashboard issue. There is no equivalent; open update PRs
@@ -18,7 +21,14 @@ version: 2
 
 updates:
   - package-ecosystem: gomod
-    directory: /
+    # Each directory is a module with its own go.mod. A group spans all of
+    # them, so a dependency the services share is bumped everywhere in one PR
+    # rather than drifting apart.
+    directories:
+      - /services/auth
+      - /services/forum
+      - /services/chat
+      - /authclient
     schedule:
       # Was: "before 6am on monday", Europe/London.
       interval: weekly
@@ -41,7 +51,9 @@ updates:
           - gorm.io/driver/postgres
       # Routine bumps in one PR so CI runs once, not five times. Majors are
       # left out on purpose: they are where behavioural changes hide, so each
-      # lands alone and is merged by hand.
+      # lands alone and is merged by hand. authclient has no dependencies
+      # today; it is listed so the first one added is tracked from the day it
+      # lands.
       go-modules:
         patterns: ["*"]
         update-types: [minor, patch]
@@ -71,7 +83,11 @@ updates:
   # Renovate's "config:recommended" also watched the images below; these two
   # entries keep that coverage.
   - package-ecosystem: docker
-    directory: /
+    # One Dockerfile per service.
+    directories:
+      - /services/auth
+      - /services/forum
+      - /services/chat
     schedule:
       interval: weekly
       day: monday
@@ -93,7 +109,10 @@ updates:
           - version-update:semver-minor
 
   - package-ecosystem: docker-compose
-    directory: /
+    # The platform's compose file at the root, and auth's standalone one.
+    directories:
+      - /
+      - /services/auth
     schedule:
       interval: weekly
       day: monday

@@ -1,6 +1,6 @@
-# NoGraph_AuthClient
+# authclient
 
-[![CI](https://github.com/JAAAACCCCCCKKKK/NoGraph_AuthClient/actions/workflows/ci.yml/badge.svg)](https://github.com/JAAAACCCCCCKKKK/NoGraph_AuthClient/actions/workflows/ci.yml)
+[![CI](https://github.com/JAAAACCCCCCKKKK/NoGraph/actions/workflows/ci.yml/badge.svg)](https://github.com/JAAAACCCCCCKKKK/NoGraph/actions/workflows/ci.yml)
 
 Shared `authclient` authentication middleware for NoGraph business services
 (forum, chat, and anything added later). It standardizes:
@@ -25,7 +25,16 @@ everywhere else.
 
 ## Quick Start
 
+The module lives in the `authclient/` directory of the NoGraph repository and
+has no dependencies of its own:
+
+```sh
+go get github.com/JAAAACCCCCCKKKK/NoGraph/authclient
+```
+
 ```go
+import "github.com/JAAAACCCCCCKKKK/NoGraph/authclient"
+
 mw, err := authclient.VerifyMiddleware(authclient.Config{
     VerifyURL:    "http://auth-service.internal/auth/verify",
     Timeout:      500 * time.Millisecond,
@@ -173,4 +182,5 @@ this code* and have a published fix, since those are the ones an author can
 clear by bumping the toolchain or a dependency. A reachable vulnerability with
 no patch available yet is reported as a warning instead of wedging unrelated
 pull requests; a weekly scheduled run re-scans and promotes it to a failure as
-soon as a fix ships. The rule lives in `.github/scripts/govulncheck_gate.py`.
+soon as a fix ships. The rule lives in `.github/scripts/govulncheck_gate.py`
+at the repository root.

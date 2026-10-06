@@ -6,7 +6,7 @@ name: Dependabot auto-merge
 #
 # It merges nothing by itself. "--auto" only queues the merge behind the
 # branch's required status checks, so it depends on two repository settings:
-# auto-merge allowed, and a branch protection rule on master that requires the
+# auto-merge allowed, and a branch protection rule on main that requires the
 # CI checks. Without required checks there is nothing to wait for, and GitHub
 # refuses to enable auto-merge on the pull request.
 

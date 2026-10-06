@@ -6,3 +6,8 @@
 *.yml text eol=lf
 *.yaml text eol=lf
 *.md text eol=lf
+*.work text eol=lf
+*.proto text eol=lf
+*.sql text eol=lf
+*.py text eol=lf
+Dockerfile text eol=lf
