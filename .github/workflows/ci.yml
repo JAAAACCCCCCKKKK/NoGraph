@@ -213,7 +213,7 @@ jobs:
       # exists to fail when the Dockerfile stops working, which is otherwise
       # only discovered at deploy time.
       - name: Build image
-        uses: docker/build-push-action@v6
+        uses: docker/build-push-action@v7
         with:
           # The service's own directory, and nothing outside it.
           context: services/${{ matrix.service }}
