@@ -1,0 +1,142 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  schedule:
+    # Weekly re-scan: a vulnerability with no patch at PR time is reported as a
+    # warning, and turns into a hard failure here once a fix ships.
+    - cron: '0 6 * * 1'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  GOTOOLCHAIN: local
+
+jobs:
+  build:
+    name: Build & test (go ${{ matrix.go }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        # Oldest supported version (go.mod) and current stable.
+        go: ['1.22', 'stable']
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: ${{ matrix.go }}
+          check-latest: true
+
+      - name: Verify formatting
+        run: |
+          unformatted="$(gofmt -l .)"
+          if [ -n "$unformatted" ]; then
+            echo "::error::gofmt found unformatted files:"
+            echo "$unformatted"
+            gofmt -d .
+            exit 1
+          fi
+
+      - name: Verify go.mod is tidy
+        run: |
+          cp go.mod go.mod.bak
+          if [ -f go.sum ]; then cp go.sum go.sum.bak; fi
+          go mod tidy
+          if ! diff -q go.mod go.mod.bak >/dev/null; then
+            echo "::error::go.mod is not tidy; run 'go mod tidy'"
+            diff -u go.mod.bak go.mod || true
+            exit 1
+          fi
+          rm -f go.mod.bak go.sum.bak
+
+      - name: Build
+        run: go build ./...
+
+      - name: Vet
+        run: go vet ./...
+
+      # authclient is concurrency-sensitive (retries, per-attempt contexts,
+      # request-scoped values), so the race detector is non-negotiable.
+      - name: Test (race, coverage)
+        run: go test ./... -race -count=1 -shuffle=on -timeout 120s -covermode=atomic -coverprofile=coverage.out
+
+      # 80% of statements, as configured in .testcoverage.yml. The same floor,
+      # enforced by the same tool, applies to every NoGraph module. The action
+      # ships its own binary, so it is unaffected by GOTOOLCHAIN=local and by
+      # which leg of the matrix it runs on.
+      - name: Enforce coverage floor
+        uses: vladopajic/go-test-coverage@v2
+        with:
+          config: ./.testcoverage.yml
+
+      - name: Upload coverage
+        if: always() && matrix.go == 'stable'
+        uses: actions/upload-artifact@v4
+        with:
+          name: coverage
+          path: coverage.out
+          if-no-files-found: warn
+
+  lint:
+    name: Lint
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      # Lint on the Go version the module actually declares, not `stable`.
+      # golangci-lint ships prebuilt binaries compiled against the Go release
+      # current at the time of *its* release, and its type-checker cannot read
+      # export data emitted by a newer toolchain ("export data version N is
+      # greater than maximum supported version M"). Pinning to go.mod keeps the
+      # analyzer and the toolchain compatible, and linting against the oldest
+      # supported version is what the module promises anyway. When go.mod moves
+      # forward, bump the golangci-lint version below to a release built with
+      # that Go or newer.
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          check-latest: true
+
+      - uses: golangci/golangci-lint-action@v6
+        with:
+          version: v1.62
+          args: --timeout=5m
+
+  vuln:
+    name: Vulnerability scan
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: stable
+          check-latest: true
+
+      # Blocks only on vulnerabilities the author can actually clear (a fixed
+      # version exists). One with no patch yet is reported as a warning rather
+      # than wedging every unrelated pull request; the weekly scheduled run
+      # promotes it to a failure as soon as a fix is published.
+      - name: govulncheck
+        run: |
+          go install golang.org/x/vuln/cmd/govulncheck@v1.7.0
+          govulncheck -format json ./... > govulncheck.json
+          python3 .github/scripts/govulncheck_gate.py < govulncheck.json
+
+      - name: Upload scan report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: govulncheck-report
+          path: govulncheck.json
+          if-no-files-found: warn

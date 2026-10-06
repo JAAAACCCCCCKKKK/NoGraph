@@ -1,0 +1,13 @@
+# Coverage policy, enforced by go-test-coverage in CI and runnable locally:
+#
+#   go test ./... -covermode=atomic -coverprofile=coverage.out
+#   go run github.com/vladopajic/go-test-coverage/v2@v2.20.0 --config=.testcoverage.yml
+#
+# The same 80% floor applies to every NoGraph module. This one has no
+# generated code and no test-support packages, so nothing is excluded.
+
+profile: coverage.out
+
+threshold:
+  # Of every statement in the module.
+  total: 80
