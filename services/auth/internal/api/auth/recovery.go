@@ -8,6 +8,7 @@ import (
 	"strings"
 
 	"github.com/JAAAACCCCCCKKKK/nograph-auth/internal/api/httpx"
+	"github.com/JAAAACCCCCCKKKK/nograph-auth/internal/events"
 	"github.com/JAAAACCCCCCKKKK/nograph-auth/internal/models"
 	srvauth "github.com/JAAAACCCCCCKKKK/nograph-auth/internal/srv/auth"
 	"github.com/go-chi/chi/v5"
@@ -243,6 +244,11 @@ func (h *Handler) handleRecoveryDeleteToken(w http.ResponseWriter, r *http.Reque
 			// what keeps a wrong token id from costing the caller a code.
 			return errRecoveryTargetNotFound
 		}
+		// In this transaction, like the code being spent: the deletion and
+		// its announcement happen together or not at all.
+		if err := h.Events.Record(tx, events.TokenDeleted, tokenID); err != nil {
+			return err
+		}
 
 		remaining = len(kept)
 		return tx.Model(&locked).
@@ -266,6 +272,7 @@ func (h *Handler) handleRecoveryDeleteToken(w http.ResponseWriter, r *http.Reque
 	// for a delete that then rolled back would be a lie in the other
 	// direction.
 	h.AuthCache.Delete(r.Context(), deleted.TokenHash)
+	h.Events.Wake()
 
 	httpx.WriteJSON(w, http.StatusOK, map[string]any{
 		"message":             "Token deleted. A quota slot is now free; request a new token from the provider.",

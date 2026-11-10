@@ -11,7 +11,9 @@ import (
 	"github.com/JAAAACCCCCCKKKK/nograph-auth/internal/api/authz"
 	"github.com/JAAAACCCCCCKKKK/nograph-auth/internal/api/httpx"
 	"github.com/JAAAACCCCCCKKKK/nograph-auth/internal/api/ratelimit"
+	"github.com/JAAAACCCCCCKKKK/nograph-auth/internal/events"
 	"github.com/JAAAACCCCCCKKKK/nograph-auth/internal/models"
+	eventsv1 "github.com/JAAAACCCCCCKKKK/nograph-auth/internal/pb/nograph/events/v1"
 	"github.com/go-chi/chi/v5"
 	"github.com/google/uuid"
 	"gorm.io/gorm"
@@ -211,16 +213,18 @@ func (h *Handler) handleDeleteToken(w http.ResponseWriter, r *http.Request) {
 	// Returning captures the deleted row's token_hash in this same query, so
 	// invalidating its cache entry (see below) costs no extra round trip.
 	var deleted models.APIToken
-	res := h.DB.WithContext(r.Context()).
-		Clauses(clause.Returning{}).
-		Where("id = ? AND user_id = ? AND revoked_at IS NULL", tokenID, user.ID).
-		Delete(&deleted)
-	if res.Error != nil {
-		log.Printf("tokens: deleting: %v", res.Error)
+	changed, err := h.changeToken(r.Context(), events.TokenDeleted, tokenID, func(tx *gorm.DB) *gorm.DB {
+		return tx.
+			Clauses(clause.Returning{}).
+			Where("id = ? AND user_id = ? AND revoked_at IS NULL", tokenID, user.ID).
+			Delete(&deleted)
+	})
+	if err != nil {
+		log.Printf("tokens: deleting: %v", err)
 		httpx.WriteError(w, http.StatusInternalServerError, "could not delete token")
 		return
 	}
-	if res.RowsAffected != 1 {
+	if !changed {
 		httpx.WriteError(w, http.StatusNotFound, "token not found")
 		return
 	}
@@ -230,8 +234,41 @@ func (h *Handler) handleDeleteToken(w http.ResponseWriter, r *http.Request) {
 	// the row is gone, not merely dead, and /auth/verify answers those two
 	// with different status codes - see authcache.Delete.
 	h.AuthCache.Delete(r.Context(), deleted.TokenHash)
+	h.Events.Wake()
 
 	httpx.WriteJSON(w, http.StatusOK, map[string]string{"message": "Token deleted"})
+}
+
+// changeToken applies a change that takes a token away - a suspension, a
+// revocation or a deletion - and records the event announcing it, as one
+// transaction. It reports whether the change matched a token.
+//
+// One transaction is the point. The event is how forum and chat learn to drop
+// the token's open sockets at once (see internal/events), and it has to exist
+// exactly when the change does: committed separately, a failure between the
+// two would leave either a dead token nobody was told about or an
+// announcement of something that never happened. When nothing matched,
+// nothing is recorded.
+//
+// Callers still update the auth cache themselves, after this returns: the
+// cache must only ever follow a commit, and each kind of change writes it
+// differently.
+func (h *Handler) changeToken(
+	ctx context.Context, kind eventsv1.TokenEventType, tokenID uuid.UUID, change func(tx *gorm.DB) *gorm.DB,
+) (bool, error) {
+	changed := false
+	err := h.DB.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		res := change(tx)
+		if res.Error != nil {
+			return res.Error
+		}
+		if res.RowsAffected != 1 {
+			return nil
+		}
+		changed = true
+		return h.Events.Record(tx, kind, tokenID)
+	})
+	return changed && err == nil, err
 }
 
 // handleRevokeToken revokes any user's token. Requires tokens.revoke.
@@ -281,25 +318,27 @@ func (h *Handler) handleRevokeToken(w http.ResponseWriter, r *http.Request) {
 	// Returning captures the revoked row's token_hash in this same query, so
 	// invalidating its cache entry (see below) costs no extra round trip.
 	var revoked models.APIToken
-	res := h.DB.WithContext(r.Context()).
-		Clauses(clause.Returning{}).
-		Model(&revoked).
-		Where("id = ? AND revoked_at IS NULL", tokenID).
-		UpdateColumns(map[string]any{
-			// Both columns in one statement. Chaining two UpdateColumn calls
-			// would issue two UPDATEs, and the second would match nothing -
-			// its WHERE still demands revoked_at IS NULL, which the first has
-			// just falsified - leaving RowsAffected at 0 and reporting a
-			// successful revocation as a 404.
-			"revoked_at": time.Now().UTC(),
-			"suspended":  true,
-		})
-	if res.Error != nil {
-		log.Printf("tokens: revoking: %v", res.Error)
+	changed, err := h.changeToken(r.Context(), events.TokenRevoked, tokenID, func(tx *gorm.DB) *gorm.DB {
+		return tx.
+			Clauses(clause.Returning{}).
+			Model(&revoked).
+			Where("id = ? AND revoked_at IS NULL", tokenID).
+			UpdateColumns(map[string]any{
+				// Both columns in one statement. Chaining two UpdateColumn
+				// calls would issue two UPDATEs, and the second would match
+				// nothing - its WHERE still demands revoked_at IS NULL, which
+				// the first has just falsified - leaving RowsAffected at 0
+				// and reporting a successful revocation as a 404.
+				"revoked_at": time.Now().UTC(),
+				"suspended":  true,
+			})
+	})
+	if err != nil {
+		log.Printf("tokens: revoking: %v", err)
 		httpx.WriteError(w, http.StatusInternalServerError, "could not revoke token")
 		return
 	}
-	if res.RowsAffected != 1 {
+	if !changed {
 		httpx.WriteError(w, http.StatusNotFound, "token not found or already revoked")
 		return
 	}
@@ -309,6 +348,7 @@ func (h *Handler) handleRevokeToken(w http.ResponseWriter, r *http.Request) {
 	// authenticating on its very next use instead of surviving until the
 	// cache's TTL lapses - see authcache.Invalidate.
 	h.AuthCache.Invalidate(r.Context(), revoked.TokenHash)
+	h.Events.Wake()
 
 	// The only record of who moderated what. Worth having when a ban is
 	// questioned later, and it names the acting token as well as the account,
@@ -356,17 +396,19 @@ func (h *Handler) handleSuspendToken(w http.ResponseWriter, r *http.Request) {
 	}
 
 	var suspended models.APIToken
-	res := h.DB.WithContext(r.Context()).
-		Clauses(clause.Returning{}).
-		Model(&suspended).
-		Where("id = ? AND suspended = FALSE AND revoked_at IS NULL", tokenID).
-		UpdateColumn("suspended", true)
-	if res.Error != nil {
-		log.Printf("tokens: suspending: %v", res.Error)
+	changed, err := h.changeToken(r.Context(), events.TokenSuspended, tokenID, func(tx *gorm.DB) *gorm.DB {
+		return tx.
+			Clauses(clause.Returning{}).
+			Model(&suspended).
+			Where("id = ? AND suspended = FALSE AND revoked_at IS NULL", tokenID).
+			UpdateColumn("suspended", true)
+	})
+	if err != nil {
+		log.Printf("tokens: suspending: %v", err)
 		httpx.WriteError(w, http.StatusInternalServerError, "could not suspend token")
 		return
 	}
-	if res.RowsAffected != 1 {
+	if !changed {
 		httpx.WriteError(w, http.StatusNotFound, "token not found, already suspended, or revoked")
 		return
 	}
@@ -375,6 +417,7 @@ func (h *Handler) handleSuspendToken(w http.ResponseWriter, r *http.Request) {
 	// lose its powers, so this flips the cached entry's usable flag rather
 	// than its valid flag - see authcache.Suspend.
 	h.AuthCache.Suspend(r.Context(), suspended.TokenHash)
+	h.Events.Wake()
 
 	log.Printf("tokens: token %s suspended by user %s using token %s",
 		tokenID, actor.User.ID, actor.Token.ID)

@@ -16,6 +16,7 @@ import (
 	"github.com/JAAAACCCCCCKKKK/nograph-forum/internal/authn"
 	"github.com/JAAAACCCCCCKKKK/nograph-forum/internal/config"
 	"github.com/JAAAACCCCCCKKKK/nograph-forum/internal/db"
+	"github.com/JAAAACCCCCCKKKK/nograph-forum/internal/events"
 	authv1 "github.com/JAAAACCCCCCKKKK/nograph-forum/internal/pb/nograph/auth/v1"
 	chatv1 "github.com/JAAAACCCCCCKKKK/nograph-forum/internal/pb/nograph/chat/v1"
 	"github.com/JAAAACCCCCCKKKK/nograph-forum/internal/realtime"
@@ -104,6 +105,19 @@ func run(parent context.Context) error {
 	handler := api.NewRouter(&api.Server{
 		DB: gormDB, Cfg: cfg, Redis: redisClient, Hub: hub, Verifier: verifier, Chat: chat,
 	})
+
+	// Token events are optional: they only shorten how long a token that has
+	// been taken away keeps its sockets. The listener reconnects on its own,
+	// so the broker need not be up yet, and it stops with ctx.
+	if cfg.AMQPURL != "" {
+		listener, err := events.NewListener(cfg.AMQPURL, events.DropSockets(hub))
+		if err != nil {
+			return err
+		}
+		go listener.Run(ctx)
+	} else {
+		log.Println("AMQP_URL is not set: a revoked token keeps its sockets until their next re-verify")
+	}
 
 	httpServer := &http.Server{
 		Addr:              ":" + cfg.Port,

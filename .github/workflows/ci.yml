@@ -91,9 +91,25 @@ jobs:
           --health-timeout 5s
           --health-retries 5
 
+      # The token-event tests publish to and consume from a real broker:
+      # confirms, exclusive queues and reconnection are the broker's
+      # behaviour, and a stand-in would only test the stand-in.
+      rabbitmq:
+        image: rabbitmq:4
+        ports:
+          - 5672:5672
+        options: >-
+          --health-cmd "rabbitmq-diagnostics -q ping"
+          --health-interval 10s
+          --health-timeout 10s
+          --health-retries 12
+
     env:
       TEST_DATABASE_URL: postgres://postgres:postgres@127.0.0.1:5432/nograph_${{ matrix.service }}_test?sslmode=disable
       TEST_REDIS_URL: redis://127.0.0.1:6379/15
+      # guest/guest is the account the image creates when none is configured,
+      # and the image lets it log in from any host.
+      TEST_AMQP_URL: amqp://guest:guest@127.0.0.1:5672/
 
     steps:
       - uses: actions/checkout@v4
@@ -154,7 +170,7 @@ jobs:
         # quietly hide the coverage this workflow exists to enforce.
         run: |
           if grep -qE '^\s*--- SKIP' test.log; then
-            echo "Tests were skipped; TEST_DATABASE_URL or TEST_REDIS_URL may not be reaching the suite:"
+            echo "Tests were skipped; TEST_DATABASE_URL, TEST_REDIS_URL or TEST_AMQP_URL may not be reaching the suite:"
             grep -E '^\s*--- SKIP' test.log
             exit 1
           fi

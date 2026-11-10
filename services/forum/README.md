@@ -181,8 +181,17 @@ after a reconnect, re-fetch over REST rather than assuming nothing was missed.
 | `1013` | Auth has been unreachable; try again later. |
 | `1008` | The client is not reading fast enough. |
 
-An open socket's token is re-verified every `WS_REVERIFY_SECONDS`, so a token
-revoked mid-session loses its connection within that interval.
+A token that is suspended, revoked or deleted mid-session loses its sockets
+in two ways. With `AMQP_URL` set, the service listens for the token events
+auth publishes through RabbitMQ and closes the token's sockets at once, with
+`4403` for a suspension or revocation and `4401` for a deletion. And every
+open socket's token is re-verified every `WS_REVERIFY_SECONDS` regardless, so
+the connection is gone within that interval even if no event arrives - the
+broker is down, or was never configured.
+
+An event only ever closes sockets. It is not trusted as a statement about the
+token: the next connection is verified against auth like any other, so an
+event that arrives late or twice costs a reconnect and nothing else.
 
 ## gRPC
 
@@ -214,7 +223,8 @@ The whole platform, from the workspace root:
 docker compose up --build
 ```
 
-This service alone needs Postgres, Redis and a reachable auth service:
+This service alone needs Postgres, Redis and a reachable auth service, and
+optionally the RabbitMQ broker auth publishes token events to:
 
 ```sh
 cp .env.example .env
@@ -226,6 +236,8 @@ Configuration is documented in [`.env.example`](.env.example).
 
 Replicas are stateless: rate-limit budgets and socket fan-out both go through
 Redis, so an event published by one replica reaches sockets held by another.
+Each replica also listens for token events on a RabbitMQ queue of its own, so
+whichever replica holds a revoked token's sockets hears about it.
 
 ## Development
 
@@ -236,6 +248,14 @@ TEST_DATABASE_URL=postgres://…/nograph_forum_test?sslmode=disable go test -rac
 
 Database-backed tests run the real migrations against a real Postgres. The
 database name must contain `test`, because the schema is dropped and rebuilt.
+
+The token-event tests in `internal/events` need a real RabbitMQ and skip
+without one:
+
+```sh
+docker run -d -p 5672:5672 rabbitmq:4
+TEST_AMQP_URL=amqp://guest:guest@127.0.0.1:5672/ go test -race ./internal/events
+```
 Packages take turns on it through an advisory lock, so plain `go test ./...`
 is safe without `-p 1`.
 

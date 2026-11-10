@@ -1,0 +1,50 @@
+syntax = "proto3";
+
+package nograph.events.v1;
+
+import "google/protobuf/timestamp.proto";
+
+// Events are what a service announces to whoever is listening, through
+// RabbitMQ, rather than asks of one peer over gRPC. The contract is the
+// message body; the exchange and routing key that carry it are documented on
+// each message, because a subscriber binds on those.
+//
+// Delivery is at least once. A publisher writes the event to its database in
+// the same transaction as the change it describes and relays it from there, so
+// a broker outage delays an event rather than losing it - and a relay that
+// crashes between the publish and its bookkeeping sends it again. Subscribers
+// must therefore tolerate a repeat, and an event that arrives late.
+
+// TokenEvent says a token stopped being usable, in one of three ways.
+//
+// Published by auth to the topic exchange "nograph.auth", with the routing
+// key named on each TokenEventType value.
+//
+// It is a prompt, not a source of truth. Auth's answer to VerifyToken is still
+// what decides whether a token is good; this exists so that a service holding
+// something long-lived on a token's behalf - an open socket - can let go of it
+// at once instead of on its next periodic check.
+message TokenEvent {
+  // Unique to this event, and the same on every redelivery of it.
+  string event_id = 1;
+  TokenEventType type = 2;
+  // The token the event is about: the actor ID every forum and chat record is
+  // keyed on. Never the token itself, nor its hash.
+  string token_id = 3;
+  // When auth committed the change.
+  google.protobuf.Timestamp occurred_at = 4;
+}
+
+enum TokenEventType {
+  TOKEN_EVENT_TYPE_UNSPECIFIED = 0;
+  // Routing key "token.suspended". The token still authenticates but may not
+  // act; reversible. Nothing is published when a suspension is lifted, since
+  // there is nothing for a subscriber to let go of.
+  TOKEN_EVENT_TYPE_SUSPENDED = 1;
+  // Routing key "token.revoked". The token is dead for good, and its row
+  // remains.
+  TOKEN_EVENT_TYPE_REVOKED = 2;
+  // Routing key "token.deleted". The token's owner removed it; no row remains
+  // and VerifyToken answers NOT_FOUND.
+  TOKEN_EVENT_TYPE_DELETED = 3;
+}

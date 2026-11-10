@@ -1,7 +1,7 @@
-# The whole NoGraph platform on one machine: Postgres, Redis, each service's
-# migrations, and the three services.
+# The whole NoGraph platform on one machine: Postgres, Redis, RabbitMQ, each
+# service's migrations, and the three services.
 #
-#   cp .env.example .env    # fill in POSTGRES_PASSWORD, GITHUB_CLIENT_ID, GITHUB_CLIENT_SECRET
+#   cp .env.example .env    # fill in the required values at the top
 #   docker compose up --build
 #
 # Each service is built from its own directory with its own Dockerfile: the
@@ -48,6 +48,26 @@ services:
       timeout: 5s
       retries: 10
 
+  rabbitmq:
+    # Carries auth's token events to forum and chat, so a suspended, revoked
+    # or deleted token loses its open sockets at once. Not published: like the
+    # gRPC ports it is for the compose network alone.
+    image: rabbitmq:4-alpine
+    environment:
+      RABBITMQ_DEFAULT_USER: ${RABBITMQ_USER:-nograph}
+      # No default, for the same reason Postgres has none. It goes into a URL
+      # below, so keep it to letters and digits.
+      RABBITMQ_DEFAULT_PASS: "${RABBITMQ_PASSWORD:?set RABBITMQ_PASSWORD in .env, see .env.example}"
+    # No volume, deliberately. Nothing durable lives in the broker: an event
+    # waits in auth's database until the broker has confirmed it, and each
+    # forum and chat replica listens on a queue that exists only while it is
+    # connected.
+    healthcheck:
+      test: ["CMD", "rabbitmq-diagnostics", "-q", "ping"]
+      interval: 10s
+      timeout: 10s
+      retries: 12
+
   # ---- migrations: each runs to completion before its service starts -------
 
   migrate-auth:
@@ -85,6 +105,7 @@ services:
       GRPC_PORT: "9090"
       DATABASE_URL: postgres://${POSTGRES_USER:-nograph}:${POSTGRES_PASSWORD}@postgres:5432/nograph_auth?sslmode=disable
       REDIS_URL: redis://redis:6379/0
+      AMQP_URL: amqp://${RABBITMQ_USER:-nograph}:${RABBITMQ_PASSWORD}@rabbitmq:5672/
       GITHUB_CLIENT_ID: ${GITHUB_CLIENT_ID:?set GITHUB_CLIENT_ID in .env}
       GITHUB_CLIENT_SECRET: ${GITHUB_CLIENT_SECRET:?set GITHUB_CLIENT_SECRET in .env}
       GOOGLE_CLIENT_ID: ${GOOGLE_CLIENT_ID:-}
@@ -99,6 +120,9 @@ services:
     depends_on:
       postgres: { condition: service_healthy }
       redis: { condition: service_healthy }
+      # Healthy only so the first connection succeeds and the logs stay
+      # quiet. All three services start, and keep running, without it.
+      rabbitmq: { condition: service_healthy }
       migrate-auth: { condition: service_completed_successfully }
     restart: unless-stopped
 
@@ -116,6 +140,7 @@ services:
       # A Redis database of its own. Keys are namespaced per service as well;
       # this keeps one service's FLUSHDB from being another's outage.
       REDIS_URL: redis://redis:6379/1
+      AMQP_URL: amqp://${RABBITMQ_USER:-nograph}:${RABBITMQ_PASSWORD}@rabbitmq:5672/
       AUTH_GRPC_ADDR: auth:9090
       CHAT_GRPC_ADDR: chat:9090
       INTERNAL_GRPC_SECRET: ${INTERNAL_GRPC_SECRET:?set INTERNAL_GRPC_SECRET in .env}
@@ -124,6 +149,7 @@ services:
     depends_on:
       postgres: { condition: service_healthy }
       redis: { condition: service_healthy }
+      rabbitmq: { condition: service_healthy }
       migrate-forum: { condition: service_completed_successfully }
       # Started, not healthy: gRPC dials lazily and reconnects, so forum and
       # chat - which call each other - can come up in either order.
@@ -142,6 +168,7 @@ services:
       GRPC_PORT: "9090"
       DATABASE_URL: postgres://${POSTGRES_USER:-nograph}:${POSTGRES_PASSWORD}@postgres:5432/nograph_chat?sslmode=disable
       REDIS_URL: redis://redis:6379/2
+      AMQP_URL: amqp://${RABBITMQ_USER:-nograph}:${RABBITMQ_PASSWORD}@rabbitmq:5672/
       AUTH_GRPC_ADDR: auth:9090
       FORUM_GRPC_ADDR: forum:9090
       INTERNAL_GRPC_SECRET: ${INTERNAL_GRPC_SECRET:?set INTERNAL_GRPC_SECRET in .env}
@@ -150,6 +177,7 @@ services:
     depends_on:
       postgres: { condition: service_healthy }
       redis: { condition: service_healthy }
+      rabbitmq: { condition: service_healthy }
       migrate-chat: { condition: service_completed_successfully }
       auth: { condition: service_started }
     restart: unless-stopped

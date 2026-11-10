@@ -1,0 +1,391 @@
+package events
+
+import (
+	"context"
+	"errors"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/JAAAACCCCCCKKKK/nograph-chat/internal/authn"
+	"github.com/JAAAACCCCCCKKKK/nograph-chat/internal/authn/authntest"
+	eventsv1 "github.com/JAAAACCCCCCKKKK/nograph-chat/internal/pb/nograph/events/v1"
+	"github.com/JAAAACCCCCCKKKK/nograph-chat/internal/realtime"
+	"github.com/alicebob/miniredis/v2"
+	"github.com/coder/websocket"
+	"github.com/google/uuid"
+	amqp "github.com/rabbitmq/amqp091-go"
+	"github.com/redis/go-redis/v9"
+	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/types/known/timestamppb"
+)
+
+// amqpEnvVar names a real RabbitMQ for the tests that subscribe to one. They
+// skip when it is unset, and CI treats a skip as a failure.
+//
+//	TEST_AMQP_URL=amqp://guest:guest@127.0.0.1:5672/
+const amqpEnvVar = "TEST_AMQP_URL"
+
+func brokerURL(t *testing.T) string {
+	t.Helper()
+	url := os.Getenv(amqpEnvVar)
+	if url == "" {
+		t.Skipf("%s is not set; skipping broker-backed test", amqpEnvVar)
+	}
+	return url
+}
+
+// fakeHub records what DropSockets asks of the hub.
+type fakeHub struct {
+	calls []disconnect
+}
+
+type disconnect struct {
+	actor uuid.UUID
+	cause error
+}
+
+func (h *fakeHub) Disconnect(actor uuid.UUID, cause error) int {
+	h.calls = append(h.calls, disconnect{actor, cause})
+	return 1
+}
+
+func TestDropSocketsClosesWithTheCauseTheReverifyWouldGive(t *testing.T) {
+	token := uuid.New()
+	cases := []struct {
+		name  string
+		event *eventsv1.TokenEvent
+		// want is nil when the hub must not be touched.
+		want error
+	}{
+		{"suspended",
+			&eventsv1.TokenEvent{Type: eventsv1.TokenEventType_TOKEN_EVENT_TYPE_SUSPENDED, TokenId: token.String()},
+			authn.ErrTokenSuspended},
+		{"revoked",
+			&eventsv1.TokenEvent{Type: eventsv1.TokenEventType_TOKEN_EVENT_TYPE_REVOKED, TokenId: token.String()},
+			authn.ErrTokenSuspended},
+		{"deleted",
+			&eventsv1.TokenEvent{Type: eventsv1.TokenEventType_TOKEN_EVENT_TYPE_DELETED, TokenId: token.String()},
+			authn.ErrInvalidToken},
+		{"unspecified type",
+			&eventsv1.TokenEvent{TokenId: token.String()},
+			nil},
+		{"a type newer than this build",
+			&eventsv1.TokenEvent{Type: eventsv1.TokenEventType(99), TokenId: token.String()},
+			nil},
+		{"malformed token id",
+			&eventsv1.TokenEvent{Type: eventsv1.TokenEventType_TOKEN_EVENT_TYPE_REVOKED, TokenId: "not-a-uuid"},
+			nil},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			hub := &fakeHub{}
+			DropSockets(hub)(tc.event)
+
+			if tc.want == nil {
+				if len(hub.calls) != 0 {
+					t.Fatalf("the hub was asked to disconnect %v", hub.calls)
+				}
+				return
+			}
+			if len(hub.calls) != 1 {
+				t.Fatalf("the hub was called %d time(s), want 1", len(hub.calls))
+			}
+			if got := hub.calls[0]; got.actor != token || !errors.Is(got.cause, tc.want) {
+				t.Errorf("disconnected %s with %v, want %s with %v", got.actor, got.cause, token, tc.want)
+			}
+		})
+	}
+}
+
+func TestNewListenerRejectsAMalformedURL(t *testing.T) {
+	if _, err := NewListener("not-a-url", func(*eventsv1.TokenEvent) {}); err == nil {
+		t.Fatal("a malformed URL was accepted")
+	}
+}
+
+func TestDeliverDropsABodyThatIsNotATokenEvent(t *testing.T) {
+	handled := 0
+	l, err := NewListener("amqp://guest:guest@127.0.0.1:5672/", func(*eventsv1.TokenEvent) { handled++ })
+	if err != nil {
+		t.Fatalf("NewListener: %v", err)
+	}
+
+	l.deliver([]byte{0xff}) // a varint that never ends
+	if handled != 0 {
+		t.Fatal("a malformed body reached the handler")
+	}
+
+	body, _ := proto.Marshal(&eventsv1.TokenEvent{TokenId: uuid.NewString()})
+	l.deliver(body)
+	if handled != 1 {
+		t.Fatalf("a well-formed body was handled %d time(s), want 1", handled)
+	}
+}
+
+// The broker being away must never be fatal: Run keeps trying, and still
+// stops when it is told to.
+func TestRunKeepsRetryingAnUnreachableBrokerUntilStopped(t *testing.T) {
+	// Nothing listens on port 1.
+	l, err := NewListener("amqp://guest:guest@127.0.0.1:1/", func(*eventsv1.TokenEvent) {
+		t.Error("an event arrived from a broker that does not exist")
+	})
+	if err != nil {
+		t.Fatalf("NewListener: %v", err)
+	}
+	l.backoff = 5 * time.Millisecond
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		l.Run(ctx)
+	}()
+
+	// Long enough for several failed attempts.
+	select {
+	case <-done:
+		t.Fatal("Run gave up on an unreachable broker")
+	case <-time.After(300 * time.Millisecond):
+	}
+
+	cancel()
+	select {
+	case <-done:
+	case <-time.After(10 * time.Second):
+		t.Fatal("Run did not return after its context was cancelled")
+	}
+}
+
+// publisher is a broker connection that publishes token events the way auth
+// does.
+type publisher struct {
+	ch *amqp.Channel
+}
+
+func newPublisher(t *testing.T, url string) *publisher {
+	t.Helper()
+	conn, err := amqp.Dial(url)
+	if err != nil {
+		t.Fatalf("connecting to the broker: %v", err)
+	}
+	t.Cleanup(func() { _ = conn.Close() })
+	ch, err := conn.Channel()
+	if err != nil {
+		t.Fatalf("opening a channel: %v", err)
+	}
+	if err := ch.ExchangeDeclare(Exchange, amqp.ExchangeTopic, true, false, false, false, nil); err != nil {
+		t.Fatalf("declaring the exchange: %v", err)
+	}
+	return &publisher{ch: ch}
+}
+
+func (p *publisher) publish(t *testing.T, key string, kind eventsv1.TokenEventType, token uuid.UUID) {
+	t.Helper()
+	body, err := proto.Marshal(&eventsv1.TokenEvent{
+		EventId: uuid.NewString(), Type: kind, TokenId: token.String(), OccurredAt: timestamppb.Now(),
+	})
+	if err != nil {
+		t.Fatalf("encoding event: %v", err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := p.ch.PublishWithContext(ctx, Exchange, key, false, false, amqp.Publishing{Body: body}); err != nil {
+		t.Fatalf("publishing %s: %v", key, err)
+	}
+}
+
+// listening starts a listener and returns once it is subscribed, along with a
+// channel that reports each later (re)subscription's connection.
+func listening(t *testing.T, url string, handle Handler) <-chan *amqp.Connection {
+	t.Helper()
+
+	l, err := NewListener(url, handle)
+	if err != nil {
+		t.Fatalf("NewListener: %v", err)
+	}
+	l.backoff = 10 * time.Millisecond
+	subscribed := make(chan *amqp.Connection, 8)
+	l.subscribed = func(conn *amqp.Connection) { subscribed <- conn }
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		l.Run(ctx)
+	}()
+	t.Cleanup(func() {
+		cancel()
+		select {
+		case <-done:
+		case <-time.After(10 * time.Second):
+			t.Error("Run did not return after its context was cancelled")
+		}
+	})
+	return subscribed
+}
+
+func awaitSubscription(t *testing.T, subscribed <-chan *amqp.Connection) *amqp.Connection {
+	t.Helper()
+	select {
+	case conn := <-subscribed:
+		return conn
+	case <-time.After(10 * time.Second):
+		t.Fatal("the listener never subscribed")
+		return nil
+	}
+}
+
+// collector is a Handler that keeps the events about the tokens a test cares
+// about. Other tests share the broker, so anything else is ignored.
+type collector struct {
+	mu     sync.Mutex
+	tokens map[string]bool
+	got    chan *eventsv1.TokenEvent
+}
+
+func newCollector(tokens ...uuid.UUID) *collector {
+	c := &collector{tokens: map[string]bool{}, got: make(chan *eventsv1.TokenEvent, 16)}
+	for _, token := range tokens {
+		c.tokens[token.String()] = true
+	}
+	return c
+}
+
+func (c *collector) handle(event *eventsv1.TokenEvent) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.tokens[event.GetTokenId()] {
+		c.got <- event
+	}
+}
+
+func (c *collector) next(t *testing.T) *eventsv1.TokenEvent {
+	t.Helper()
+	select {
+	case event := <-c.got:
+		return event
+	case <-time.After(10 * time.Second):
+		t.Fatal("no event arrived")
+		return nil
+	}
+}
+
+func TestListenerHearsEveryKindOfTokenEvent(t *testing.T) {
+	url := brokerURL(t)
+	token := uuid.New()
+	events := newCollector(token)
+	awaitSubscription(t, listening(t, url, events.handle))
+
+	pub := newPublisher(t, url)
+	for key, kind := range map[string]eventsv1.TokenEventType{
+		"token.suspended": eventsv1.TokenEventType_TOKEN_EVENT_TYPE_SUSPENDED,
+		"token.revoked":   eventsv1.TokenEventType_TOKEN_EVENT_TYPE_REVOKED,
+		"token.deleted":   eventsv1.TokenEventType_TOKEN_EVENT_TYPE_DELETED,
+	} {
+		pub.publish(t, key, kind, token)
+		if got := events.next(t); got.GetType() != kind {
+			t.Errorf("published %s, heard %v", key, got.GetType())
+		}
+	}
+}
+
+// Every replica holds sockets, so every replica has to hear every event: two
+// listeners must each get their own copy rather than share one queue.
+func TestEveryListenerHearsTheSameEvent(t *testing.T) {
+	url := brokerURL(t)
+	token := uuid.New()
+	first, second := newCollector(token), newCollector(token)
+	awaitSubscription(t, listening(t, url, first.handle))
+	awaitSubscription(t, listening(t, url, second.handle))
+
+	newPublisher(t, url).publish(t, "token.revoked", eventsv1.TokenEventType_TOKEN_EVENT_TYPE_REVOKED, token)
+
+	first.next(t)
+	second.next(t)
+}
+
+func TestListenerResubscribesAfterLosingTheBroker(t *testing.T) {
+	url := brokerURL(t)
+	token := uuid.New()
+	events := newCollector(token)
+	subscribed := listening(t, url, events.handle)
+
+	// Drop the connection underneath the listener, as a broker restart
+	// would.
+	_ = awaitSubscription(t, subscribed).Close()
+	awaitSubscription(t, subscribed)
+
+	newPublisher(t, url).publish(t, "token.deleted", eventsv1.TokenEventType_TOKEN_EVENT_TYPE_DELETED, token)
+	if got := events.next(t); got.GetType() != eventsv1.TokenEventType_TOKEN_EVENT_TYPE_DELETED {
+		t.Errorf("heard %v after resubscribing", got.GetType())
+	}
+}
+
+// The whole point, end to end on this side of the broker: an event published
+// the way auth publishes it closes a real open socket, with the code a client
+// already understands, while the periodic re-verify is nowhere near due.
+func TestATokenEventClosesTheTokensOpenSocket(t *testing.T) {
+	url := brokerURL(t)
+
+	mr := miniredis.RunT(t)
+	rdb := redis.NewClient(&redis.Options{Addr: mr.Addr()})
+	t.Cleanup(func() { _ = rdb.Close() })
+
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	hub := realtime.NewHub(rdb, "test:events")
+	if err := hub.Start(ctx); err != nil {
+		t.Fatalf("starting hub: %v", err)
+	}
+
+	auth := authntest.New()
+	alice := auth.Issue("ngp_alice")
+	bob := auth.Issue("ngp_bob")
+	ts := httptest.NewServer(&realtime.Server{Hub: hub, Verifier: auth, ReverifyEvery: time.Hour})
+	t.Cleanup(ts.Close)
+
+	dial := func(token string) *websocket.Conn {
+		dialCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		ws, _, err := websocket.Dial(dialCtx, "ws"+strings.TrimPrefix(ts.URL, "http"), &websocket.DialOptions{
+			HTTPHeader: http.Header{"Authorization": {"Bearer " + token}},
+		})
+		if err != nil {
+			t.Fatalf("dialling: %v", err)
+		}
+		t.Cleanup(func() { _ = ws.CloseNow() })
+		// The first frame is "ready", sent once the hub knows the socket.
+		if _, _, err := ws.Read(dialCtx); err != nil {
+			t.Fatalf("reading ready: %v", err)
+		}
+		return ws
+	}
+	closeCode := func(ws *websocket.Conn) websocket.StatusCode {
+		readCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		for {
+			if _, _, err := ws.Read(readCtx); err != nil {
+				return websocket.CloseStatus(err)
+			}
+		}
+	}
+
+	aliceSocket, bobSocket := dial("ngp_alice"), dial("ngp_bob")
+	awaitSubscription(t, listening(t, url, DropSockets(hub)))
+	pub := newPublisher(t, url)
+
+	pub.publish(t, "token.revoked", eventsv1.TokenEventType_TOKEN_EVENT_TYPE_REVOKED, alice.ID)
+	if got := closeCode(aliceSocket); got != realtime.CloseTokenSuspended {
+		t.Errorf("a revoked token's socket closed with %d, want %d", got, realtime.CloseTokenSuspended)
+	}
+
+	pub.publish(t, "token.deleted", eventsv1.TokenEventType_TOKEN_EVENT_TYPE_DELETED, bob.ID)
+	if got := closeCode(bobSocket); got != realtime.CloseInvalidToken {
+		t.Errorf("a deleted token's socket closed with %d, want %d", got, realtime.CloseInvalidToken)
+	}
+}

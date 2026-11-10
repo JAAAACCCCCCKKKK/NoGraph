@@ -107,6 +107,16 @@ type Config struct {
 	// Revocation does not wait on this - it is applied to the cache
 	// immediately, regardless of TTL.
 	AuthCacheTTL time.Duration
+
+	// AMQPURL points at the RabbitMQ broker that token events are published
+	// to (see internal/events), e.g. "amqp://user:pass@localhost:5672/".
+	// Optional. Without it nothing is published and nothing is written to the
+	// outbox; forum and chat then notice a suspended, revoked or deleted
+	// token on their next periodic re-verify rather than at once.
+	//
+	// Only the URL's syntax is checked at startup. An unreachable broker does
+	// not stop the service: events wait in the outbox until it returns.
+	AMQPURL string
 }
 
 // Load reads variables from a .env file (if present) and the process
@@ -142,6 +152,8 @@ func Load() (*Config, error) {
 
 		RedisURL:     os.Getenv("REDIS_URL"),
 		AuthCacheTTL: time.Duration(getenvIntDefault("AUTH_CACHE_TTL_SECONDS", 60)) * time.Second,
+
+		AMQPURL: strings.TrimSpace(os.Getenv("AMQP_URL")),
 	}
 
 	required := map[string]string{

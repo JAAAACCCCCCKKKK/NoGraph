@@ -23,6 +23,7 @@ import (
 	"github.com/JAAAACCCCCCKKKK/nograph-auth/internal/api/httpx"
 	"github.com/JAAAACCCCCCKKKK/nograph-auth/internal/api/ratelimit"
 	"github.com/JAAAACCCCCCKKKK/nograph-auth/internal/config"
+	"github.com/JAAAACCCCCCKKKK/nograph-auth/internal/events"
 	"github.com/JAAAACCCCCCKKKK/nograph-auth/internal/models"
 	srvauth "github.com/JAAAACCCCCCKKKK/nograph-auth/internal/srv/auth"
 	"github.com/go-chi/chi/v5"
@@ -59,6 +60,12 @@ type Handler struct {
 	// /auth/verify generate, so neither pays for one inline. Nil is valid and
 	// simply records no last use.
 	Toucher *authz.Toucher
+
+	// Events announces suspensions, revocations and deletions to the rest of
+	// the platform, so services holding a token's sockets open can drop them
+	// at once. Nil is valid and announces nothing: New leaves it unset, and
+	// cmd/server sets it when AMQP_URL is configured.
+	Events *events.Outbox
 }
 
 // New builds the handler from the dependencies it needs. toucher may be nil,

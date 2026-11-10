@@ -81,6 +81,21 @@ TEST_REDIS_URL=redis://127.0.0.1:6379/15 TEST_DATABASE_URL=… go test ./cmd/ser
 
 It skips without `TEST_REDIS_URL`, and CI fails on that skip too.
 
+The token-event tests - publishing in `internal/events`, and the one in
+`cmd/server` that follows a revocation from the HTTP API to a subscriber -
+need a real RabbitMQ, for the same reason: publisher confirms and
+reconnection are the broker's behaviour, and a stand-in would only test the
+stand-in.
+
+```sh
+docker run -d -p 5672:5672 rabbitmq:4
+TEST_AMQP_URL=amqp://guest:guest@127.0.0.1:5672/ TEST_REDIS_URL=… TEST_DATABASE_URL=… go test ./...
+```
+
+They skip without `TEST_AMQP_URL`, and CI fails on that skip as well. The
+outbox itself - that an event commits and rolls back with the change it
+describes - needs only the database.
+
 ### Coverage
 
 CI fails below **80% statement coverage**, the same floor every NoGraph module

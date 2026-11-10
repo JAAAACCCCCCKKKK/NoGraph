@@ -369,6 +369,7 @@ present. A missing required variable fails startup by name.
 | `VERIFY_RATE_LIMIT_RPS` | no | `2000` | `/auth/verify`'s own budget, independent of the two above. It is unauthenticated by design so it always keys on IP — and that IP is a whole downstream service calling once per inbound request, not one person. Sized as an abuse backstop, not a capacity limit. |
 | `VERIFY_RATE_LIMIT_BURST` | no | `4000` | Instantaneous allowance for the same. |
 | `AUTH_CACHE_TTL_SECONDS` | no | `60` | How long a token lookup is cached. Revocation does not wait for it. |
+| `AMQP_URL` | no | _(unset)_ | RabbitMQ broker to announce token events on, so forum and chat can close a suspended, revoked or deleted token's sockets at once. Unset, nothing is published. An unreachable broker does not stop the service: events wait in the `outbox_events` table. |
 
 Optional variables fall back to their default when unset **or unparsable**, so
 a typo in a number is silently the default.
@@ -392,6 +393,16 @@ cache live in Redis, so point every replica at the same Redis and Postgres and
 a revocation takes effect everywhere at once. Shutdown drains in-flight
 requests on `SIGTERM`. Run it behind something that terminates TLS and sets
 `X-Forwarded-For`, which is what rate limiting keys on.
+
+With `AMQP_URL` set, a suspension, revocation or deletion is also announced
+through RabbitMQ, on the `nograph.auth` exchange, so that the forum and chat
+services can close the token's open sockets at once instead of on their next
+periodic check. The event is written to the `outbox_events` table in the same
+transaction as the change and deleted once the broker confirms it, so the
+table is normally empty and a broker outage delays events rather than losing
+them. Rows that linger there mean the broker is unreachable. Every replica
+relays, and they do not send the same event twice at once. The contract is
+`proto/nograph/events/v1/token.proto` in the workspace root.
 
 ### Granting a moderator
 

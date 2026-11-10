@@ -12,15 +12,19 @@ import (
 	"testing"
 	"time"
 
+	"github.com/JAAAACCCCCCKKKK/nograph-auth/internal/events"
 	"github.com/JAAAACCCCCCKKKK/nograph-auth/internal/models"
 	authv1 "github.com/JAAAACCCCCCKKKK/nograph-auth/internal/pb/nograph/auth/v1"
+	eventsv1 "github.com/JAAAACCCCCCKKKK/nograph-auth/internal/pb/nograph/events/v1"
 	srvauth "github.com/JAAAACCCCCCKKKK/nograph-auth/internal/srv/auth"
 	"github.com/JAAAACCCCCCKKKK/nograph-auth/internal/testdb"
+	amqp "github.com/rabbitmq/amqp091-go"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
 	healthpb "google.golang.org/grpc/health/grpc_health_v1"
 	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/proto"
 	"gorm.io/gorm"
 )
 
@@ -66,8 +70,10 @@ func configure(t *testing.T) (db *gorm.DB, httpPort, grpcPort string) {
 		"GITHUB_CLIENT_SECRET": "boot-test-secret",
 		"GOOGLE_CLIENT_ID":     "",
 		"GOOGLE_CLIENT_SECRET": "",
-		"PORT":                 httpPort,
-		"GRPC_PORT":            grpcPort,
+		// Off unless a test turns it on, whatever the developer's shell says.
+		"AMQP_URL":  "",
+		"PORT":      httpPort,
+		"GRPC_PORT": grpcPort,
 		// The Redis is shared between runs, and so are its rate-limit
 		// buckets for 127.0.0.1. Wide enough that a rerun cannot trip them.
 		"RATE_LIMIT_RPS":   "1000",
@@ -269,6 +275,106 @@ func TestServiceBootsServesAndShutsDown(t *testing.T) {
 	}
 }
 
+// amqpEnvVar names a real RabbitMQ for the test that publishes through one.
+// It skips when unset, and CI treats a skip as a failure.
+//
+//	TEST_AMQP_URL=amqp://guest:guest@127.0.0.1:5672/
+const amqpEnvVar = "TEST_AMQP_URL"
+
+// TestServiceAnnouncesARevocation is the events wiring test: a revocation
+// made through the real HTTP API reaches a subscriber on the real broker, by
+// way of the outbox and the relay that run starts.
+func TestServiceAnnouncesARevocation(t *testing.T) {
+	db, httpPort, _ := configure(t)
+	brokerURL := os.Getenv(amqpEnvVar)
+	if brokerURL == "" {
+		t.Skipf("%s is not set; skipping the test that publishes through a broker", amqpEnvVar)
+	}
+	t.Setenv("AMQP_URL", brokerURL)
+
+	// Subscribed before the service starts, exactly as forum and chat do it,
+	// so the exchange exists whichever side declares it first.
+	conn, err := amqp.Dial(brokerURL)
+	if err != nil {
+		t.Fatalf("connecting to the broker: %v", err)
+	}
+	defer func() { _ = conn.Close() }()
+	ch, err := conn.Channel()
+	if err != nil {
+		t.Fatalf("opening a channel: %v", err)
+	}
+	if err := ch.ExchangeDeclare(events.Exchange, amqp.ExchangeTopic, true, false, false, false, nil); err != nil {
+		t.Fatalf("declaring the exchange: %v", err)
+	}
+	queue, err := ch.QueueDeclare("", false, true, true, false, nil)
+	if err != nil {
+		t.Fatalf("declaring a queue: %v", err)
+	}
+	if err := ch.QueueBind(queue.Name, "token.*", events.Exchange, false, nil); err != nil {
+		t.Fatalf("binding the queue: %v", err)
+	}
+	deliveries, err := ch.Consume(queue.Name, "", true, true, false, false, nil)
+	if err != nil {
+		t.Fatalf("subscribing: %v", err)
+	}
+
+	stop := start(t)
+	base := "http://127.0.0.1:" + httpPort
+	waitReady(t, base)
+
+	moderator, _ := seedToken(t, db, models.PermTokensRevoke)
+	_, targetID := seedToken(t, db)
+
+	req, _ := http.NewRequest(http.MethodPost, base+"/auth/tokens/"+targetID+"/revoke", nil)
+	req.Header.Set("Authorization", "Bearer "+moderator)
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("POST revoke: %v", err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("revoke = %d, want 200", resp.StatusCode)
+	}
+
+	// Other packages' tests share the broker, so skip anything that is not
+	// about this token.
+	deadline := time.After(10 * time.Second)
+	for found := false; !found; {
+		select {
+		case delivery := <-deliveries:
+			var event eventsv1.TokenEvent
+			if proto.Unmarshal(delivery.Body, &event) != nil || event.GetTokenId() != targetID {
+				continue
+			}
+			if delivery.RoutingKey != "token.revoked" || event.GetType() != events.TokenRevoked {
+				t.Errorf("received %v under %q, want a revocation", event.GetType(), delivery.RoutingKey)
+			}
+			found = true
+		case <-deadline:
+			t.Fatal("the revocation was never announced")
+		}
+	}
+
+	// Sent and confirmed, so nothing is left behind to send again.
+	var pending int64
+	for range 100 {
+		if err := db.Table("outbox_events").Count(&pending).Error; err != nil {
+			t.Fatalf("counting the outbox: %v", err)
+		}
+		if pending == 0 {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if pending != 0 {
+		t.Errorf("%d event(s) still in the outbox after being published", pending)
+	}
+
+	if err := stop(); err != nil {
+		t.Errorf("run returned %v on a clean shutdown, want nil", err)
+	}
+}
+
 // A misconfigured service must refuse to start, and say why.
 func TestRunRefusesToStartMisconfigured(t *testing.T) {
 	cases := []struct {
@@ -288,6 +394,9 @@ func TestRunRefusesToStartMisconfigured(t *testing.T) {
 		{"malformed redis url",
 			func(t *testing.T, _ string) { t.Setenv("REDIS_URL", "not-a-url") },
 			"REDIS_URL"},
+		{"malformed amqp url",
+			func(t *testing.T, _ string) { t.Setenv("AMQP_URL", "not-a-url") },
+			"AMQP_URL"},
 		{"unreachable redis",
 			func(t *testing.T, _ string) { t.Setenv("REDIS_URL", "redis://127.0.0.1:1") },
 			"redis"},

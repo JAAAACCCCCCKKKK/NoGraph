@@ -55,6 +55,8 @@ func configure(t *testing.T) (httpPort, grpcPort string) {
 		"INTERNAL_GRPC_SECRET":   "boot-test-secret",
 		"AUTH_VERIFY_TIMEOUT_MS": "200",
 		"AUTH_VERIFY_RETRIES":    "0",
+		// Off unless a test turns it on, whatever the developer's shell says.
+		"AMQP_URL": "",
 	} {
 		t.Setenv(key, value)
 	}
@@ -181,6 +183,21 @@ func TestServiceBootsWithoutOptionalPeers(t *testing.T) {
 	}
 }
 
+// Token events only shorten how long a dead token keeps its sockets, so a
+// broker that is down must not keep the service from starting, serving or
+// stopping.
+func TestServiceBootsWithAnUnreachableBroker(t *testing.T) {
+	httpPort, _ := configure(t)
+	// Nothing listens on port 1.
+	t.Setenv("AMQP_URL", "amqp://guest:guest@127.0.0.1:1/")
+	stop := start(t)
+
+	waitReady(t, "http://127.0.0.1:"+httpPort)
+	if err := stop(); err != nil {
+		t.Errorf("run returned %v, want nil", err)
+	}
+}
+
 // A misconfigured service must refuse to start, and say why.
 func TestRunRefusesToStartMisconfigured(t *testing.T) {
 	cases := []struct {
@@ -200,6 +217,9 @@ func TestRunRefusesToStartMisconfigured(t *testing.T) {
 		{"malformed redis url",
 			func(t *testing.T, _ string) { t.Setenv("REDIS_URL", "not-a-url") },
 			"REDIS_URL"},
+		{"malformed amqp url",
+			func(t *testing.T, _ string) { t.Setenv("AMQP_URL", "not-a-url") },
+			"AMQP_URL"},
 		{"unreachable redis",
 			func(t *testing.T, _ string) { t.Setenv("REDIS_URL", "redis://127.0.0.1:1") },
 			"redis"},

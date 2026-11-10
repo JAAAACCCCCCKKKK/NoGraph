@@ -24,6 +24,7 @@ var optional = []string{
 	"FIRST_SUPERUSER_GITHUB_EMAIL", "FIRST_SUPERUSER_GOOGLE_EMAIL", "SPA_REDIRECT_URL",
 	"CORS_ALLOWED_ORIGINS", "RATE_LIMIT_RPS", "RATE_LIMIT_BURST",
 	"VERIFY_RATE_LIMIT_RPS", "VERIFY_RATE_LIMIT_BURST", "AUTH_CACHE_TTL_SECONDS",
+	"AMQP_URL",
 }
 
 func setRequired(t *testing.T) {
@@ -66,7 +67,7 @@ func TestLoadAppliesDefaults(t *testing.T) {
 	// Google is off, the bootstrap is off, CORS is off, and the callback
 	// returns JSON - none of them defaulted to something.
 	if cfg.GoogleClientID != "" || cfg.FirstSuperuserGitHubEmail != "" || cfg.FirstSuperuserGoogleEmail != "" ||
-		cfg.SPARedirectURL != "" || cfg.CORSAllowedOrigins != nil {
+		cfg.SPARedirectURL != "" || cfg.CORSAllowedOrigins != nil || cfg.AMQPURL != "" {
 		t.Errorf("optional settings were not empty: %+v", cfg)
 	}
 }
@@ -88,6 +89,7 @@ func TestLoadReadsEveryVariable(t *testing.T) {
 		"VERIFY_RATE_LIMIT_RPS":        "150",
 		"VERIFY_RATE_LIMIT_BURST":      "300",
 		"AUTH_CACHE_TTL_SECONDS":       "15",
+		"AMQP_URL":                     " amqp://user:pass@broker:5672/ ",
 	} {
 		t.Setenv(key, value)
 	}
@@ -120,6 +122,7 @@ func TestLoadReadsEveryVariable(t *testing.T) {
 		VerifyRateLimitBurst: 300,
 		RedisURL:             required["REDIS_URL"],
 		AuthCacheTTL:         15 * time.Second,
+		AMQPURL:              "amqp://user:pass@broker:5672/",
 	}
 	if !reflect.DeepEqual(cfg, want) {
 		t.Errorf("config =\n %+v\nwant\n %+v", cfg, want)

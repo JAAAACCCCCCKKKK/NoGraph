@@ -18,6 +18,7 @@ import (
 	"github.com/JAAAACCCCCCKKKK/nograph-auth/internal/api/authz"
 	"github.com/JAAAACCCCCCKKKK/nograph-auth/internal/config"
 	"github.com/JAAAACCCCCCKKKK/nograph-auth/internal/db"
+	"github.com/JAAAACCCCCCKKKK/nograph-auth/internal/events"
 	"github.com/JAAAACCCCCCKKKK/nograph-auth/internal/rpc"
 	"github.com/redis/go-redis/v9"
 )
@@ -78,6 +79,41 @@ func run(parent context.Context) error {
 	// One handler behind both transports, so HTTP and gRPC verify through the
 	// same miss cache rather than each remembering half the misses.
 	authH := auth.New(gormDB, cfg, redisClient, toucher)
+
+	// Token events are optional. With a broker configured, suspensions,
+	// revocations and deletions are announced so that forum and chat can
+	// drop the token's sockets at once; without one they find out on their
+	// next re-verify.
+	if cfg.AMQPURL != "" {
+		publisher, err := events.NewAMQPPublisher(cfg.AMQPURL)
+		if err != nil {
+			return err
+		}
+		outbox := events.NewOutbox(gormDB, publisher)
+		authH.Events = outbox
+
+		// A context of its own rather than ctx: the relay has to outlive the
+		// shutdown signal, so that events recorded by requests still
+		// draining are sent before the process exits. It is stopped by the
+		// deferred call below, which runs after both servers have drained
+		// and before the database is closed.
+		relayCtx, stopRelay := context.WithCancel(context.Background())
+		relayDone := make(chan struct{})
+		go func() {
+			defer close(relayDone)
+			outbox.Run(relayCtx)
+		}()
+		defer func() {
+			stopRelay()
+			<-relayDone
+			if err := publisher.Close(); err != nil {
+				log.Printf("closing broker connection: %v", err)
+			}
+		}()
+		log.Println("publishing token events to RabbitMQ")
+	} else {
+		log.Println("AMQP_URL is not set: token events are not published")
+	}
 
 	srv := &api.Server{DB: gormDB, Cfg: cfg, Redis: redisClient, Toucher: toucher, Auth: authH}
 	handler := api.NewRouter(srv)

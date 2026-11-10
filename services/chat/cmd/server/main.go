@@ -16,6 +16,7 @@ import (
 	"github.com/JAAAACCCCCCKKKK/nograph-chat/internal/authn"
 	"github.com/JAAAACCCCCCKKKK/nograph-chat/internal/config"
 	"github.com/JAAAACCCCCCKKKK/nograph-chat/internal/db"
+	"github.com/JAAAACCCCCCKKKK/nograph-chat/internal/events"
 	authv1 "github.com/JAAAACCCCCCKKKK/nograph-chat/internal/pb/nograph/auth/v1"
 	forumv1 "github.com/JAAAACCCCCCKKKK/nograph-chat/internal/pb/nograph/forum/v1"
 	"github.com/JAAAACCCCCCKKKK/nograph-chat/internal/realtime"
@@ -107,6 +108,19 @@ func run(parent context.Context) error {
 	// the moment it starts delivering.
 	if err := hub.Start(ctx); err != nil {
 		return err
+	}
+
+	// Token events are optional: they only shorten how long a token that has
+	// been taken away keeps its sockets. The listener reconnects on its own,
+	// so the broker need not be up yet, and it stops with ctx.
+	if cfg.AMQPURL != "" {
+		listener, err := events.NewListener(cfg.AMQPURL, events.DropSockets(hub))
+		if err != nil {
+			return err
+		}
+		go listener.Run(ctx)
+	} else {
+		log.Println("AMQP_URL is not set: a revoked token keeps its sockets until their next re-verify")
 	}
 
 	httpServer := &http.Server{

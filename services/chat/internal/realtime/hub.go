@@ -15,6 +15,7 @@ import (
 	"log"
 	"sync"
 
+	"github.com/google/uuid"
 	"github.com/redis/go-redis/v9"
 )
 
@@ -51,12 +52,21 @@ type Hub struct {
 
 	mu     sync.RWMutex
 	topics map[string]map[*Conn]struct{}
+	// actors indexes every open connection on this replica by the token that
+	// opened it, subscribed to anything or not, so that Disconnect can find
+	// them.
+	actors map[uuid.UUID]map[*Conn]struct{}
 }
 
 // NewHub builds a hub that fans out through the named Redis channel. Two
 // services sharing one Redis must use different channels.
 func NewHub(rdb redis.UniversalClient, channel string) *Hub {
-	return &Hub{rdb: rdb, channel: channel, topics: make(map[string]map[*Conn]struct{})}
+	return &Hub{
+		rdb:     rdb,
+		channel: channel,
+		topics:  make(map[string]map[*Conn]struct{}),
+		actors:  make(map[uuid.UUID]map[*Conn]struct{}),
+	}
 }
 
 // Start subscribes to Redis and begins delivering in the background until ctx
@@ -192,13 +202,60 @@ func (h *Hub) unsubscribeLocked(c *Conn, topic string) {
 	}
 }
 
-// Remove drops the connection from every topic. Called once, when it closes.
+// track records a newly authenticated connection under its actor. Called
+// once, before the connection is served; Remove undoes it.
+func (h *Hub) track(c *Conn) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+
+	id := c.Identity.ID
+	if h.actors[id] == nil {
+		h.actors[id] = make(map[*Conn]struct{})
+	}
+	h.actors[id][c] = struct{}{}
+}
+
+// Remove drops the connection from every topic and from its actor's
+// connections. Called once, when it closes.
 func (h *Hub) Remove(c *Conn) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	for topic := range c.topics {
 		h.unsubscribeLocked(c, topic)
 	}
+
+	id := c.Identity.ID
+	if conns := h.actors[id]; conns != nil {
+		delete(conns, c)
+		if len(conns) == 0 {
+			delete(h.actors, id)
+		}
+	}
+}
+
+// Disconnect closes every socket this replica holds for the actor, and
+// reports how many that was. cause is the verify failure the token would now
+// meet - authn.ErrTokenSuspended or authn.ErrInvalidToken - and picks the
+// close code, so a socket dropped this way is indistinguishable from one
+// dropped by its periodic re-verify.
+//
+// It acts on this replica only. Whoever calls it must be called on every
+// replica, since any of them may hold the actor's sockets.
+func (h *Hub) Disconnect(actorID uuid.UUID, cause error) int {
+	code, reason := closeFor(cause)
+
+	// Snapshot under the lock, close outside it, as dispatch does.
+	h.mu.RLock()
+	conns := make([]*Conn, 0, len(h.actors[actorID]))
+	for c := range h.actors[actorID] {
+		conns = append(conns, c)
+	}
+	h.mu.RUnlock()
+
+	for _, c := range conns {
+		c.Close(code, reason)
+	}
+	return len(conns)
 }
 
 // IsSubscribed reports whether the connection is subscribed to topic.

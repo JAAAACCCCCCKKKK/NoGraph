@@ -21,7 +21,7 @@ var required = map[string]string{
 var optional = []string{
 	"PORT", "GRPC_PORT", "FORUM_GRPC_ADDR", "INTERNAL_GRPC_SECRET", "CORS_ALLOWED_ORIGINS",
 	"RATE_LIMIT_RPS", "RATE_LIMIT_BURST", "AUTH_VERIFY_TIMEOUT_MS", "AUTH_VERIFY_RETRIES",
-	"WS_REVERIFY_SECONDS",
+	"WS_REVERIFY_SECONDS", "AMQP_URL",
 }
 
 func setRequired(t *testing.T) {
@@ -55,7 +55,8 @@ func TestLoadAppliesDefaults(t *testing.T) {
 		t.Errorf("reverify interval = %v, want 30s", cfg.WSReverifyInterval)
 	}
 	// Optional peers and secrets are off, not defaulted to something.
-	if cfg.ForumGRPCAddr != "" || cfg.InternalGRPCSecret != "" || cfg.CORSAllowedOrigins != nil {
+	if cfg.ForumGRPCAddr != "" || cfg.InternalGRPCSecret != "" || cfg.CORSAllowedOrigins != nil ||
+		cfg.AMQPURL != "" {
 		t.Errorf("optional settings were not empty: %+v", cfg)
 	}
 }
@@ -73,6 +74,7 @@ func TestLoadReadsEveryVariable(t *testing.T) {
 		"AUTH_VERIFY_TIMEOUT_MS": "250",
 		"AUTH_VERIFY_RETRIES":    "3",
 		"WS_REVERIFY_SECONDS":    "5",
+		"AMQP_URL":               " amqp://user:pass@broker:5672/ ",
 	} {
 		t.Setenv(key, value)
 	}
@@ -98,6 +100,7 @@ func TestLoadReadsEveryVariable(t *testing.T) {
 		VerifyTimeout:      250 * time.Millisecond,
 		VerifyRetries:      3,
 		WSReverifyInterval: 5 * time.Second,
+		AMQPURL:            "amqp://user:pass@broker:5672/",
 	}
 	if !reflect.DeepEqual(cfg, want) {
 		t.Errorf("config =\n %+v\nwant\n %+v", cfg, want)

@@ -129,6 +129,10 @@ type Server struct {
 	// ReverifyEvery is how often an open socket's token is checked again.
 	// A socket outlives the request that authenticated it, so without this a
 	// revoked token would keep its connection for as long as it stayed open.
+	//
+	// When auth's token events are being consumed (internal/events) a socket
+	// is normally dropped by Hub.Disconnect within moments instead, and this
+	// becomes the backstop for an event that never arrived.
 	ReverifyEvery time.Duration
 
 	// OnOpen runs once the socket is authenticated, before any frame is read.
@@ -192,6 +196,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 
 	c := newConn(ws, identity, hash)
+	s.Hub.track(c)
 	defer s.Hub.Remove(c)
 
 	// Queued before OnOpen, not after. OnOpen subscribes the connection, and

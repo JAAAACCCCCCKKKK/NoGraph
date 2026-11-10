@@ -62,6 +62,16 @@ type Config struct {
 	// WSReverifyInterval is how often an open socket's token is checked
 	// again, which bounds how long a revoked token keeps its connection.
 	WSReverifyInterval time.Duration
+
+	// AMQPURL points at the RabbitMQ broker auth publishes token events to
+	// (see internal/events), e.g. "amqp://user:pass@localhost:5672/".
+	// Optional. With it, a suspended, revoked or deleted token loses its
+	// open sockets at once; without it they last until the next re-verify,
+	// WSReverifyInterval at most. Either way that re-verify still runs.
+	//
+	// Only the URL's syntax is checked at startup. An unreachable broker does
+	// not stop the service: the listener keeps trying to reconnect.
+	AMQPURL string
 }
 
 // Load reads variables from a .env file (if present) and the process
@@ -89,6 +99,8 @@ func Load() (*Config, error) {
 		VerifyRetries: getenvIntDefault("AUTH_VERIFY_RETRIES", 1),
 
 		WSReverifyInterval: time.Duration(getenvIntDefault("WS_REVERIFY_SECONDS", 30)) * time.Second,
+
+		AMQPURL: strings.TrimSpace(os.Getenv("AMQP_URL")),
 	}
 
 	required := []struct{ name, val string }{

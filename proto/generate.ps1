@@ -12,11 +12,12 @@
 $ErrorActionPreference = 'Stop'
 Set-Location $PSScriptRoot
 
-# Auth serves its own contract and calls nobody.
-buf generate --template buf.gen.auth.yaml --path nograph/auth
+# Auth serves its own contract, calls nobody, and publishes events.
+buf generate --template buf.gen.auth.yaml --path nograph/auth --path nograph/events
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-# Forum and chat each serve one contract and call the other two.
+# Forum and chat each serve one contract, call the other two, and consume
+# events.
 buf generate --template buf.gen.forum.yaml
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
