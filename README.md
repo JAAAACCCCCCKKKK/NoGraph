@@ -33,7 +33,7 @@ A Go platform of three independent services — authentication, forum and chat �
 - **Message History**: Newest first, paged backwards
 - **Live Conversation**: Send, typing indicators and membership events over WebSocket; a socket follows every room its actor is in
 - **Presence**: Fires on an actor's first socket opening and last one closing
-- **Notifications**: Other services push to a person's open sockets, such as the forum reporting a reply to your thread
+- **Notification Inbox**: A reply to your thread is stored in your inbox and pushed to your open sockets, so it reaches you even if you were offline. Read it over REST, page by page, with an unread count; mark one or all read. An inbox keeps its newest 200, and what was read more than 30 days ago is swept
 
 ### 🔗 Service-to-Service gRPC
 - **One Contract Directory**: Every `.proto` lives in [`proto/`](proto); each service commits its generated stubs
@@ -250,6 +250,11 @@ GET /rooms/{id}/messages
 POST /rooms/{id}/messages
 PATCH /messages/{id}
 DELETE /messages/{id}
+
+# Notifications
+GET /notifications                # ?unread=1, ?before=<id>, ?limit=
+POST /notifications/{id}/read
+POST /notifications/read-all
 ```
 
 **Response Example** (`Message`):
@@ -281,7 +286,7 @@ The forum socket is read-only and topic-based (`subscribe` to `board:<slug>` or 
 | RPC | Caller → server | Why |
 | --- | --- | --- |
 | `AuthService.VerifyToken` | forum, chat → auth | Who holds this token, and what may it do? On every authenticated request, and periodically for every open socket. |
-| `ChatService.Notify` | forum → chat | Someone replied to your thread: push it to your open chat sockets. |
+| `ChatService.Notify` | forum → chat | Someone replied to your thread: store it in your inbox and push it to your open sockets. Used only when the forum has no broker; with one, the notification travels through RabbitMQ instead (see Events). |
 | `ChatService.GetPresence` | forum → chat | Is this person online? Shown on forum profiles. |
 | `ForumService.GetThread` | chat → forum | Does the thread this room is being attached to exist? |
 | `ForumService.GetProfiles` | chat → forum | What do these room members call themselves? |
@@ -303,7 +308,8 @@ What a service announces to whoever is listening, through RabbitMQ, rather than 
 | --- | --- | --- | --- |
 | `TokenEvent` (suspended) | `nograph.auth` / `token.suspended` | auth → forum, chat | The token may no longer act: close its sockets with `4403`. |
 | `TokenEvent` (revoked) | `nograph.auth` / `token.revoked` | auth → forum, chat | The token is dead for good: close its sockets with `4403`. |
-| `TokenEvent` (deleted) | `nograph.auth` / `token.deleted` | auth → forum, chat | The token no longer exists: close its sockets with `4401`, remove its forum profile, and take it out of its public and private chat rooms. |
+| `TokenEvent` (deleted) | `nograph.auth` / `token.deleted` | auth → forum, chat | The token no longer exists: close its sockets with `4401`, remove its forum profile, take it out of its public and private chat rooms, and delete its inbox. |
+| `NotificationEvent` | `nograph.forum` / `notification.<kind>`, e.g. `notification.forum.reply` | forum → chat | Store it in each recipient's inbox, then push it to their sockets. |
 
 ```
    tokens.go ──┐ one transaction
@@ -317,12 +323,23 @@ What a service announces to whoever is listening, through RabbitMQ, rather than 
                    close that token's sockets       remove the profile         leave its rooms
 ```
 
+```
+   forum createPost ──┐ one transaction
+                      ▼
+   posts + outbox_events ──relay, publisher confirms, mandatory──▶ nograph.forum (topic exchange)
+                                                                        │ notification.#
+                                                                        ▼
+                                                     chat.notifications (durable, shared)
+                                                     store in the inbox, then push
+```
+
 The message body is the protobuf in [`proto/nograph/events/v1`](proto/nograph/events/v1). Delivery is at least once and unordered, so a subscriber must tolerate a repeat and an event that is no longer current.
 
 Two kinds of queue, for two kinds of work:
 
 - **Closing sockets** has to happen on every replica, because any of them may hold the token's sockets, and only on replicas that are running. So each replica binds a temporary queue of its own. Closing a socket needlessly costs a reconnect. A replica that was cut off from the broker missed what was sent meanwhile, so on resubscribing it re-verifies every open socket.
-- **Forgetting a deleted token** has to happen once per service, and must not be lost to a deploy. So each service has one durable quorum queue that all its replicas consume. An event leaves it only once the rows are gone. A failure is retried after a pause that grows from a second to a minute, and after 20 deliveries the event moves to `<queue>.dead` for someone to inspect. Deletion is final, which is what makes acting on the event safe without asking auth again. Each service also records the actors it has forgotten, and a trigger refuses any new profile or membership for them. The trigger and the cleanup serialise on a per-actor lock, so a request verified just before the deletion cannot slip a row in after the cleanup.
+- **Forgetting a deleted token** has to happen once per service, and must not be lost to a deploy. So each service has one durable quorum queue that all its replicas consume. An event leaves it only once the rows are gone. A failure is retried after a pause that grows from a second to a minute, and after 20 deliveries the event moves to `<queue>.dead` for someone to inspect. Deletion is final, which is what makes acting on the event safe without asking auth again. Each service also records the actors it has forgotten, and a trigger refuses any new profile, membership or notification for them. The trigger and the cleanup serialise on a per-actor lock, so a request verified just before the deletion cannot slip a row in after the cleanup.
+- **Storing a notification** is the same kind of work as forgetting a token, on the same kind of queue: once per service, durable, retried, dead-lettered. The forum records a reply's notification in the reply's own transaction, so it exists exactly when the reply does, and survives chat being down or the forum stopping. It publishes notifications as *mandatory*: until chat has declared its queue, the broker returns them and they stay in the forum's outbox rather than being confirmed and dropped. Chat keys each stored notification on (recipient, event ID), so a redelivery stores nothing twice. Without a broker the forum falls back to the `Notify` RPC, which stores the notification the same way but is lost if chat is down at that moment.
 
 ### 7. Service Monitoring
 ```bash
@@ -367,7 +384,7 @@ Found a security problem? Do not open a public issue; see [services/auth/docs/SE
 - **Shared State**: Point every replica of a service at the same Postgres and Redis
 - **Probes**: Use `/healthz` for liveness and `/readyz` for readiness
 - **gRPC Ports**: Keep them off the public network and set `INTERNAL_GRPC_SECRET`
-- **RabbitMQ**: Point every service at the same broker with `AMQP_URL`, and keep it off the public network. Give it persistent storage and a stable node name: `forum.auth-events` and `chat.auth-events` hold deletions not yet cleaned up after. A lingering row in auth's `outbox_events` table means the broker is unreachable; a message in a `*.auth-events.dead` queue means a cleanup failed 20 times and needs a look
+- **RabbitMQ**: Point every service at the same broker with `AMQP_URL`, and keep it off the public network. Give it persistent storage and a stable node name: `forum.auth-events` and `chat.auth-events` hold deletions not yet cleaned up after, and `chat.notifications` holds notifications not yet stored. A lingering row in auth's or the forum's `outbox_events` table means the broker is unreachable - or, for the forum, that chat has not yet declared `chat.notifications`, which happens when chat first starts with `AMQP_URL` set. A message in a `*.dead` queue failed 20 times, or could never be processed, and needs a look
 - **Superuser Variables**: Unset `FIRST_SUPERUSER_*_EMAIL` once that account exists
 
 ### Building an Image

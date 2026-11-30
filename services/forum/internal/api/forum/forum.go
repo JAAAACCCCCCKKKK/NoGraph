@@ -19,6 +19,7 @@ import (
 	"github.com/JAAAACCCCCCKKKK/nograph-forum/internal/api/ratelimit"
 	"github.com/JAAAACCCCCCKKKK/nograph-forum/internal/authn"
 	"github.com/JAAAACCCCCCKKKK/nograph-forum/internal/models"
+	"github.com/JAAAACCCCCCKKKK/nograph-forum/internal/outbox"
 	chatv1 "github.com/JAAAACCCCCCKKKK/nograph-forum/internal/pb/nograph/chat/v1"
 	"github.com/JAAAACCCCCCKKKK/nograph-forum/internal/realtime"
 	"github.com/go-chi/chi/v5"
@@ -48,9 +49,16 @@ type Handler struct {
 	Hub      *realtime.Hub
 	Verifier authn.Verifier
 
-	// Chat is the chat service. Nil is valid: replies then push no
-	// notification and profiles report no presence.
+	// Chat is the chat service. Nil is valid: profiles then report no
+	// presence, and without an Outbox replies notify nobody.
 	Chat chatv1.ChatServiceClient
+
+	// Outbox, when set, is how a reply's notification reaches chat: recorded
+	// in the reply's own transaction and relayed through RabbitMQ, so it is
+	// neither lost to chat being down nor to the forum stopping. Nil when
+	// AMQP_URL is unset; the notification then goes to chat's Notify RPC
+	// after the reply commits, as best effort.
+	Outbox *outbox.Outbox
 
 	// WS is the socket endpoint, built by New.
 	WS *realtime.Server
@@ -62,11 +70,13 @@ type Options struct {
 	OriginPatterns []string
 	// ReverifyEvery is how often an open socket's token is checked again.
 	ReverifyEvery time.Duration
+	// Outbox relays notifications through RabbitMQ; nil without a broker.
+	Outbox *outbox.Outbox
 }
 
 // New builds the handler and its socket endpoint.
 func New(db *gorm.DB, rdb redis.Cmdable, hub *realtime.Hub, verifier authn.Verifier, chat chatv1.ChatServiceClient, opts Options) *Handler {
-	h := &Handler{DB: db, Redis: rdb, Hub: hub, Verifier: verifier, Chat: chat}
+	h := &Handler{DB: db, Redis: rdb, Hub: hub, Verifier: verifier, Chat: chat, Outbox: opts.Outbox}
 	h.WS = &realtime.Server{
 		Hub:            hub,
 		Verifier:       verifier,

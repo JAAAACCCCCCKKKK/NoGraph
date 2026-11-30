@@ -1,5 +1,6 @@
-// Package events listens to what the auth service announces through RabbitMQ
-// and acts on it here.
+// Package events listens to what other services announce through RabbitMQ -
+// auth's token events, and in chat the forum's notifications - and acts on it
+// here.
 //
 // It does two kinds of work, on two kinds of queue.
 //
@@ -15,10 +16,11 @@
 // running but has lost the broker does miss events, so each time it
 // subscribes again it has every socket re-verify (CatchUp).
 //
-// Forgetting deleted tokens (Worker). When a token is deleted, what this
-// service keeps about it is removed. That is work to do once per service, not
-// once per replica, and it must not be lost to a deploy - so it is consumed
-// from one durable queue that every replica shares; see worker.go.
+// Work done once per service (Worker). When a token is deleted, what this
+// service keeps about it is removed; and in chat, a notification the forum
+// sends is stored in its recipients' inboxes. Neither may be done by every
+// replica, nor lost to a deploy - so each is consumed from one durable queue
+// that every replica shares; see worker.go.
 //
 // An event is a prompt, never the authority. Nothing here records token
 // state, and no request is admitted or refused because of an event: auth's
@@ -164,7 +166,7 @@ func (l *Listener) Run(ctx context.Context) {
 // consume holds one subscription for as long as it lasts. It reports whether
 // the subscription was ever established, and why it ended.
 func (l *Listener) consume(ctx context.Context) (established bool, err error) {
-	conn, ch, err := open(l.url)
+	conn, ch, err := open(l.url, Exchange)
 	if err != nil {
 		return false, err
 	}
@@ -247,9 +249,9 @@ func keepConsuming(ctx context.Context, what string, backoff time.Duration, cons
 	}
 }
 
-// open connects to the broker and opens a channel on which Exchange exists.
+// open connects to the broker and opens a channel on which exchange exists.
 // The caller closes the connection, which closes the channel with it.
-func open(url string) (*amqp.Connection, *amqp.Channel, error) {
+func open(url, exchange string) (*amqp.Connection, *amqp.Channel, error) {
 	conn, err := amqp.DialConfig(url, amqp.Config{
 		Heartbeat: heartbeat,
 		Locale:    "en_US",
@@ -265,11 +267,12 @@ func open(url string) (*amqp.Connection, *amqp.Channel, error) {
 		return nil, nil, fmt.Errorf("opening a channel: %w", err)
 	}
 
-	// Declared here as well as by auth, identically, so that whichever
-	// service starts first creates it and neither depends on the other.
-	if err := ch.ExchangeDeclare(Exchange, amqp.ExchangeTopic, true, false, false, false, nil); err != nil {
+	// Declared here as well as by its publisher, identically, so that
+	// whichever service starts first creates it and neither depends on the
+	// other.
+	if err := ch.ExchangeDeclare(exchange, amqp.ExchangeTopic, true, false, false, false, nil); err != nil {
 		_ = conn.Close()
-		return nil, nil, fmt.Errorf("declaring the %s exchange: %w", Exchange, err)
+		return nil, nil, fmt.Errorf("declaring the %s exchange: %w", exchange, err)
 	}
 	return conn, ch, nil
 }

@@ -12,6 +12,7 @@ import (
 	"github.com/JAAAACCCCCCKKKK/nograph-forum/internal/api/ratelimit"
 	"github.com/JAAAACCCCCCKKKK/nograph-forum/internal/authn"
 	"github.com/JAAAACCCCCCKKKK/nograph-forum/internal/config"
+	"github.com/JAAAACCCCCCKKKK/nograph-forum/internal/outbox"
 	chatv1 "github.com/JAAAACCCCCCKKKK/nograph-forum/internal/pb/nograph/chat/v1"
 	"github.com/JAAAACCCCCCKKKK/nograph-forum/internal/realtime"
 	"github.com/go-chi/chi/v5"
@@ -31,9 +32,12 @@ type Server struct {
 	Hub *realtime.Hub
 	// Verifier resolves tokens against the auth service.
 	Verifier authn.Verifier
-	// Chat is the chat service client. Nil disables notifications and
-	// presence.
+	// Chat is the chat service client. Nil disables presence, and without an
+	// Outbox notifications too.
 	Chat chatv1.ChatServiceClient
+	// Outbox relays notifications through RabbitMQ. Nil when AMQP_URL is
+	// unset; replies then notify through Chat instead.
+	Outbox *outbox.Outbox
 }
 
 // NewRouter builds the application router and mounts every feature package.
@@ -53,6 +57,7 @@ func NewRouter(s *Server) (http.Handler, *forum.Handler) {
 	forumH := forum.New(s.DB, s.Redis, s.Hub, s.Verifier, s.Chat, forum.Options{
 		OriginPatterns: originHosts(s.Cfg.CORSAllowedOrigins),
 		ReverifyEvery:  s.Cfg.WSReverifyInterval,
+		Outbox:         s.Outbox,
 	})
 
 	// Probes sit outside the rate limiter: a throttled probe is

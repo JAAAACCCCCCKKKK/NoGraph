@@ -1,0 +1,47 @@
+syntax = "proto3";
+
+package nograph.events.v1;
+
+import "google/protobuf/timestamp.proto";
+
+// NotificationEvent asks chat to tell some actors about something: to store
+// it in each one's inbox and push it to the sockets they have open.
+//
+// Published to the topic exchange "nograph.forum" by the forum, with the
+// routing key "notification." followed by the notification's kind - for a
+// reply, "notification.forum.reply". Chat binds "notification.#", so a new
+// kind of notification reaches the inbox without a change to chat. Anything
+// else the forum may one day announce on that exchange stays out of it.
+//
+// The event is generic on purpose: the sender composes the text, and chat
+// stores and shows it without needing to understand what happened. Chat
+// bounds it, as it bounds anything it shows a person; an event outside the
+// bounds is refused rather than retried (see Notification).
+//
+// Delivery is at least once. The sender records the event in its database in
+// the same transaction as the change it describes and relays it from there,
+// so a broker outage delays a notification rather than losing it. Chat keys
+// what it stores on (recipient, event_id), so a repeat stores nothing twice.
+message NotificationEvent {
+  // Unique to this event, and the same on every redelivery of it.
+  string event_id = 1;
+  // Token IDs of the recipients - the actor IDs chat keys its records on. At
+  // most 200.
+  repeated string recipient_ids = 2;
+  Notification notification = 3;
+  // When the thing being announced happened. A notification delayed by an
+  // outage still says when it happened, not when it arrived.
+  google.protobuf.Timestamp occurred_at = 4;
+}
+
+// Notification is what a person is shown. Lengths are counted in characters.
+message Notification {
+  // Machine-readable kind, e.g. "forum.reply". Required; at most 64.
+  string kind = 1;
+  // Required; at most 200.
+  string title = 2;
+  // At most 500.
+  string body = 3;
+  // Where a client should navigate, e.g. "/threads/<id>". At most 500.
+  string link = 4;
+}

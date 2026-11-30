@@ -99,6 +99,36 @@ have only one room.
 `display_name` is `null` if the member has not set one, or if the forum could
 not be asked. `online` is omitted if presence could not be read.
 
+### Notifications
+
+| | | |
+| --- | --- | --- |
+| `GET` | `/notifications` | Your inbox, newest first → `{"notifications": [Notification], "next_before": int\|null, "unread_count": int}` |
+| `POST` | `/notifications/{id}/read` | `204`; `404` if it is not yours |
+| `POST` | `/notifications/read-all` | `204` |
+
+`?unread=1` lists only the unread ones; `?before=` is the previous page's
+`next_before`, and `?limit=` is 50 by default, 100 at most. `unread_count` is
+for the whole inbox, so a client can show a badge without paging.
+
+```json
+{"id": 7, "kind": "forum.reply", "title": "Bob replied to Hello", "body": "hi alice",
+ "link": "/threads/1f2e…", "occurred_at": "…", "read_at": null}
+```
+
+`occurred_at` is when the thing happened, which an outage can put well before
+the notification arrived; the inbox is ordered by arrival, so a late one still
+shows at the top. An inbox keeps its newest 200 notifications, read or not,
+and those read more than 30 days ago are swept every hour.
+
+Notifications arrive from the forum through RabbitMQ when `AMQP_URL` is set:
+the durable quorum queue `chat.notifications`, which every replica consumes,
+bound to `notification.#` on the forum's `nograph.forum` exchange. Each one is
+stored once per recipient, keyed on its event ID, so a redelivery stores
+nothing twice; a failure is retried, and one that fails 20 times or can never
+be stored goes to `chat.notifications.dead`. Without a broker they arrive
+through the `Notify` RPC and are stored the same way.
+
 ### Messages
 
 | | | |
@@ -175,7 +205,7 @@ the same path and produce the same event.
 | `member.joined` | The room, including the newcomer | `{room_id, actor_id, role}` |
 | `member.left` | The room, including the one who left | `{room_id, actor_id}` |
 | `presence` | Everyone sharing a room with the actor, once | `{actor_id, online}` |
-| `notification` | One actor's sockets | `{kind, title, body, link}` |
+| `notification` | One actor's sockets | `Notification` - the inbox entry just stored, `id` included |
 | `error` | The sender | `{code, message}` |
 
 A `member.joined` naming *you* is how an open client learns of a new room.
@@ -184,7 +214,8 @@ presence come back to you.
 
 `presence` fires when an actor's first socket opens and when their last one
 closes, not per socket. `notification` comes from other services — today, the
-forum telling you someone replied to your thread.
+forum telling you someone replied to your thread. It is stored in your inbox
+before it is pushed, so a client that was offline finds it there.
 
 Error codes: `bad_frame`, `unknown_type`, `rate_limited`, `bad_room`,
 `bad_body`, `not_member`, `internal`.
@@ -254,7 +285,7 @@ contract is `proto/nograph/chat/v1/chat.proto` in the workspace root.
 
 | RPC | Purpose |
 | --- | --- |
-| `Notify(actor_ids, notification)` | Push a `notification` frame to up to 200 actors' open sockets, on whichever replicas hold them. Nothing is stored; the response says how many recipients were online. |
+| `Notify(actor_ids, notification)` | Store a notification in up to 200 actors' inboxes and push it to their open sockets, on whichever replicas hold them; the response says how many recipients were online. The forum's path when it has no broker - with one, notifications arrive through RabbitMQ instead. A retried call stores the notification again: unlike an event, a call carries no ID to recognise a retry by. |
 | `GetPresence(actor_ids)` | Which of up to 200 actors have a socket open. |
 
 When `INTERNAL_GRPC_SECRET` is set, callers must send it as

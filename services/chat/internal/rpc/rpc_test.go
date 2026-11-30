@@ -3,12 +3,15 @@ package rpc
 import (
 	"context"
 	"net"
+	"os"
 	"testing"
 	"time"
 
+	"github.com/JAAAACCCCCCKKKK/nograph-chat/internal/inbox"
 	chatv1 "github.com/JAAAACCCCCCKKKK/nograph-chat/internal/pb/nograph/chat/v1"
 	"github.com/JAAAACCCCCCKKKK/nograph-chat/internal/presence"
 	"github.com/JAAAACCCCCCKKKK/nograph-chat/internal/realtime"
+	"github.com/JAAAACCCCCCKKKK/nograph-chat/internal/testdb"
 	"github.com/alicebob/miniredis/v2"
 	"github.com/google/uuid"
 	"github.com/redis/go-redis/v9"
@@ -18,6 +21,9 @@ import (
 	healthpb "google.golang.org/grpc/health/grpc_health_v1"
 	"google.golang.org/grpc/status"
 	"google.golang.org/grpc/test/bufconn"
+	"gorm.io/driver/postgres"
+	"gorm.io/gorm"
+	"gorm.io/gorm/logger"
 )
 
 // backend is the Redis-backed half of a ChatService: a hub and a presence
@@ -32,11 +38,11 @@ func backend(t *testing.T) (*realtime.Hub, *presence.Tracker, *miniredis.Minired
 
 // serve runs a ChatService on an in-memory listener and returns a connection
 // presenting clientSecret, built the way a real peer builds one.
-func serve(t *testing.T, hub *realtime.Hub, tracker *presence.Tracker, serverSecret, clientSecret string) *grpc.ClientConn {
+func serve(t *testing.T, store *inbox.Store, tracker *presence.Tracker, serverSecret, clientSecret string) *grpc.ClientConn {
 	t.Helper()
 
 	lis := bufconn.Listen(1 << 16)
-	srv := NewChatServer(hub, tracker, serverSecret)
+	srv := NewChatServer(store, tracker, serverSecret)
 	go func() { _ = srv.Serve(lis) }()
 	t.Cleanup(srv.Stop)
 
@@ -174,8 +180,8 @@ func TestPanicInAHandlerIsContained(t *testing.T) {
 }
 
 func TestGetPresence(t *testing.T) {
-	hub, tracker, _ := backend(t)
-	client := chatv1.NewChatServiceClient(serve(t, hub, tracker, "", ""))
+	_, tracker, _ := backend(t)
+	client := chatv1.NewChatServiceClient(serve(t, nil, tracker, "", ""))
 	ctx := context.Background()
 
 	online, offline := uuid.New(), uuid.New()
@@ -204,7 +210,9 @@ func TestGetPresence(t *testing.T) {
 
 func TestNotifyValidation(t *testing.T) {
 	hub, tracker, _ := backend(t)
-	client := chatv1.NewChatServiceClient(serve(t, hub, tracker, "", ""))
+	// No database: a notification that is refused, or tells nobody, never
+	// reaches one.
+	client := chatv1.NewChatServiceClient(serve(t, inbox.New(nil, hub), tracker, "", ""))
 	ctx := context.Background()
 	someone := []string{uuid.NewString()}
 	long := func(n int) string { return string(make([]byte, n)) }
@@ -231,24 +239,101 @@ func TestNotifyValidation(t *testing.T) {
 	}
 }
 
-// With Redis gone neither RPC can do its job, and both say UNAVAILABLE - a
-// caller should treat that as "try later", which is what it is.
+// With Redis gone presence cannot be read, and GetPresence says UNAVAILABLE -
+// a caller should treat that as "try later", which is what it is.
 func TestRedisOutageIsUnavailable(t *testing.T) {
-	hub, tracker, mr := backend(t)
-	client := chatv1.NewChatServiceClient(serve(t, hub, tracker, "", ""))
+	_, tracker, mr := backend(t)
+	client := chatv1.NewChatServiceClient(serve(t, nil, tracker, "", ""))
 	mr.Close()
 
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	someone := []string{uuid.NewString()}
-
-	if _, err := client.GetPresence(ctx, &chatv1.GetPresenceRequest{ActorIds: someone}); status.Code(err) != codes.Unavailable {
+	if _, err := client.GetPresence(ctx, &chatv1.GetPresenceRequest{ActorIds: []string{uuid.NewString()}}); status.Code(err) != codes.Unavailable {
 		t.Errorf("GetPresence: code = %s, want UNAVAILABLE", status.Code(err))
 	}
-	_, err := client.Notify(ctx, &chatv1.NotifyRequest{
-		ActorIds: someone, Notification: &chatv1.Notification{Kind: "k", Title: "t"},
+}
+
+// Notify stores before it pushes, so it is the database it cannot do
+// without. Redis being gone costs only the live push and the online count;
+// the database being gone is UNAVAILABLE.
+func TestNotifyStoresInTheInbox(t *testing.T) {
+	db := testdb.New(t)
+	hub, tracker, mr := backend(t)
+	store := inbox.New(db, hub)
+	client := chatv1.NewChatServiceClient(serve(t, store, tracker, "", ""))
+	ctx := context.Background()
+
+	alice, bob := uuid.New(), uuid.New()
+	if _, err := tracker.Touch(ctx, alice, "conn-1"); err != nil {
+		t.Fatalf("Touch: %v", err)
+	}
+	notify := func(recipients ...uuid.UUID) (*chatv1.NotifyResponse, error) {
+		ids := make([]string, 0, len(recipients))
+		for _, r := range recipients {
+			ids = append(ids, r.String())
+		}
+		return client.Notify(ctx, &chatv1.NotifyRequest{
+			ActorIds:     ids,
+			Notification: &chatv1.Notification{Kind: "forum.reply", Title: "Bob replied", Link: "/threads/1"},
+		})
+	}
+	inboxOf := func(actor uuid.UUID) []inbox.Entry {
+		t.Helper()
+		page, err := store.List(ctx, actor, false, 0, 50)
+		if err != nil {
+			t.Fatalf("List: %v", err)
+		}
+		return page.Entries
+	}
+
+	resp, err := notify(alice, bob)
+	if err != nil {
+		t.Fatalf("Notify: %v", err)
+	}
+	if resp.GetOnlineRecipients() != 1 {
+		t.Errorf("online recipients = %d, want 1", resp.GetOnlineRecipients())
+	}
+	for _, actor := range []uuid.UUID{alice, bob} {
+		if got := inboxOf(actor); len(got) != 1 || got[0].Title != "Bob replied" {
+			t.Errorf("inbox of %s = %+v, want the notification once", actor, got)
+		}
+	}
+
+	mr.Close()
+	if resp, err := notify(alice); err != nil || resp.GetOnlineRecipients() != 0 {
+		t.Errorf("with Redis gone: %v, %v; want stored, with no online count", resp, err)
+	}
+	if got := inboxOf(alice); len(got) != 2 {
+		t.Errorf("with Redis gone the inbox holds %d, want 2: it does not need Redis", len(got))
+	}
+
+	downStore := inbox.New(closedDB(t), hub)
+	downClient := chatv1.NewChatServiceClient(serve(t, downStore, tracker, "", ""))
+	_, err = downClient.Notify(ctx, &chatv1.NotifyRequest{
+		ActorIds: []string{alice.String()}, Notification: &chatv1.Notification{Kind: "k", Title: "t"},
 	})
 	if status.Code(err) != codes.Unavailable {
-		t.Errorf("Notify: code = %s, want UNAVAILABLE", status.Code(err))
+		t.Errorf("with the database gone: code = %s, want UNAVAILABLE", status.Code(err))
 	}
+}
+
+// closedDB is a connection to the test database whose pool is already
+// closed: every query on it fails, as it would with the database down.
+func closedDB(t *testing.T) *gorm.DB {
+	t.Helper()
+	testdb.New(t) // skips without a test database, and loads its DSN
+	db, err := gorm.Open(postgres.Open(os.Getenv(testdb.EnvVar)), &gorm.Config{
+		Logger: logger.Default.LogMode(logger.Silent),
+	})
+	if err != nil {
+		t.Fatalf("connecting: %v", err)
+	}
+	sqlDB, err := db.DB()
+	if err != nil {
+		t.Fatalf("accessing pool: %v", err)
+	}
+	if err := sqlDB.Close(); err != nil {
+		t.Fatalf("closing pool: %v", err)
+	}
+	return db
 }

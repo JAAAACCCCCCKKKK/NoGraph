@@ -17,6 +17,7 @@ import (
 	"github.com/JAAAACCCCCCKKKK/nograph-chat/internal/config"
 	"github.com/JAAAACCCCCCKKKK/nograph-chat/internal/db"
 	"github.com/JAAAACCCCCCKKKK/nograph-chat/internal/events"
+	"github.com/JAAAACCCCCCKKKK/nograph-chat/internal/inbox"
 	authv1 "github.com/JAAAACCCCCCKKKK/nograph-chat/internal/pb/nograph/auth/v1"
 	forumv1 "github.com/JAAAACCCCCCKKKK/nograph-chat/internal/pb/nograph/forum/v1"
 	"github.com/JAAAACCCCCCKKKK/nograph-chat/internal/realtime"
@@ -34,6 +35,15 @@ const eventsChannel = "nograph:chat:events"
 // deleted token. Distinct from the forum service's, so each service gets its
 // own copy of every event.
 const authEventsQueue = "chat.auth-events"
+
+// notificationsQueue is the durable RabbitMQ queue this service's replicas
+// share for the notifications the forum sends, each stored once in its
+// recipients' inboxes.
+const notificationsQueue = "chat.notifications"
+
+// sweepEvery is how often each replica clears notifications read more than
+// inbox.ReadRetention ago. Any replica may do it; doing it twice is harmless.
+const sweepEvery = time.Hour
 
 func main() {
 	if err := run(context.Background()); err != nil {
@@ -116,10 +126,13 @@ func run(parent context.Context) error {
 		return err
 	}
 
-	// Token events are optional. They shorten how long a token that has been
-	// taken away keeps its sockets, and they are how a deleted token is taken
-	// out of its rooms. Both consumers reconnect on their own, so the broker
-	// need not be up yet, and both stop with ctx.
+	go chatH.Inbox.RunSweeper(ctx, sweepEvery)
+
+	// The broker is optional. Through it, a token that has been taken away
+	// loses its sockets at once, a deleted token is taken out of its rooms,
+	// and the forum's notifications arrive even while this service is down.
+	// Every consumer reconnects on its own, so the broker need not be up
+	// yet, and all of them stop with ctx.
 	if cfg.AMQPURL != "" {
 		listener, err := events.NewListener(cfg.AMQPURL, events.DropSockets(hub))
 		if err != nil {
@@ -128,13 +141,20 @@ func run(parent context.Context) error {
 		listener.OnSubscribed = events.CatchUp(hub)
 		go listener.Run(ctx)
 
-		worker, err := events.NewWorker(cfg.AMQPURL, authEventsQueue, events.ForgetDeletedTokens(chatH.ForgetActor))
+		worker, err := events.NewWorker(cfg.AMQPURL, events.DeletedTokens(authEventsQueue), events.ForgetDeletedTokens(chatH.ForgetActor))
 		if err != nil {
 			return err
 		}
 		go worker.Run(ctx)
+
+		notifications, err := events.NewWorker(cfg.AMQPURL, events.Notifications(notificationsQueue),
+			events.StoreNotifications(chatH.Inbox.Receive, inbox.ErrInvalid))
+		if err != nil {
+			return err
+		}
+		go notifications.Run(ctx)
 	} else {
-		log.Println("AMQP_URL is not set: a revoked token keeps its sockets until their next re-verify, and a deleted token keeps its room memberships")
+		log.Println("AMQP_URL is not set: a revoked token keeps its sockets until their next re-verify, a deleted token keeps its room memberships, and notifications arrive only through the Notify RPC")
 	}
 
 	httpServer := &http.Server{
@@ -152,7 +172,7 @@ func run(parent context.Context) error {
 	if cfg.InternalGRPCSecret == "" {
 		log.Println("INTERNAL_GRPC_SECRET is not set: the gRPC surface accepts any caller that can reach it")
 	}
-	grpcServer := rpc.NewChatServer(hub, chatH.Presence, cfg.InternalGRPCSecret)
+	grpcServer := rpc.NewChatServer(chatH.Inbox, chatH.Presence, cfg.InternalGRPCSecret)
 
 	serverErr := make(chan error, 2)
 	go func() {

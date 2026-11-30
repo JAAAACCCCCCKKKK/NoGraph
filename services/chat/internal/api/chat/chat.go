@@ -17,6 +17,7 @@ import (
 	"github.com/JAAAACCCCCCKKKK/nograph-chat/internal/api/httpx"
 	"github.com/JAAAACCCCCCKKKK/nograph-chat/internal/api/ratelimit"
 	"github.com/JAAAACCCCCCKKKK/nograph-chat/internal/authn"
+	"github.com/JAAAACCCCCCKKKK/nograph-chat/internal/inbox"
 	"github.com/JAAAACCCCCCKKKK/nograph-chat/internal/models"
 	forumv1 "github.com/JAAAACCCCCCKKKK/nograph-chat/internal/pb/nograph/forum/v1"
 	"github.com/JAAAACCCCCCKKKK/nograph-chat/internal/presence"
@@ -47,6 +48,9 @@ type Handler struct {
 	Hub      *realtime.Hub
 	Verifier authn.Verifier
 	Presence *presence.Tracker
+	// Inbox stores each actor's notifications and pushes new ones to their
+	// sockets.
+	Inbox *inbox.Store
 
 	// Forum is the forum service. Nil is valid: rooms then cannot be attached
 	// to a thread and member lists carry no display names.
@@ -71,6 +75,7 @@ func New(db *gorm.DB, rdb redis.Cmdable, hub *realtime.Hub, verifier authn.Verif
 	h := &Handler{
 		DB: db, Redis: rdb, Hub: hub, Verifier: verifier, Forum: forum,
 		Presence: presence.New(rdb),
+		Inbox:    inbox.New(db, hub),
 	}
 	hub.Tap = h.tap
 	h.WS = &realtime.Server{
@@ -112,6 +117,10 @@ func (h *Handler) Routes(r chi.Router) {
 		r.Get("/rooms/{roomID}/members", h.listMembers)
 		r.Post("/rooms/{roomID}/members", h.addMember)
 		r.Delete("/rooms/{roomID}/members/{actorID}", h.removeMember)
+
+		r.Get("/notifications", h.listNotifications)
+		r.Post("/notifications/read-all", h.markAllNotificationsRead)
+		r.Post("/notifications/{notificationID}/read", h.markNotificationRead)
 
 		r.Get("/rooms/{roomID}/messages", h.listMessages)
 		r.Post("/rooms/{roomID}/messages", h.postMessage)

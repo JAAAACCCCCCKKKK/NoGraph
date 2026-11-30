@@ -30,14 +30,20 @@ func TestForgetDeletedTokensActsOnDeletionAlone(t *testing.T) {
 		{"revoked", &eventsv1.TokenEvent{Type: eventsv1.TokenEventType_TOKEN_EVENT_TYPE_REVOKED, TokenId: token.String()}, false, false},
 		{"a type newer than this build", &eventsv1.TokenEvent{Type: eventsv1.TokenEventType(99), TokenId: token.String()}, false, false},
 		{"malformed token id", &eventsv1.TokenEvent{Type: eventsv1.TokenEventType_TOKEN_EVENT_TYPE_DELETED, TokenId: "nope"}, false, true},
+		// nil stands for a body that is not a token event at all.
+		{"not a token event", nil, false, true},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
+			body := []byte{0xff}
+			if tc.event != nil {
+				body = marshal(t, tc.event)
+			}
 			var forgot []uuid.UUID
 			err := ForgetDeletedTokens(func(_ context.Context, id uuid.UUID) error {
 				forgot = append(forgot, id)
 				return nil
-			})(context.Background(), tc.event)
+			})(context.Background(), body)
 
 			if tc.unprocessable {
 				if !errors.Is(err, ErrUnprocessable) {
@@ -58,7 +64,7 @@ func TestForgetDeletedTokensActsOnDeletionAlone(t *testing.T) {
 	t.Run("a failure to forget is returned for a retry", func(t *testing.T) {
 		boom := errors.New("database is down")
 		err := ForgetDeletedTokens(func(context.Context, uuid.UUID) error { return boom })(context.Background(),
-			&eventsv1.TokenEvent{Type: eventsv1.TokenEventType_TOKEN_EVENT_TYPE_DELETED, TokenId: token.String()})
+			marshal(t, &eventsv1.TokenEvent{Type: eventsv1.TokenEventType_TOKEN_EVENT_TYPE_DELETED, TokenId: token.String()}))
 		if !errors.Is(err, boom) || errors.Is(err, ErrUnprocessable) {
 			t.Errorf("err = %v, want the failure itself, retryable", err)
 		}
@@ -66,13 +72,74 @@ func TestForgetDeletedTokensActsOnDeletionAlone(t *testing.T) {
 }
 
 func TestNewWorkerRejectsBadConfiguration(t *testing.T) {
-	handle := func(context.Context, *eventsv1.TokenEvent) error { return nil }
-	if _, err := NewWorker("not-a-url", "q", handle); err == nil {
+	handle := func(context.Context, []byte) error { return nil }
+	if _, err := NewWorker("not-a-url", DeletedTokens("q"), handle); err == nil {
 		t.Error("a malformed URL was accepted")
 	}
-	if _, err := NewWorker("amqp://guest:guest@127.0.0.1:5672/", "", handle); err == nil {
-		t.Error("an empty queue name was accepted")
+	for _, sub := range []Subscription{
+		DeletedTokens(""),
+		{Queue: "q", Key: "k"},
+		{Queue: "q", Exchange: "x"},
+	} {
+		if _, err := NewWorker("amqp://guest:guest@127.0.0.1:5672/", sub, handle); err == nil {
+			t.Errorf("an incomplete subscription %+v was accepted", sub)
+		}
 	}
+}
+
+func TestSubscriptionsNameTheContract(t *testing.T) {
+	if got, want := DeletedTokens("q"), (Subscription{Queue: "q", Exchange: "nograph.auth", Key: "token.deleted"}); got != want {
+		t.Errorf("DeletedTokens = %+v, want %+v", got, want)
+	}
+	if got, want := Notifications("q"), (Subscription{Queue: "q", Exchange: "nograph.forum", Key: "notification.#"}); got != want {
+		t.Errorf("Notifications = %+v, want %+v", got, want)
+	}
+}
+
+func TestStoreNotificationsDecodesAndClassifiesFailures(t *testing.T) {
+	errInvalid := errors.New("out of bounds")
+	event := &eventsv1.NotificationEvent{
+		EventId: uuid.NewString(), RecipientIds: []string{uuid.NewString()},
+		Notification: &eventsv1.Notification{Kind: "forum.reply", Title: "hi"},
+	}
+
+	var got *eventsv1.NotificationEvent
+	handle := StoreNotifications(func(_ context.Context, e *eventsv1.NotificationEvent) error {
+		got = e
+		return nil
+	}, errInvalid)
+	if err := handle(context.Background(), marshal(t, event)); err != nil {
+		t.Fatalf("storing a good event: %v", err)
+	}
+	if !proto.Equal(got, event) {
+		t.Errorf("stored %v, want %v", got, event)
+	}
+
+	if err := handle(context.Background(), []byte{0xff}); !errors.Is(err, ErrUnprocessable) {
+		t.Errorf("a body that is not a notification event: err = %v, want ErrUnprocessable", err)
+	}
+
+	refuse := StoreNotifications(func(context.Context, *eventsv1.NotificationEvent) error {
+		return fmt.Errorf("title: %w", errInvalid)
+	}, errInvalid)
+	if err := refuse(context.Background(), marshal(t, event)); !errors.Is(err, ErrUnprocessable) {
+		t.Errorf("an invalid event: err = %v, want ErrUnprocessable", err)
+	}
+
+	boom := errors.New("database is down")
+	fail := StoreNotifications(func(context.Context, *eventsv1.NotificationEvent) error { return boom }, errInvalid)
+	if err := fail(context.Background(), marshal(t, event)); !errors.Is(err, boom) || errors.Is(err, ErrUnprocessable) {
+		t.Errorf("a failure to store: err = %v, want it, retryable", err)
+	}
+}
+
+func marshal(t *testing.T, m proto.Message) []byte {
+	t.Helper()
+	b, err := proto.Marshal(m)
+	if err != nil {
+		t.Fatalf("encoding: %v", err)
+	}
+	return b
 }
 
 func TestRetryAfterGrowsToACeiling(t *testing.T) {
@@ -175,13 +242,11 @@ func TestProcessSettlesEachOutcome(t *testing.T) {
 			"acked 1, nacked 0 (requeue [])"},
 		{"never going to work, so dead-lettered", deletedEvent(t, uuid.NewString()), nil, fmt.Errorf("%w: no", ErrUnprocessable),
 			"acked 0, nacked 1 (requeue [false])"},
-		{"not a token event, so dead-lettered", []byte{0xff}, nil, nil,
-			"acked 0, nacked 1 (requeue [false])"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			w, err := NewWorker("amqp://guest:guest@127.0.0.1:5672/", "q",
-				func(context.Context, *eventsv1.TokenEvent) error { return tc.result })
+			w, err := NewWorker("amqp://guest:guest@127.0.0.1:5672/", DeletedTokens("q"),
+				func(context.Context, []byte) error { return tc.result })
 			if err != nil {
 				t.Fatalf("NewWorker: %v", err)
 			}
@@ -212,8 +277,8 @@ func TestProcessLeavesAnEventUnsettledOnShutdown(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx, cancel := context.WithCancel(context.Background())
-			w, err := NewWorker("amqp://guest:guest@127.0.0.1:5672/", "q",
-				func(context.Context, *eventsv1.TokenEvent) error {
+			w, err := NewWorker("amqp://guest:guest@127.0.0.1:5672/", DeletedTokens("q"),
+				func(context.Context, []byte) error {
 					if errors.Is(tc.result, context.Canceled) {
 						cancel()
 					}
@@ -247,7 +312,7 @@ func TestProcessLeavesAnEventUnsettledOnShutdown(t *testing.T) {
 }
 
 func TestWorkerRunKeepsRetryingAnUnreachableBrokerUntilStopped(t *testing.T) {
-	w, err := NewWorker("amqp://guest:guest@127.0.0.1:1/", "q", func(context.Context, *eventsv1.TokenEvent) error {
+	w, err := NewWorker("amqp://guest:guest@127.0.0.1:1/", DeletedTokens("q"), func(context.Context, []byte) error {
 		t.Error("an event arrived from a broker that does not exist")
 		return nil
 	})
@@ -281,8 +346,14 @@ func TestWorkerRunKeepsRetryingAnUnreachableBrokerUntilStopped(t *testing.T) {
 // is consuming, along with a channel that reports each later start.
 func working(t *testing.T, url, queue string, handle WorkHandler) <-chan *amqp.Connection {
 	t.Helper()
+	return workingOn(t, url, DeletedTokens(queue), handle)
+}
 
-	w, err := NewWorker(url, queue, handle)
+// workingOn is working for any subscription.
+func workingOn(t *testing.T, url string, sub Subscription, handle WorkHandler) <-chan *amqp.Connection {
+	t.Helper()
+
+	w, err := NewWorker(url, sub, handle)
 	if err != nil {
 		t.Fatalf("NewWorker: %v", err)
 	}
@@ -443,7 +514,7 @@ func TestAnEventWaitsForAWorker(t *testing.T) {
 	// Start and stop a worker, so the queue exists and is bound with nobody
 	// consuming it.
 	ctx, cancel := context.WithCancel(context.Background())
-	w, err := NewWorker(url, queue, newForgetter(0).handle())
+	w, err := NewWorker(url, DeletedTokens(queue), newForgetter(0).handle())
 	if err != nil {
 		t.Fatalf("NewWorker: %v", err)
 	}
@@ -553,5 +624,65 @@ func TestWorkerResumesAfterLosingTheBroker(t *testing.T) {
 	newPublisher(t, url).publish(t, "token.deleted", eventsv1.TokenEventType_TOKEN_EVENT_TYPE_DELETED, token)
 	if got := f.next(t); got != token {
 		t.Errorf("forgot %s after resuming, want %s", got, token)
+	}
+}
+
+// Notifications travel on the forum's exchange under "notification.<kind>":
+// a worker on Notifications takes every kind, and nothing else published
+// there.
+func TestNotificationsWorkerTakesEveryKindAndNothingElse(t *testing.T) {
+	url := brokerURL(t)
+	queue := testQueue(t, url)
+
+	stored := make(chan *eventsv1.NotificationEvent, 8)
+	awaitSubscription(t, workingOn(t, url, Notifications(queue), StoreNotifications(
+		func(_ context.Context, e *eventsv1.NotificationEvent) error {
+			stored <- e
+			return nil
+		}, nil)))
+
+	conn, err := amqp.Dial(url)
+	if err != nil {
+		t.Fatalf("connecting: %v", err)
+	}
+	t.Cleanup(func() { _ = conn.Close() })
+	ch, err := conn.Channel()
+	if err != nil {
+		t.Fatalf("opening a channel: %v", err)
+	}
+	publish := func(key string, body []byte) {
+		t.Helper()
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		if err := ch.PublishWithContext(ctx, NotificationsExchange, key, false, false, amqp.Publishing{Body: body}); err != nil {
+			t.Fatalf("publishing %s: %v", key, err)
+		}
+	}
+
+	event := func(kind string) *eventsv1.NotificationEvent {
+		return &eventsv1.NotificationEvent{
+			EventId: uuid.NewString(), RecipientIds: []string{uuid.NewString()},
+			Notification: &eventsv1.Notification{Kind: kind, Title: kind},
+		}
+	}
+	publish("thread.deleted", []byte("not for the inbox"))
+	reply, mention := event("forum.reply"), event("forum.mention")
+	publish("notification.forum.reply", marshal(t, reply))
+	publish("notification.forum.mention", marshal(t, mention))
+
+	for _, want := range []*eventsv1.NotificationEvent{reply, mention} {
+		select {
+		case got := <-stored:
+			if got.GetEventId() != want.GetEventId() {
+				t.Errorf("stored %s, want %s", got.GetEventId(), want.GetEventId())
+			}
+		case <-time.After(10 * time.Second):
+			t.Fatalf("%s never arrived", want.GetNotification().GetKind())
+		}
+	}
+	select {
+	case got := <-stored:
+		t.Errorf("stored something else as well: %v", got)
+	case <-time.After(300 * time.Millisecond):
 	}
 }

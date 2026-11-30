@@ -242,8 +242,18 @@ This service is also a client:
 | Calls | When | If it fails |
 | --- | --- | --- |
 | `AuthService.VerifyToken` | Every authenticated request; every socket, on an interval | The request is refused with 503 |
-| `ChatService.Notify` | Someone replies to another actor's thread | Logged; the reply still succeeds |
+| `ChatService.Notify` | Someone replies to another actor's thread, and `AMQP_URL` is unset | Logged; the reply still succeeds, and the notification is lost |
 | `ChatService.GetPresence` | `GET /profiles/{actorID}` | `online` is omitted |
+
+With `AMQP_URL` set, a reply's notification does not use `Notify`. It is
+written to the `outbox_events` table in the reply's own transaction, so it
+exists exactly when the reply does, and a relay publishes it to the
+`nograph.forum` exchange as `notification.forum.reply`, for chat to store in
+the thread author's inbox. Neither chat being down nor this service stopping
+right after the reply loses it. It is published as mandatory: until chat has
+declared the queue that takes it, the broker returns it and it stays in the
+outbox, rather than being confirmed and dropped. A row that lingers in
+`outbox_events` means exactly that, or that the broker is unreachable.
 
 ## Running
 

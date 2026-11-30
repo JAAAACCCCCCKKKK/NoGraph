@@ -18,6 +18,7 @@ import (
 	"github.com/JAAAACCCCCCKKKK/nograph-forum/internal/authn/authntest"
 	"github.com/JAAAACCCCCCKKKK/nograph-forum/internal/config"
 	"github.com/JAAAACCCCCCKKKK/nograph-forum/internal/models"
+	"github.com/JAAAACCCCCCKKKK/nograph-forum/internal/outbox"
 	chatv1 "github.com/JAAAACCCCCCKKKK/nograph-forum/internal/pb/nograph/chat/v1"
 	"github.com/JAAAACCCCCCKKKK/nograph-forum/internal/realtime"
 	"github.com/JAAAACCCCCCKKKK/nograph-forum/internal/testdb"
@@ -97,6 +98,13 @@ func newEnv(t *testing.T) *env {
 // is how a test puts the service in front of a database that is down.
 func newEnvWithDB(t *testing.T, db *gorm.DB) *env {
 	t.Helper()
+	return newEnvWithOutbox(t, db, nil)
+}
+
+// newEnvWithOutbox is the service as it runs with a broker configured:
+// notifications go through ob rather than chat's Notify RPC.
+func newEnvWithOutbox(t *testing.T, db *gorm.DB, ob *outbox.Outbox) *env {
+	t.Helper()
 
 	mr := miniredis.RunT(t)
 	rdb := redis.NewClient(&redis.Options{Addr: mr.Addr()})
@@ -111,7 +119,7 @@ func newEnvWithDB(t *testing.T, db *gorm.DB) *env {
 
 	e := &env{t: t, db: db, auth: authntest.New(), chat: &stubChat{online: map[string]bool{}}}
 	handler, forumH := api.NewRouter(&api.Server{
-		DB: db, Redis: rdb, Hub: hub, Verifier: e.auth, Chat: e.chat,
+		DB: db, Redis: rdb, Hub: hub, Verifier: e.auth, Chat: e.chat, Outbox: ob,
 		// High enough that no test trips the limiter by accident.
 		Cfg: &config.Config{RateLimitRPS: 1000, RateLimitBurst: 1000, WSReverifyInterval: time.Hour},
 	})

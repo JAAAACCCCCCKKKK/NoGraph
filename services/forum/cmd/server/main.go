@@ -17,6 +17,7 @@ import (
 	"github.com/JAAAACCCCCCKKKK/nograph-forum/internal/config"
 	"github.com/JAAAACCCCCCKKKK/nograph-forum/internal/db"
 	"github.com/JAAAACCCCCCKKKK/nograph-forum/internal/events"
+	"github.com/JAAAACCCCCCKKKK/nograph-forum/internal/outbox"
 	authv1 "github.com/JAAAACCCCCCKKKK/nograph-forum/internal/pb/nograph/auth/v1"
 	chatv1 "github.com/JAAAACCCCCCKKKK/nograph-forum/internal/pb/nograph/chat/v1"
 	"github.com/JAAAACCCCCCKKKK/nograph-forum/internal/realtime"
@@ -105,11 +106,44 @@ func run(parent context.Context) error {
 		defer func() { _ = chatConn.Close() }()
 		chat = chatv1.NewChatServiceClient(chatConn)
 	} else {
-		log.Println("CHAT_GRPC_ADDR is not set: reply notifications and presence are disabled")
+		log.Println("CHAT_GRPC_ADDR is not set: presence is disabled, and without AMQP_URL so are reply notifications")
+	}
+
+	// With a broker, reply notifications go through the outbox: recorded with
+	// the reply, relayed to chat through RabbitMQ, and stored in the
+	// recipient's inbox even if chat is down when the reply is made. Without
+	// one they go to chat's Notify RPC, best effort.
+	var notifications *outbox.Outbox
+	if cfg.AMQPURL != "" {
+		publisher, err := outbox.NewAMQPPublisher(cfg.AMQPURL)
+		if err != nil {
+			return err
+		}
+		notifications = outbox.New(gormDB, publisher)
+
+		// A context of its own rather than ctx: the relay has to outlive the
+		// shutdown signal, so that notifications recorded by requests still
+		// draining are sent before the process exits. It is stopped by the
+		// deferred call below, which runs after both servers have drained
+		// and before the database is closed.
+		relayCtx, stopRelay := context.WithCancel(context.Background())
+		relayDone := make(chan struct{})
+		go func() {
+			defer close(relayDone)
+			notifications.Run(relayCtx)
+		}()
+		defer func() {
+			stopRelay()
+			<-relayDone
+			if err := publisher.Close(); err != nil {
+				log.Printf("closing broker connection: %v", err)
+			}
+		}()
 	}
 
 	handler, forumH := api.NewRouter(&api.Server{
 		DB: gormDB, Cfg: cfg, Redis: redisClient, Hub: hub, Verifier: verifier, Chat: chat,
+		Outbox: notifications,
 	})
 
 	// Token events are optional. They shorten how long a token that has been
@@ -124,7 +158,7 @@ func run(parent context.Context) error {
 		listener.OnSubscribed = events.CatchUp(hub)
 		go listener.Run(ctx)
 
-		worker, err := events.NewWorker(cfg.AMQPURL, authEventsQueue, events.ForgetDeletedTokens(forumH.ForgetActor))
+		worker, err := events.NewWorker(cfg.AMQPURL, events.DeletedTokens(authEventsQueue), events.ForgetDeletedTokens(forumH.ForgetActor))
 		if err != nil {
 			return err
 		}

@@ -2,11 +2,13 @@ package rpc
 
 import (
 	"context"
+	"errors"
 	"log"
+	"time"
 
+	"github.com/JAAAACCCCCCKKKK/nograph-chat/internal/inbox"
 	chatv1 "github.com/JAAAACCCCCCKKKK/nograph-chat/internal/pb/nograph/chat/v1"
 	"github.com/JAAAACCCCCCKKKK/nograph-chat/internal/presence"
-	"github.com/JAAAACCCCCCKKKK/nograph-chat/internal/realtime"
 	"github.com/google/uuid"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
@@ -14,42 +16,29 @@ import (
 )
 
 // maxBatch caps how many actors one call may name.
-const maxBatch = 200
-
-// Limits on a notification's text. It is shown to a person, so it is bounded
-// like anything else a person is shown.
-const (
-	maxNotificationTitle = 200
-	maxNotificationBody  = 500
-	maxNotificationLink  = 500
-	maxNotificationKind  = 64
-)
+const maxBatch = inbox.MaxRecipients
 
 // NewChatServer builds the gRPC server other NoGraph services call.
-func NewChatServer(hub *realtime.Hub, tracker *presence.Tracker, secret string) *grpc.Server {
+func NewChatServer(store *inbox.Store, tracker *presence.Tracker, secret string) *grpc.Server {
 	srv := NewServer(secret, chatv1.ChatService_ServiceDesc.ServiceName)
-	chatv1.RegisterChatServiceServer(srv, &chatServer{hub: hub, presence: tracker})
+	chatv1.RegisterChatServiceServer(srv, &chatServer{inbox: store, presence: tracker})
 	return srv
 }
 
 type chatServer struct {
 	chatv1.UnimplementedChatServiceServer
-	hub      *realtime.Hub
+	inbox    *inbox.Store
 	presence *presence.Tracker
 }
 
-// notificationDTO is the payload of the "notification" frame a socket
-// receives.
-type notificationDTO struct {
-	Kind  string `json:"kind"`
-	Title string `json:"title"`
-	Body  string `json:"body"`
-	Link  string `json:"link"`
-}
-
-// Notify pushes a notification to the recipients' open sockets, on whichever
-// replicas hold them. Nothing is stored: a recipient with no socket open
-// misses it, and the caller is told how many were online.
+// Notify stores a notification in each recipient's inbox and pushes it to
+// the sockets they have open, on whichever replicas hold them. It is how the
+// forum notifies when it has no broker; with one, the same notification
+// arrives through RabbitMQ instead and is stored the same way.
+//
+// Each call is a notification of its own: unlike one from the broker there
+// is no event ID to recognise a retry by, so a caller that retries may store
+// it twice. The response says how many recipients were online.
 func (s *chatServer) Notify(ctx context.Context, req *chatv1.NotifyRequest) (*chatv1.NotifyResponse, error) {
 	ids, err := parseActorIDs(req.GetActorIds())
 	if err != nil {
@@ -57,31 +46,22 @@ func (s *chatServer) Notify(ctx context.Context, req *chatv1.NotifyRequest) (*ch
 	}
 
 	n := req.GetNotification()
-	if n.GetKind() == "" || n.GetTitle() == "" {
-		return nil, status.Error(codes.InvalidArgument, "notification needs a kind and a title")
-	}
-	if len(n.GetKind()) > maxNotificationKind || len(n.GetTitle()) > maxNotificationTitle ||
-		len(n.GetBody()) > maxNotificationBody || len(n.GetLink()) > maxNotificationLink {
-		return nil, status.Error(codes.InvalidArgument, "notification text is too long")
+	_, err = s.inbox.Deliver(ctx, uuid.New(), ids, inbox.Notification{
+		Kind: n.GetKind(), Title: n.GetTitle(), Body: n.GetBody(), Link: n.GetLink(),
+	}, time.Now())
+	switch {
+	case errors.Is(err, inbox.ErrInvalid):
+		return nil, status.Error(codes.InvalidArgument, err.Error())
+	case err != nil:
+		log.Printf("rpc: storing notification: %v", err)
+		return nil, status.Error(codes.Unavailable, "could not store notification")
 	}
 	if len(ids) == 0 {
 		return &chatv1.NotifyResponse{}, nil
 	}
 
-	topics := make([]string, 0, len(ids))
-	for _, id := range ids {
-		topics = append(topics, "actor:"+id.String())
-	}
-	err = s.hub.PublishTo(ctx, topics, "notification", notificationDTO{
-		Kind: n.GetKind(), Title: n.GetTitle(), Body: n.GetBody(), Link: n.GetLink(),
-	})
-	if err != nil {
-		log.Printf("rpc: publishing notification: %v", err)
-		return nil, status.Error(codes.Unavailable, "could not publish notification")
-	}
-
-	// Reported after the publish, and best effort: the push has gone out, so
-	// a failure to count must not be reported as a failure to notify.
+	// Reported after the notification is stored, and best effort: a failure
+	// to count must not be reported as a failure to notify.
 	online, err := s.presence.Online(ctx, ids)
 	if err != nil {
 		log.Printf("rpc: counting online recipients: %v", err)

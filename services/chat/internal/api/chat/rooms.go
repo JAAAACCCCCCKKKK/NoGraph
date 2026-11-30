@@ -355,7 +355,8 @@ func (h *Handler) removeFromRoom(w http.ResponseWriter, r *http.Request, a acces
 // ForgetActor takes an actor whose token has been deleted out of every room
 // it belonged to, exactly as if it had left each one: the rooms' other
 // members are sent member.left. A private room it owned is left without an
-// owner, as it would be had the owner walked out.
+// owner, as it would be had the owner walked out. Its notification inbox is
+// deleted.
 //
 // Direct rooms are the exception, as they are for leaving: one is defined by
 // its two members, and the person on the other side keeps the conversation
@@ -384,6 +385,11 @@ func (h *Handler) ForgetActor(ctx context.Context, actor uuid.UUID) error {
 		if err := tx.Exec(
 			"INSERT INTO forgotten_actors (actor_id) VALUES (?) ON CONFLICT DO NOTHING", actor,
 		).Error; err != nil {
+			return err
+		}
+		// The inbox goes too: it is addressed to an actor that no longer
+		// exists, and the trigger on notifications keeps it from refilling.
+		if err := tx.Where("actor_id = ?", actor).Delete(&models.Notification{}).Error; err != nil {
 			return err
 		}
 		return tx.Raw(`

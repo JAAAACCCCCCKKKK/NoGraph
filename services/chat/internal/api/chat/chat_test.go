@@ -149,7 +149,7 @@ func newReplica(t *testing.T, db *gorm.DB, redisAddr string, auth *authntest.Fak
 	e.url = ts.URL
 
 	lis := bufconn.Listen(1 << 16)
-	grpcServer := rpc.NewChatServer(hub, chatH.Presence, "")
+	grpcServer := rpc.NewChatServer(chatH.Inbox, chatH.Presence, "")
 	go func() { _ = grpcServer.Serve(lis) }()
 	t.Cleanup(grpcServer.Stop)
 

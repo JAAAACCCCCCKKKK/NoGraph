@@ -69,3 +69,19 @@ type Message struct {
 
 // TableName pins the table name.
 func (Message) TableName() string { return "messages" }
+
+// Notification is one entry in an actor's inbox.
+type Notification struct {
+	ID         int64     `gorm:"primaryKey"`
+	ActorID    uuid.UUID `gorm:"type:uuid;not null"`
+	EventID    uuid.UUID `gorm:"type:uuid;not null"`
+	Kind       string    `gorm:"not null"`
+	Title      string    `gorm:"not null"`
+	Body       string    `gorm:"not null"`
+	Link       string    `gorm:"not null"`
+	OccurredAt time.Time `gorm:"not null"`
+	CreatedAt  time.Time `gorm:"not null;default:now()"`
+	ReadAt     *time.Time
+}
+
+func (Notification) TableName() string { return "notifications" }
