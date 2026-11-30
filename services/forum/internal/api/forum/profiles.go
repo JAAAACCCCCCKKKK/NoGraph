@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/JAAAACCCCCCKKKK/nograph-forum/internal/api/httpx"
+	"github.com/JAAAACCCCCCKKKK/nograph-forum/internal/authn"
 	"github.com/JAAAACCCCCCKKKK/nograph-forum/internal/models"
 	chatv1 "github.com/JAAAACCCCCCKKKK/nograph-forum/internal/pb/nograph/chat/v1"
 	"github.com/go-chi/chi/v5"
@@ -83,6 +84,12 @@ func (h *Handler) putMyProfile(w http.ResponseWriter, r *http.Request) {
 			httpx.WriteError(w, http.StatusConflict, "that display name is taken")
 			return
 		}
+		if _, gone := forgottenActor(err); gone {
+			// The token was deleted after this request was verified, and the
+			// forum has already forgotten it. The answer auth would now give.
+			authn.WriteError(w, authn.ErrInvalidToken)
+			return
+		}
 		httpx.ServerError(w, "saving profile", err)
 		return
 	}
@@ -95,14 +102,34 @@ func (h *Handler) putMyProfile(w http.ResponseWriter, r *http.Request) {
 // replied to them - and show no name from now on, as an author who never set
 // a profile does.
 //
+// The actor is also recorded as forgotten, and from then on the database
+// refuses to write a profile for it. That covers a request the token made
+// just before it was deleted that reaches the database only now; the actor's
+// lock, taken first and held to the commit, makes sure such a request either
+// finishes before this removal or sees the record (migration
+// 000002_forgotten_actors).
+//
 // It runs once for each token.deleted event, at least once, so it is safe to
-// repeat: a profile that is already gone is nothing to do.
+// repeat: an actor already forgotten is nothing to do.
 func (h *Handler) ForgetActor(ctx context.Context, actor uuid.UUID) error {
-	res := h.DB.WithContext(ctx).Where("actor_id = ?", actor).Delete(&models.Profile{})
-	if res.Error != nil {
-		return fmt.Errorf("deleting the profile of %s: %w", actor, res.Error)
+	var removed int64
+	err := h.DB.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		if err := tx.Exec("SELECT lock_actor(?)", actor).Error; err != nil {
+			return err
+		}
+		if err := tx.Exec(
+			"INSERT INTO forgotten_actors (actor_id) VALUES (?) ON CONFLICT DO NOTHING", actor,
+		).Error; err != nil {
+			return err
+		}
+		res := tx.Where("actor_id = ?", actor).Delete(&models.Profile{})
+		removed = res.RowsAffected
+		return res.Error
+	})
+	if err != nil {
+		return fmt.Errorf("forgetting %s: %w", actor, err)
 	}
-	if res.RowsAffected > 0 {
+	if removed > 0 {
 		log.Printf("forum: removed the profile of deleted token %s", actor)
 	}
 	return nil

@@ -45,7 +45,7 @@ A Go platform of three independent services â€” authentication, forum and chat â
 - **Instant Disconnect**: When a token is suspended, revoked or deleted, auth announces it and forum and chat close that token's open sockets at once, on whichever replicas hold them
 - **Outbox on the Publishing Side**: Auth writes each event to an outbox table in the same transaction as the change, and relays it once the broker confirms; while RabbitMQ is down events wait in Postgres instead of being dropped
 - **Catching Up After an Outage**: A forum or chat replica that was disconnected from the broker when an event went out misses it, so each time it subscribes again it has every open socket re-verify within a few seconds; the periodic re-verify below remains the backstop
-- **Deleted Tokens Are Forgotten**: A deleted token's forum profile is removed, freeing its display name, and it is taken out of its public and private chat rooms. Posts and messages stay. This runs once per service, from a durable queue every replica shares, with retries and a dead-letter queue
+- **Deleted Tokens Are Forgotten**: A deleted token's forum profile is removed, freeing its display name, and it is taken out of its public and private chat rooms. Posts and messages stay. This runs once per service, from a durable queue every replica shares, with retries and a dead-letter queue. A forgotten token can never get a profile or a membership back: a database trigger and a per-actor lock refuse it, including a request the token made just before it was deleted
 - **A Prompt, Not an Authority**: No request is admitted or refused because of an event; whether a token is good is still decided by asking auth
 - **Optional**: Without `AMQP_URL` nothing is published or consumed and everything else works as before
 
@@ -322,7 +322,7 @@ The message body is the protobuf in [`proto/nograph/events/v1`](proto/nograph/ev
 Two kinds of queue, for two kinds of work:
 
 - **Closing sockets** has to happen on every replica, because any of them may hold the token's sockets, and only on replicas that are running. So each replica binds a temporary queue of its own. Closing a socket needlessly costs a reconnect. A replica that was cut off from the broker missed what was sent meanwhile, so on resubscribing it re-verifies every open socket.
-- **Forgetting a deleted token** has to happen once per service, and must not be lost to a deploy. So each service has one durable quorum queue that all its replicas consume. An event leaves it only once the rows are gone. A failure is retried after a pause that grows from a second to a minute, and after 20 deliveries the event moves to `<queue>.dead` for someone to inspect. Deletion is final, which is what makes acting on the event safe without asking auth again.
+- **Forgetting a deleted token** has to happen once per service, and must not be lost to a deploy. So each service has one durable quorum queue that all its replicas consume. An event leaves it only once the rows are gone. A failure is retried after a pause that grows from a second to a minute, and after 20 deliveries the event moves to `<queue>.dead` for someone to inspect. Deletion is final, which is what makes acting on the event safe without asking auth again. Each service also records the actors it has forgotten, and a trigger refuses any new profile or membership for them. The trigger and the cleanup serialise on a per-actor lock, so a request verified just before the deletion cannot slip a row in after the cleanup.
 
 ### 7. Service Monitoring
 ```bash

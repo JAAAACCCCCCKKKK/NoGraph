@@ -214,6 +214,15 @@ from a second to a minute; after 20 deliveries the event is moved to
 `forum.auth-events.dead` for someone to look at. The work is safe to repeat,
 since delivery is at least once.
 
+A forgotten token cannot get its profile back. The forum records every actor
+it has forgotten (`forgotten_actors`), and a trigger on `profiles` refuses to
+write one for them. That matters for a request the token made just before it
+was deleted: verified while the token was good, it can reach the database
+after the cleanup, and it is answered `401`, as auth would now answer it,
+instead of leaving a profile behind. The trigger and the cleanup take the same
+per-actor lock first, so a write that is already under way finishes before the
+cleanup removes it. Migration `000002_forgotten_actors` has the details.
+
 ## gRPC
 
 `nograph.forum.v1.ForumService` on `GRPC_PORT`, for other NoGraph services.

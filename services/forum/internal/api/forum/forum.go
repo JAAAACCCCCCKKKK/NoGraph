@@ -279,6 +279,21 @@ func isUniqueViolation(err error) bool {
 	return errors.As(err, &pgErr) && pgErr.Code == "23505"
 }
 
+// forgottenActorCode is the SQLSTATE the database raises when a write names
+// an actor the forum has forgotten; see migration 000002_forgotten_actors.
+const forgottenActorCode = "NGFA1"
+
+// forgottenActor reports whether err is the database refusing a write because
+// it names a forgotten actor, and which actor that was.
+func forgottenActor(err error) (uuid.UUID, bool) {
+	var pgErr *pgconn.PgError
+	if !errors.As(err, &pgErr) || pgErr.Code != forgottenActorCode {
+		return uuid.Nil, false
+	}
+	id, err := uuid.Parse(pgErr.Detail)
+	return id, err == nil
+}
+
 // boardTopic and threadTopic name the two kinds of topic a socket can
 // subscribe to.
 func boardTopic(slug string) string   { return "board:" + slug }

@@ -315,6 +315,39 @@ func isUniqueViolation(err error) bool {
 	return errors.As(err, &pgErr) && pgErr.Code == "23505"
 }
 
+// forgottenActorCode is the SQLSTATE the database raises when a write names
+// an actor chat has forgotten; see migration 000002_forgotten_actors.
+const forgottenActorCode = "NGFA1"
+
+// forgottenActor reports whether err is the database refusing a write because
+// it names a forgotten actor, and which actor that was.
+func forgottenActor(err error) (uuid.UUID, bool) {
+	var pgErr *pgconn.PgError
+	if !errors.As(err, &pgErr) || pgErr.Code != forgottenActorCode {
+		return uuid.Nil, false
+	}
+	id, err := uuid.Parse(pgErr.Detail)
+	return id, err == nil
+}
+
+// refuseForgotten answers a write the database turned away because it named
+// a forgotten actor, and reports whether it did. If the actor is the caller,
+// their token was deleted after this request was verified, and they get the
+// answer auth would now give. If it is someone they named, that actor no
+// longer exists.
+func refuseForgotten(w http.ResponseWriter, r *http.Request, err error) bool {
+	id, gone := forgottenActor(err)
+	if !gone {
+		return false
+	}
+	if id == actor(r).ID {
+		authn.WriteError(w, authn.ErrInvalidToken)
+	} else {
+		httpx.WriteError(w, http.StatusBadRequest, "that actor no longer exists")
+	}
+	return true
+}
+
 // roomTopic carries everything that happens in a room; actorTopic carries
 // what is addressed to one person, whichever rooms they are in.
 func roomTopic(id uuid.UUID) string  { return "room:" + id.String() }

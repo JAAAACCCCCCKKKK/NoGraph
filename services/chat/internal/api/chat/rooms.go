@@ -133,6 +133,9 @@ func (h *Handler) createRoom(w http.ResponseWriter, r *http.Request) {
 			httpx.WriteError(w, http.StatusConflict, "this thread already has a room")
 			return
 		}
+		if refuseForgotten(w, r, err) {
+			return
+		}
 		httpx.ServerError(w, "creating room", err)
 		return
 	}
@@ -211,10 +214,17 @@ func (h *Handler) openDirect(w http.ResponseWriter, r *http.Request) {
 			return err
 		}
 		// Neither is the owner: a direct room belongs to both, and neither
-		// can remove the other from it.
+		// can remove the other from it. Written in a fixed order - the
+		// dm_key's - because each row takes its actor's lock (migration
+		// 000002_forgotten_actors), and two transactions that each take two
+		// locks must take them in the same order.
+		first, second := caller.ID, peer
+		if first.String() > second.String() {
+			first, second = second, first
+		}
 		return tx.Create(&[]models.RoomMember{
-			{RoomID: room.ID, ActorID: caller.ID, Role: models.RoleMember},
-			{RoomID: room.ID, ActorID: peer, Role: models.RoleMember},
+			{RoomID: room.ID, ActorID: first, Role: models.RoleMember},
+			{RoomID: room.ID, ActorID: second, Role: models.RoleMember},
 		}).Error
 	})
 	if isUniqueViolation(err) {
@@ -233,6 +243,9 @@ func (h *Handler) openDirect(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err != nil {
+		if refuseForgotten(w, r, err) {
+			return
+		}
 		httpx.ServerError(w, "creating direct room", err)
 		return
 	}
@@ -281,6 +294,9 @@ func (h *Handler) joinRoom(w http.ResponseWriter, r *http.Request) {
 
 	added, err := h.insertMember(r.Context(), a.room.ID, caller.ID)
 	if err != nil {
+		if refuseForgotten(w, r, err) {
+			return
+		}
 		httpx.ServerError(w, "joining room", err)
 		return
 	}
@@ -346,6 +362,14 @@ func (h *Handler) removeFromRoom(w http.ResponseWriter, r *http.Request, a acces
 // whole. Messages stay everywhere, since they are part of other people's
 // conversations.
 //
+// The actor is also recorded as forgotten, and from then on the database
+// refuses any new membership for it, in any room and whoever asks. That
+// covers a request the token made just before it was deleted that reaches the
+// database only now, and anyone naming the actor later. The actor's lock,
+// taken first and held to the commit, makes sure a write in flight either
+// finishes before this removal or sees the record (migration
+// 000002_forgotten_actors).
+//
 // It runs once for each token.deleted event, at least once, so it is safe to
 // repeat: memberships that are already gone are nothing to do, and announce
 // nothing. The announcement follows the commit, so a crash between the two
@@ -353,14 +377,24 @@ func (h *Handler) removeFromRoom(w http.ResponseWriter, r *http.Request, a acces
 // after a reconnect, as they do for any missed push.
 func (h *Handler) ForgetActor(ctx context.Context, actor uuid.UUID) error {
 	var left []struct{ RoomID uuid.UUID }
-	err := h.DB.WithContext(ctx).Raw(`
-		DELETE FROM room_members AS m
-		USING rooms AS r
-		WHERE m.room_id = r.id AND m.actor_id = ? AND r.kind <> ?
-		RETURNING m.room_id`, actor, models.KindDirect).
-		Scan(&left).Error
+	err := h.DB.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		if err := tx.Exec("SELECT lock_actor(?)", actor).Error; err != nil {
+			return err
+		}
+		if err := tx.Exec(
+			"INSERT INTO forgotten_actors (actor_id) VALUES (?) ON CONFLICT DO NOTHING", actor,
+		).Error; err != nil {
+			return err
+		}
+		return tx.Raw(`
+			DELETE FROM room_members AS m
+			USING rooms AS r
+			WHERE m.room_id = r.id AND m.actor_id = ? AND r.kind <> ?
+			RETURNING m.room_id`, actor, models.KindDirect).
+			Scan(&left).Error
+	})
 	if err != nil {
-		return fmt.Errorf("removing the memberships of %s: %w", actor, err)
+		return fmt.Errorf("forgetting %s: %w", actor, err)
 	}
 
 	for _, room := range left {

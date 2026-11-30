@@ -144,6 +144,9 @@ func (h *Handler) addMember(w http.ResponseWriter, r *http.Request) {
 
 	added, err := h.insertMember(r.Context(), a.room.ID, target)
 	if err != nil {
+		if refuseForgotten(w, r, err) {
+			return
+		}
 		httpx.ServerError(w, "adding member", err)
 		return
 	}

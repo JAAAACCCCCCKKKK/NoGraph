@@ -64,7 +64,7 @@ Errors are always `{"error": "…"}`.
 | `GET` | `/rooms` | Rooms you are in → `{"rooms": [Room]}` |
 | `POST` | `/rooms` | Body `{name, kind?, thread_id?}` → `201 Room`. You become its owner. |
 | `GET` | `/rooms/public` | Public rooms, newest first. `?thread_id=` finds the room for a forum thread. |
-| `POST` | `/dms` | Body `{actor_id}` → the direct room with that actor: `201` if new, `200` if it existed. |
+| `POST` | `/dms` | Body `{actor_id}` → the direct room with that actor: `201` if new, `200` if it existed. `400` if that actor's token was deleted and no room existed. |
 | `GET` | `/rooms/{id}` | `Room` |
 | `POST` | `/rooms/{id}/join` | Public rooms only → `Room` |
 | `POST` | `/rooms/{id}/leave` | `204` |
@@ -89,7 +89,7 @@ have only one room.
 | | | |
 | --- | --- | --- |
 | `GET` | `/rooms/{id}/members` | `{"members": [Member]}` |
-| `POST` | `/rooms/{id}/members` | Owner only. Body `{actor_id}` → `204` |
+| `POST` | `/rooms/{id}/members` | Owner only. Body `{actor_id}` → `204`; `400` if that actor's token was deleted |
 | `DELETE` | `/rooms/{id}/members/{actorID}` | Yourself, or anyone if you are the owner or hold `chat.moderate` → `204` |
 
 ```json
@@ -235,6 +235,17 @@ failure, such as the database being down, is retried after a pause that grows
 from a second to a minute; after 20 deliveries the event is moved to
 `chat.auth-events.dead` for someone to look at. The work is safe to repeat,
 since delivery is at least once.
+
+A forgotten token gets no new membership, in any kind of room. Chat records
+every actor it has forgotten (`forgotten_actors`), and a trigger on
+`room_members` refuses to write one for them. A request the token made just
+before it was deleted, verified while the token was good, can reach the
+database after the cleanup: it is answered `401`, as auth would now answer it,
+instead of leaving a membership behind. Anyone else naming the actor - adding
+it to a private room, opening a direct room with it - gets `400`. The trigger
+and the cleanup take the same per-actor lock first, so a write that is already
+under way finishes before the cleanup removes it. Migration
+`000002_forgotten_actors` has the details.
 
 ## gRPC
 
