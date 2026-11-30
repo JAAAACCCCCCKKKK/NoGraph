@@ -3,6 +3,7 @@ package chat
 import (
 	"context"
 	"errors"
+	"fmt"
 	"log"
 	"net/http"
 
@@ -333,4 +334,40 @@ func (h *Handler) removeFromRoom(w http.ResponseWriter, r *http.Request, a acces
 	h.Hub.Emit(r.Context(), roomTopic(a.room.ID), "member.left",
 		memberEvent{RoomID: a.room.ID, ActorID: target})
 	w.WriteHeader(http.StatusNoContent)
+}
+
+// ForgetActor takes an actor whose token has been deleted out of every room
+// it belonged to, exactly as if it had left each one: the rooms' other
+// members are sent member.left. A private room it owned is left without an
+// owner, as it would be had the owner walked out.
+//
+// Direct rooms are the exception, as they are for leaving: one is defined by
+// its two members, and the person on the other side keeps the conversation
+// whole. Messages stay everywhere, since they are part of other people's
+// conversations.
+//
+// It runs once for each token.deleted event, at least once, so it is safe to
+// repeat: memberships that are already gone are nothing to do, and announce
+// nothing. The announcement follows the commit, so a crash between the two
+// loses the push, not the removal - clients re-read membership over REST
+// after a reconnect, as they do for any missed push.
+func (h *Handler) ForgetActor(ctx context.Context, actor uuid.UUID) error {
+	var left []struct{ RoomID uuid.UUID }
+	err := h.DB.WithContext(ctx).Raw(`
+		DELETE FROM room_members AS m
+		USING rooms AS r
+		WHERE m.room_id = r.id AND m.actor_id = ? AND r.kind <> ?
+		RETURNING m.room_id`, actor, models.KindDirect).
+		Scan(&left).Error
+	if err != nil {
+		return fmt.Errorf("removing the memberships of %s: %w", actor, err)
+	}
+
+	for _, room := range left {
+		h.Hub.Emit(ctx, roomTopic(room.RoomID), "member.left", memberEvent{RoomID: room.RoomID, ActorID: actor})
+	}
+	if len(left) > 0 {
+		log.Printf("chat: removed deleted token %s from %d room(s)", actor, len(left))
+	}
+	return nil
 }

@@ -187,11 +187,32 @@ auth publishes through RabbitMQ and closes the token's sockets at once, with
 `4403` for a suspension or revocation and `4401` for a deletion. And every
 open socket's token is re-verified every `WS_REVERIFY_SECONDS` regardless, so
 the connection is gone within that interval even if no event arrives - the
-broker is down, or was never configured.
+broker is down, or was never configured. A replica that was cut off from the
+broker missed what was sent meanwhile, so each time it subscribes again it has
+every open socket re-verify within a few seconds instead of waiting for the
+interval.
 
-An event only ever closes sockets. It is not trusted as a statement about the
-token: the next connection is verified against auth like any other, so an
-event that arrives late or twice costs a reconnect and nothing else.
+For a suspension or revocation, an event only ever closes sockets. It is not
+trusted as a statement about the token: the next connection is verified
+against auth like any other, so an event that arrives late or twice costs a
+reconnect and nothing else.
+
+## Deleted tokens
+
+With `AMQP_URL` set, a `token.deleted` event also removes the token's
+profile, which frees its display name for someone else. Its threads and posts
+stay, since other people replied to them, and show no name from then on - as
+for an author who never set one.
+
+Deletion is final - auth keeps no row, and the ID is never issued again - which
+is why this one event is acted on beyond the sockets. The work is done once per
+service rather than once per replica, so it comes from the durable quorum
+queue `forum.auth-events`, which every replica consumes. An event waits there
+while no replica is running, and leaves it only once the work is committed. A
+failure, such as the database being down, is retried after a pause that grows
+from a second to a minute; after 20 deliveries the event is moved to
+`forum.auth-events.dead` for someone to look at. The work is safe to repeat,
+since delivery is at least once.
 
 ## gRPC
 
@@ -237,7 +258,8 @@ Configuration is documented in [`.env.example`](.env.example).
 Replicas are stateless: rate-limit budgets and socket fan-out both go through
 Redis, so an event published by one replica reaches sockets held by another.
 Each replica also listens for token events on a RabbitMQ queue of its own, so
-whichever replica holds a revoked token's sockets hears about it.
+whichever replica holds a revoked token's sockets hears about it, and all of
+them share `forum.auth-events`, so a deleted token is forgotten once.
 
 ## Development
 

@@ -1,23 +1,28 @@
 // Package events listens to what the auth service announces through RabbitMQ
 // and acts on it here.
 //
-// Today that is one thing: when a token is suspended, revoked or deleted, the
-// sockets it opened are closed at once. Without this a socket learns of the
-// change only on its next periodic re-verify (WS_REVERIFY_SECONDS), so a
-// banned token goes on receiving events for up to that long.
+// It does two kinds of work, on two kinds of queue.
 //
-// The event is a prompt, never the authority. Nothing here records token
+// Closing sockets (Listener). When a token is suspended, revoked or deleted,
+// the sockets it opened are closed at once. Without this a socket learns of
+// the change only on its next periodic re-verify (WS_REVERIFY_SECONDS), so a
+// banned token goes on receiving events for up to that long. Every replica
+// must hear every event, because any of them may hold the token's sockets.
+// So each replica binds a queue of its own - exclusive, and deleted when the
+// replica goes - rather than sharing one queue, which would hand each event
+// to a single replica. Nothing is lost by the queue being temporary: a
+// replica that is not running holds no sockets to close. A replica that is
+// running but has lost the broker does miss events, so each time it
+// subscribes again it has every socket re-verify (CatchUp).
+//
+// Forgetting deleted tokens (Worker). When a token is deleted, what this
+// service keeps about it is removed. That is work to do once per service, not
+// once per replica, and it must not be lost to a deploy - so it is consumed
+// from one durable queue that every replica shares; see worker.go.
+//
+// An event is a prompt, never the authority. Nothing here records token
 // state, and no request is admitted or refused because of an event: auth's
-// answer to VerifyToken still decides that, exactly as before. An event only
-// ends connections early - and one that is lost costs nothing but time, since
-// the re-verify still runs. That is why the listener may be absent
-// altogether, and why it never has to be durable.
-//
-// Every replica must hear every event, because any of them may hold the
-// token's sockets. So each replica binds a queue of its own - exclusive, and
-// deleted when the replica goes - rather than sharing one queue, which would
-// hand each event to a single replica. Nothing is lost by the queue being
-// temporary: a replica that is not running holds no sockets to close.
+// answer to VerifyToken still decides that, exactly as before.
 package events
 
 import (
@@ -59,7 +64,7 @@ const (
 // do needlessly.
 type Handler func(event *eventsv1.TokenEvent)
 
-// Disconnector is the part of the socket hub this package drives.
+// Disconnector is the part of the socket hub DropSockets drives.
 type Disconnector interface {
 	Disconnect(actorID uuid.UUID, cause error) int
 }
@@ -97,10 +102,39 @@ func DropSockets(hub Disconnector) Handler {
 	}
 }
 
+// Reverifier is the part of the socket hub CatchUp drives.
+type Reverifier interface {
+	ReverifyAll() int
+}
+
+// CatchUp returns what a Listener should do each time it subscribes: have
+// every socket on this replica re-verify its token within the next few
+// seconds.
+//
+// Events published while the listener was not subscribed - the broker was
+// down or unreachable, or had not been reached yet - were never delivered to
+// it. Asking auth again is what finds the tokens they were about. It is not
+// done on every event, only on subscribing, and it is an ordinary re-verify:
+// a token that is still good keeps its socket.
+func CatchUp(hub Reverifier) func() {
+	return func() {
+		if n := hub.ReverifyAll(); n > 0 {
+			log.Printf("events: subscribed; re-verifying %d open socket(s) for any token event missed meanwhile", n)
+		}
+	}
+}
+
 // Listener subscribes to auth's token events and passes each to a Handler.
 type Listener struct {
 	url    string
 	handle Handler
+
+	// OnSubscribed, when set, is called each time a subscription is
+	// established - the first time and after every reconnection - once the
+	// queue is bound, so that anything published from then on will be heard.
+	// Whatever was published before that was missed; this is the place to
+	// make up for it (see CatchUp). Set it before Run.
+	OnSubscribed func()
 
 	// subscribed, when set, is called each time a subscription is
 	// established, with the connection it is held on. Tests use it to know
@@ -121,54 +155,20 @@ func NewListener(url string, handle Handler) (*Listener, error) {
 }
 
 // Run consumes events until ctx is cancelled, reconnecting whenever the
-// broker goes away. Events published while it was disconnected are missed,
-// which the socket re-verify covers.
+// broker goes away. Events published while it was disconnected are missed;
+// OnSubscribed, and failing that the socket re-verify, covers them.
 func (l *Listener) Run(ctx context.Context) {
-	backoff := l.backoff
-	for ctx.Err() == nil {
-		established, err := l.consume(ctx)
-		if ctx.Err() != nil {
-			return
-		}
-		if established {
-			// It worked until now, so the next attempt starts from the
-			// shortest wait again.
-			backoff = l.backoff
-		}
-		log.Printf("events: not listening for token events, retrying in %s: %v", backoff, err)
-
-		select {
-		case <-ctx.Done():
-			return
-		case <-time.After(backoff):
-		}
-		backoff = min(backoff*2, maxBackoff)
-	}
+	keepConsuming(ctx, "token events", l.backoff, l.consume)
 }
 
 // consume holds one subscription for as long as it lasts. It reports whether
 // the subscription was ever established, and why it ended.
 func (l *Listener) consume(ctx context.Context) (established bool, err error) {
-	conn, err := amqp.DialConfig(l.url, amqp.Config{
-		Heartbeat: heartbeat,
-		Locale:    "en_US",
-		Dial:      amqp.DefaultDial(dialTimeout),
-	})
+	conn, ch, err := open(l.url)
 	if err != nil {
-		return false, fmt.Errorf("connecting to the broker: %w", err)
+		return false, err
 	}
 	defer func() { _ = conn.Close() }()
-
-	ch, err := conn.Channel()
-	if err != nil {
-		return false, fmt.Errorf("opening a channel: %w", err)
-	}
-
-	// Declared here as well as by auth, identically, so that whichever
-	// service starts first creates it and neither depends on the other.
-	if err := ch.ExchangeDeclare(Exchange, amqp.ExchangeTopic, true, false, false, false, nil); err != nil {
-		return false, fmt.Errorf("declaring the %s exchange: %w", Exchange, err)
-	}
 
 	// Named by the broker, exclusive to this connection and deleted with it:
 	// one queue per replica, so every replica hears every event.
@@ -189,6 +189,9 @@ func (l *Listener) consume(ctx context.Context) (established bool, err error) {
 	}
 
 	log.Println("events: listening for token events")
+	if l.OnSubscribed != nil {
+		l.OnSubscribed()
+	}
 	if l.subscribed != nil {
 		l.subscribed(conn)
 	}
@@ -215,4 +218,58 @@ func (l *Listener) deliver(body []byte) {
 		return
 	}
 	l.handle(&event)
+}
+
+// keepConsuming runs consume until ctx is cancelled, starting it again after
+// each time it ends. The pause in between doubles from backoff up to
+// maxBackoff while consume keeps failing to establish itself, and starts over
+// once it has.
+func keepConsuming(ctx context.Context, what string, backoff time.Duration, consume func(context.Context) (bool, error)) {
+	wait := backoff
+	for ctx.Err() == nil {
+		established, err := consume(ctx)
+		if ctx.Err() != nil {
+			return
+		}
+		if established {
+			// It worked until now, so the next attempt starts from the
+			// shortest wait again.
+			wait = backoff
+		}
+		log.Printf("events: not consuming %s, retrying in %s: %v", what, wait, err)
+
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(wait):
+		}
+		wait = min(wait*2, maxBackoff)
+	}
+}
+
+// open connects to the broker and opens a channel on which Exchange exists.
+// The caller closes the connection, which closes the channel with it.
+func open(url string) (*amqp.Connection, *amqp.Channel, error) {
+	conn, err := amqp.DialConfig(url, amqp.Config{
+		Heartbeat: heartbeat,
+		Locale:    "en_US",
+		Dial:      amqp.DefaultDial(dialTimeout),
+	})
+	if err != nil {
+		return nil, nil, fmt.Errorf("connecting to the broker: %w", err)
+	}
+
+	ch, err := conn.Channel()
+	if err != nil {
+		_ = conn.Close()
+		return nil, nil, fmt.Errorf("opening a channel: %w", err)
+	}
+
+	// Declared here as well as by auth, identically, so that whichever
+	// service starts first creates it and neither depends on the other.
+	if err := ch.ExchangeDeclare(Exchange, amqp.ExchangeTopic, true, false, false, false, nil); err != nil {
+		_ = conn.Close()
+		return nil, nil, fmt.Errorf("declaring the %s exchange: %w", Exchange, err)
+	}
+	return conn, ch, nil
 }

@@ -258,6 +258,32 @@ func (h *Hub) Disconnect(actorID uuid.UUID, cause error) int {
 	return len(conns)
 }
 
+// ReverifyAll asks every socket on this replica to check its token with auth
+// again within the next few seconds (Server.CatchUpSpread), rather than at
+// its next scheduled re-verify, and reports how many it asked. It does not
+// wait for the checks.
+//
+// It is how a replica catches up after a spell of not hearing token events:
+// whatever was suspended, revoked or deleted meanwhile is refused by auth
+// now, and its sockets close exactly as a scheduled re-verify would close
+// them. A token that is still good loses nothing, and an auth outage counts
+// toward the same tolerance as on a scheduled check.
+func (h *Hub) ReverifyAll() int {
+	h.mu.RLock()
+	conns := make([]*Conn, 0, len(h.actors))
+	for _, actorConns := range h.actors {
+		for c := range actorConns {
+			conns = append(conns, c)
+		}
+	}
+	h.mu.RUnlock()
+
+	for _, c := range conns {
+		c.requestReverify()
+	}
+	return len(conns)
+}
+
 // IsSubscribed reports whether the connection is subscribed to topic.
 func (h *Hub) IsSubscribed(c *Conn, topic string) bool {
 	h.mu.RLock()

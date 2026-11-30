@@ -3,6 +3,7 @@ package forum
 import (
 	"context"
 	"errors"
+	"fmt"
 	"log"
 	"net/http"
 	"regexp"
@@ -86,6 +87,25 @@ func (h *Handler) putMyProfile(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	httpx.WriteJSON(w, http.StatusOK, toProfileDTO(profile))
+}
+
+// ForgetActor removes what the forum keeps about an actor whose token has been
+// deleted: their profile, and with it their hold on a display name, which
+// someone else may then take. Their threads and posts stay - other people
+// replied to them - and show no name from now on, as an author who never set
+// a profile does.
+//
+// It runs once for each token.deleted event, at least once, so it is safe to
+// repeat: a profile that is already gone is nothing to do.
+func (h *Handler) ForgetActor(ctx context.Context, actor uuid.UUID) error {
+	res := h.DB.WithContext(ctx).Where("actor_id = ?", actor).Delete(&models.Profile{})
+	if res.Error != nil {
+		return fmt.Errorf("deleting the profile of %s: %w", actor, res.Error)
+	}
+	if res.RowsAffected > 0 {
+		log.Printf("forum: removed the profile of deleted token %s", actor)
+	}
+	return nil
 }
 
 func (h *Handler) getProfile(w http.ResponseWriter, r *http.Request) {

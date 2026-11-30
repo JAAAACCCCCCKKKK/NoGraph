@@ -29,6 +29,12 @@ import (
 // share one Redis.
 const eventsChannel = "nograph:forum:events"
 
+// authEventsQueue is the durable RabbitMQ queue this service's replicas share
+// for the token events that call for work done once, such as forgetting a
+// deleted token. Distinct from the chat service's, so each service gets its
+// own copy of every event.
+const authEventsQueue = "forum.auth-events"
+
 func main() {
 	if err := run(context.Background()); err != nil {
 		log.Fatalf("fatal: %v", err)
@@ -102,21 +108,29 @@ func run(parent context.Context) error {
 		log.Println("CHAT_GRPC_ADDR is not set: reply notifications and presence are disabled")
 	}
 
-	handler := api.NewRouter(&api.Server{
+	handler, forumH := api.NewRouter(&api.Server{
 		DB: gormDB, Cfg: cfg, Redis: redisClient, Hub: hub, Verifier: verifier, Chat: chat,
 	})
 
-	// Token events are optional: they only shorten how long a token that has
-	// been taken away keeps its sockets. The listener reconnects on its own,
-	// so the broker need not be up yet, and it stops with ctx.
+	// Token events are optional. They shorten how long a token that has been
+	// taken away keeps its sockets, and they are how a deleted token's
+	// profile is removed. Both consumers reconnect on their own, so the
+	// broker need not be up yet, and both stop with ctx.
 	if cfg.AMQPURL != "" {
 		listener, err := events.NewListener(cfg.AMQPURL, events.DropSockets(hub))
 		if err != nil {
 			return err
 		}
+		listener.OnSubscribed = events.CatchUp(hub)
 		go listener.Run(ctx)
+
+		worker, err := events.NewWorker(cfg.AMQPURL, authEventsQueue, events.ForgetDeletedTokens(forumH.ForgetActor))
+		if err != nil {
+			return err
+		}
+		go worker.Run(ctx)
 	} else {
-		log.Println("AMQP_URL is not set: a revoked token keeps its sockets until their next re-verify")
+		log.Println("AMQP_URL is not set: a revoked token keeps its sockets until their next re-verify, and a deleted token's profile is kept")
 	}
 
 	httpServer := &http.Server{

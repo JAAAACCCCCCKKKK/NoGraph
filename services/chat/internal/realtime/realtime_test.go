@@ -44,6 +44,8 @@ func newFixture(t *testing.T) *fixture {
 		Hub:           hub,
 		Verifier:      f.auth,
 		ReverifyEvery: time.Hour,
+		// Short, so a test that asks for a catch-up need not wait for one.
+		CatchUpSpread: 20 * time.Millisecond,
 		// Subscribes to whatever topic the client names, which is all these
 		// tests need a frame handler to do.
 		OnFrame: func(_ context.Context, c *Conn, _, ref string, raw []byte) {

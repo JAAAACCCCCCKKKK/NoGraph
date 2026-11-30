@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/JAAAACCCCCCKKKK/nograph-forum/internal/api"
+	"github.com/JAAAACCCCCCKKKK/nograph-forum/internal/api/forum"
 	"github.com/JAAAACCCCCCKKKK/nograph-forum/internal/authn/authntest"
 	"github.com/JAAAACCCCCCKKKK/nograph-forum/internal/config"
 	"github.com/JAAAACCCCCCKKKK/nograph-forum/internal/models"
@@ -82,6 +83,9 @@ type env struct {
 	auth *authntest.Fake
 	chat *stubChat
 	url  string
+	// forum is the service's handler, for what is driven by something other
+	// than a request - a token event.
+	forum *forum.Handler
 }
 
 func newEnv(t *testing.T) *env {
@@ -106,11 +110,13 @@ func newEnvWithDB(t *testing.T, db *gorm.DB) *env {
 	}
 
 	e := &env{t: t, db: db, auth: authntest.New(), chat: &stubChat{online: map[string]bool{}}}
-	ts := httptest.NewServer(api.NewRouter(&api.Server{
+	handler, forumH := api.NewRouter(&api.Server{
 		DB: db, Redis: rdb, Hub: hub, Verifier: e.auth, Chat: e.chat,
 		// High enough that no test trips the limiter by accident.
 		Cfg: &config.Config{RateLimitRPS: 1000, RateLimitBurst: 1000, WSReverifyInterval: time.Hour},
-	}))
+	})
+	e.forum = forumH
+	ts := httptest.NewServer(handler)
 	t.Cleanup(ts.Close)
 	e.url = ts.URL
 	return e

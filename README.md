@@ -44,8 +44,9 @@ A Go platform of three independent services — authentication, forum and chat �
 ### 📨 Token Events (RabbitMQ)
 - **Instant Disconnect**: When a token is suspended, revoked or deleted, auth announces it and forum and chat close that token's open sockets at once, on whichever replicas hold them
 - **Outbox on the Publishing Side**: Auth writes each event to an outbox table in the same transaction as the change, and relays it once the broker confirms; while RabbitMQ is down events wait in Postgres instead of being dropped
-- **Best Effort on the Listening Side**: A forum or chat replica that was disconnected from the broker when an event went out misses it, and falls back to the re-verify below
-- **A Prompt, Not an Authority**: Events only end connections early. Whether a token is good is still decided by asking auth, and the periodic socket re-verify still runs as the backstop
+- **Catching Up After an Outage**: A forum or chat replica that was disconnected from the broker when an event went out misses it, so each time it subscribes again it has every open socket re-verify within a few seconds; the periodic re-verify below remains the backstop
+- **Deleted Tokens Are Forgotten**: A deleted token's forum profile is removed, freeing its display name, and it is taken out of its public and private chat rooms. Posts and messages stay. This runs once per service, from a durable queue every replica shares, with retries and a dead-letter queue
+- **A Prompt, Not an Authority**: No request is admitted or refused because of an event; whether a token is good is still decided by asking auth
 - **Optional**: Without `AMQP_URL` nothing is published or consumed and everything else works as before
 
 ### ⚡ Stateless Scaling
@@ -302,20 +303,26 @@ What a service announces to whoever is listening, through RabbitMQ, rather than 
 | --- | --- | --- | --- |
 | `TokenEvent` (suspended) | `nograph.auth` / `token.suspended` | auth → forum, chat | The token may no longer act: close its sockets with `4403`. |
 | `TokenEvent` (revoked) | `nograph.auth` / `token.revoked` | auth → forum, chat | The token is dead for good: close its sockets with `4403`. |
-| `TokenEvent` (deleted) | `nograph.auth` / `token.deleted` | auth → forum, chat | The token no longer exists: close its sockets with `4401`. |
+| `TokenEvent` (deleted) | `nograph.auth` / `token.deleted` | auth → forum, chat | The token no longer exists: close its sockets with `4401`, remove its forum profile, and take it out of its public and private chat rooms. |
 
 ```
    tokens.go ──┐ one transaction
                ▼
    api_tokens + outbox_events ──relay, publisher confirms──▶ nograph.auth (topic exchange)
-                                                                  │ token.*
-                                              ┌───────────────────┴───────────────────┐
-                                              ▼                                       ▼
-                                   one queue per forum replica             one queue per chat replica
-                                   close that token's sockets              close that token's sockets
+                                                                  │
+                       token.* ┌──────────────────────────────────┼──────────────────────┐ token.deleted
+                               ▼                                  ▼                      ▼
+                   one temporary queue per          forum.auth-events          chat.auth-events
+                   forum and chat replica           (durable, shared)          (durable, shared)
+                   close that token's sockets       remove the profile         leave its rooms
 ```
 
-The message body is the protobuf in [`proto/nograph/events/v1`](proto/nograph/events/v1). Delivery is at least once and unordered, so a subscriber must tolerate a repeat and an event that is no longer current; closing a socket needlessly costs a reconnect. Each replica binds a temporary queue of its own, because every replica must hear every event and a replica that is not running has no sockets to close.
+The message body is the protobuf in [`proto/nograph/events/v1`](proto/nograph/events/v1). Delivery is at least once and unordered, so a subscriber must tolerate a repeat and an event that is no longer current.
+
+Two kinds of queue, for two kinds of work:
+
+- **Closing sockets** has to happen on every replica, because any of them may hold the token's sockets, and only on replicas that are running. So each replica binds a temporary queue of its own. Closing a socket needlessly costs a reconnect. A replica that was cut off from the broker missed what was sent meanwhile, so on resubscribing it re-verifies every open socket.
+- **Forgetting a deleted token** has to happen once per service, and must not be lost to a deploy. So each service has one durable quorum queue that all its replicas consume. An event leaves it only once the rows are gone. A failure is retried after a pause that grows from a second to a minute, and after 20 deliveries the event moves to `<queue>.dead` for someone to inspect. Deletion is final, which is what makes acting on the event safe without asking auth again.
 
 ### 7. Service Monitoring
 ```bash
@@ -360,7 +367,7 @@ Found a security problem? Do not open a public issue; see [services/auth/docs/SE
 - **Shared State**: Point every replica of a service at the same Postgres and Redis
 - **Probes**: Use `/healthz` for liveness and `/readyz` for readiness
 - **gRPC Ports**: Keep them off the public network and set `INTERNAL_GRPC_SECRET`
-- **RabbitMQ**: Point every service at the same broker with `AMQP_URL`, and keep it off the public network. A lingering row in auth's `outbox_events` table means the broker is unreachable
+- **RabbitMQ**: Point every service at the same broker with `AMQP_URL`, and keep it off the public network. Give it persistent storage and a stable node name: `forum.auth-events` and `chat.auth-events` hold deletions not yet cleaned up after. A lingering row in auth's `outbox_events` table means the broker is unreachable; a message in a `*.auth-events.dead` queue means a cleanup failed 20 times and needs a look
 - **Superuser Variables**: Unset `FIRST_SUPERUSER_*_EMAIL` once that account exists
 
 ### Building an Image

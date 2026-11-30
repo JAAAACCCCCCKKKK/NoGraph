@@ -89,7 +89,9 @@ func (TokenEventType) EnumDescriptor() ([]byte, []int) {
 // It is a prompt, not a source of truth. Auth's answer to VerifyToken is still
 // what decides whether a token is good; this exists so that a service holding
 // something long-lived on a token's behalf - an open socket - can let go of it
-// at once instead of on its next periodic check.
+// at once instead of on its next periodic check, and so that a service keeping
+// records about a deleted token can remove them. Deletion is final, which is
+// what makes acting on it safe without asking auth again.
 type TokenEvent struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
 	// Unique to this event, and the same on every redelivery of it.

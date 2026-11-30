@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/JAAAACCCCCCKKKK/nograph-chat/internal/api"
+	"github.com/JAAAACCCCCCKKKK/nograph-chat/internal/api/chat"
 	"github.com/JAAAACCCCCCKKKK/nograph-chat/internal/authn/authntest"
 	"github.com/JAAAACCCCCCKKKK/nograph-chat/internal/config"
 	"github.com/JAAAACCCCCCKKKK/nograph-chat/internal/models"
@@ -92,6 +93,9 @@ type env struct {
 	// peer is a client of this service's own ChatService, as the forum
 	// would hold one.
 	peer chatv1.ChatServiceClient
+	// chat is the service's handler, for what is driven by something other
+	// than a request - a token event.
+	chat *chat.Handler
 }
 
 func newEnv(t *testing.T) *env {
@@ -158,6 +162,7 @@ func newReplica(t *testing.T, db *gorm.DB, redisAddr string, auth *authntest.Fak
 	}
 	t.Cleanup(func() { _ = conn.Close() })
 	e.peer = chatv1.NewChatServiceClient(conn)
+	e.chat = chatH
 
 	return e
 }

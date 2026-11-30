@@ -37,7 +37,9 @@ type Server struct {
 }
 
 // NewRouter builds the application router and mounts every feature package.
-func NewRouter(s *Server) http.Handler {
+// It returns the forum handler as well, because the token-event worker uses
+// it to forget a deleted token.
+func NewRouter(s *Server) (http.Handler, *forum.Handler) {
 	r := chi.NewRouter()
 
 	r.Use(middleware.RequestID)
@@ -70,7 +72,7 @@ func NewRouter(s *Server) http.Handler {
 		forumH.Routes(r)
 	})
 
-	return r
+	return r, forumH
 }
 
 // originHosts turns the CORS allowlist, which holds full origins such as

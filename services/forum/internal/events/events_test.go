@@ -389,3 +389,142 @@ func TestATokenEventClosesTheTokensOpenSocket(t *testing.T) {
 		t.Errorf("a deleted token's socket closed with %d, want %d", got, realtime.CloseInvalidToken)
 	}
 }
+
+// fakeReverifier records how often CatchUp asked the hub to re-verify.
+type fakeReverifier struct {
+	mu    sync.Mutex
+	calls int
+}
+
+func (r *fakeReverifier) ReverifyAll() int {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.calls++
+	return r.calls
+}
+
+func (r *fakeReverifier) count() int {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.calls
+}
+
+func TestCatchUpAsksTheHubToReverify(t *testing.T) {
+	hub := &fakeReverifier{}
+	catchUp := CatchUp(hub)
+	catchUp()
+	catchUp()
+	if got := hub.count(); got != 2 {
+		t.Errorf("ReverifyAll was called %d time(s), want 2", got)
+	}
+}
+
+// Events published while the listener was away are not redelivered, so every
+// subscription - the first and each one after a reconnection - is a moment
+// to catch up on them.
+func TestOnSubscribedRunsOnEverySubscription(t *testing.T) {
+	url := brokerURL(t)
+
+	l, err := NewListener(url, func(*eventsv1.TokenEvent) {})
+	if err != nil {
+		t.Fatalf("NewListener: %v", err)
+	}
+	l.backoff = 10 * time.Millisecond
+	hub := &fakeReverifier{}
+	l.OnSubscribed = CatchUp(hub)
+	subscribed := make(chan *amqp.Connection, 8)
+	l.subscribed = func(conn *amqp.Connection) { subscribed <- conn }
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		l.Run(ctx)
+	}()
+	t.Cleanup(func() {
+		cancel()
+		<-done
+	})
+
+	// OnSubscribed runs before the test hook, so each subscription seen here
+	// has already been caught up on.
+	first := awaitSubscription(t, subscribed)
+	if got := hub.count(); got != 1 {
+		t.Fatalf("after subscribing, ReverifyAll was called %d time(s), want 1", got)
+	}
+	_ = first.Close()
+	awaitSubscription(t, subscribed)
+	if got := hub.count(); got != 2 {
+		t.Errorf("after resubscribing, ReverifyAll was called %d time(s), want 2", got)
+	}
+}
+
+// End to end on this side of the broker: a token suspended while the
+// listener was away loses its socket once the listener is back, though the
+// event announcing it was never heard and the periodic re-verify is nowhere
+// near due.
+func TestResubscribingCatchesUpOnAMissedEvent(t *testing.T) {
+	url := brokerURL(t)
+
+	mr := miniredis.RunT(t)
+	rdb := redis.NewClient(&redis.Options{Addr: mr.Addr()})
+	t.Cleanup(func() { _ = rdb.Close() })
+
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	hub := realtime.NewHub(rdb, "test:events")
+	if err := hub.Start(ctx); err != nil {
+		t.Fatalf("starting hub: %v", err)
+	}
+
+	auth := authntest.New()
+	auth.Issue("ngp_alice")
+	ts := httptest.NewServer(&realtime.Server{
+		Hub: hub, Verifier: auth, ReverifyEvery: time.Hour, CatchUpSpread: 20 * time.Millisecond,
+	})
+	t.Cleanup(ts.Close)
+
+	dialCtx, dialCancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer dialCancel()
+	ws, _, err := websocket.Dial(dialCtx, "ws"+strings.TrimPrefix(ts.URL, "http"), &websocket.DialOptions{
+		HTTPHeader: http.Header{"Authorization": {"Bearer ngp_alice"}},
+	})
+	if err != nil {
+		t.Fatalf("dialling: %v", err)
+	}
+	t.Cleanup(func() { _ = ws.CloseNow() })
+	if _, _, err := ws.Read(dialCtx); err != nil {
+		t.Fatalf("reading ready: %v", err)
+	}
+
+	// Suspended before the listener exists: the event, had auth sent one,
+	// went to nobody.
+	auth.Suspend("ngp_alice")
+
+	l, err := NewListener(url, DropSockets(hub))
+	if err != nil {
+		t.Fatalf("NewListener: %v", err)
+	}
+	l.OnSubscribed = CatchUp(hub)
+	runCtx, stop := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		l.Run(runCtx)
+	}()
+	t.Cleanup(func() {
+		stop()
+		<-done
+	})
+
+	readCtx, readCancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer readCancel()
+	for {
+		if _, _, err := ws.Read(readCtx); err != nil {
+			if got := websocket.CloseStatus(err); got != realtime.CloseTokenSuspended {
+				t.Errorf("the socket closed with %d, want %d", got, realtime.CloseTokenSuspended)
+			}
+			return
+		}
+	}
+}

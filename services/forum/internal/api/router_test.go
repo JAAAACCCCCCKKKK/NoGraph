@@ -27,7 +27,8 @@ func testServer(t *testing.T, cfg *config.Config) http.Handler {
 	if cfg.RateLimitRPS == 0 {
 		cfg.RateLimitRPS, cfg.RateLimitBurst = 1000, 1000
 	}
-	return NewRouter(&Server{Cfg: cfg, Redis: rdb, Verifier: authntest.New()})
+	handler, _ := NewRouter(&Server{Cfg: cfg, Redis: rdb, Verifier: authntest.New()})
+	return handler
 }
 
 func request(handler http.Handler, method, path, origin string) *httptest.ResponseRecorder {

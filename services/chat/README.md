@@ -207,11 +207,34 @@ auth publishes through RabbitMQ and closes the token's sockets at once, with
 `4403` for a suspension or revocation and `4401` for a deletion. And every
 open socket's token is re-verified every `WS_REVERIFY_SECONDS` regardless, so
 the connection is gone within that interval even if no event arrives - the
-broker is down, or was never configured.
+broker is down, or was never configured. A replica that was cut off from the
+broker missed what was sent meanwhile, so each time it subscribes again it has
+every open socket re-verify within a few seconds instead of waiting for the
+interval.
 
-An event only ever closes sockets. It is not trusted as a statement about the
-token: the next connection is verified against auth like any other, so an
-event that arrives late or twice costs a reconnect and nothing else.
+For a suspension or revocation, an event only ever closes sockets. It is not
+trusted as a statement about the token: the next connection is verified
+against auth like any other, so an event that arrives late or twice costs a
+reconnect and nothing else.
+
+## Deleted tokens
+
+With `AMQP_URL` set, a `token.deleted` event also takes the token out of
+every public and private room it belonged to, exactly as if it had left: the
+other members are sent `member.left`, and a private room it owned is left
+without an owner. Its direct rooms are kept, because a direct room's two
+members are fixed for its life. Messages stay everywhere, since they are part
+of other people's conversations.
+
+Deletion is final - auth keeps no row, and the ID is never issued again - which
+is why this one event is acted on beyond the sockets. The work is done once per
+service rather than once per replica, so it comes from the durable quorum
+queue `chat.auth-events`, which every replica consumes. An event waits there
+while no replica is running, and leaves it only once the work is committed. A
+failure, such as the database being down, is retried after a pause that grows
+from a second to a minute; after 20 deliveries the event is moved to
+`chat.auth-events.dead` for someone to look at. The work is safe to repeat,
+since delivery is at least once.
 
 ## gRPC
 
@@ -261,7 +284,8 @@ another, and presence is the same answer whichever replica is asked. A replica
 that dies takes its sockets' presence with it within a minute, with nothing
 needing to notice the crash. Each replica also listens for token events on a
 RabbitMQ queue of its own, so whichever replica holds a revoked token's
-sockets hears about it.
+sockets hears about it, and all of them share `chat.auth-events`, so a deleted
+token is forgotten once.
 
 ## Development
 

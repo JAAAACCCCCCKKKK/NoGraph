@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"log"
+	"math/rand/v2"
 	"net/http"
 	"sync"
 	"time"
@@ -42,6 +43,9 @@ const (
 	// missed check does not drop anyone - but a socket cannot stay open
 	// indefinitely on a token nobody can vouch for.
 	maxReverifyFailures = 3
+
+	// defaultCatchUpSpread is Server.CatchUpSpread when it is unset.
+	defaultCatchUpSpread = 5 * time.Second
 )
 
 // Conn is one authenticated WebSocket.
@@ -63,6 +67,11 @@ type Conn struct {
 	// topics is the set of subscriptions, guarded by Hub.mu.
 	topics map[string]struct{}
 
+	// catchUp asks the keepalive loop to re-verify the token now rather than
+	// on its schedule; see Hub.ReverifyAll. Buffered by one, so a request
+	// made while another is pending is absorbed by it.
+	catchUp chan struct{}
+
 	closeOnce   sync.Once
 	closed      chan struct{}
 	closeCode   websocket.StatusCode
@@ -77,7 +86,17 @@ func newConn(ws *websocket.Conn, identity authn.Identity, hash string) *Conn {
 		ws:       ws,
 		send:     make(chan []byte, sendQueue),
 		topics:   make(map[string]struct{}),
+		catchUp:  make(chan struct{}, 1),
 		closed:   make(chan struct{}),
+	}
+}
+
+// requestReverify asks for the token to be checked again soon. It never
+// blocks.
+func (c *Conn) requestReverify() {
+	select {
+	case c.catchUp <- struct{}{}:
+	default:
 	}
 }
 
@@ -134,6 +153,12 @@ type Server struct {
 	// is normally dropped by Hub.Disconnect within moments instead, and this
 	// becomes the backstop for an event that never arrived.
 	ReverifyEvery time.Duration
+
+	// CatchUpSpread bounds the random delay before a socket re-verifies when
+	// Hub.ReverifyAll asks it to. Spread out, a replica holding many sockets
+	// asks auth about them over a few seconds rather than all in the same
+	// instant. Zero means five seconds.
+	CatchUpSpread time.Duration
 
 	// OnOpen runs once the socket is authenticated, before any frame is read.
 	// Returning an error closes it.
@@ -355,6 +380,10 @@ func (s *Server) keepalive(ctx context.Context, c *Conn) {
 	reverify := time.NewTicker(reverifyEvery)
 	defer reverify.Stop()
 
+	// catchUp fires a requested re-verify once its random delay is over. It
+	// is nil, and so never ready, while no request is pending.
+	var catchUp <-chan time.Time
+
 	if s.OnHeartbeat != nil {
 		s.OnHeartbeat(ctx, c)
 	}
@@ -380,25 +409,55 @@ func (s *Server) keepalive(ctx context.Context, c *Conn) {
 				s.OnHeartbeat(ctx, c)
 			}
 
+		case <-c.catchUp:
+			if catchUp == nil {
+				catchUp = time.After(s.catchUpDelay())
+			}
+		case <-catchUp:
+			catchUp = nil
+			if !s.reverify(ctx, c, &failures) {
+				return
+			}
+
 		case <-reverify.C:
-			_, err := s.Verifier.VerifyHash(ctx, c.hash)
-			switch {
-			case err == nil:
-				failures = 0
-			case errors.Is(err, authn.ErrInvalidToken), errors.Is(err, authn.ErrTokenSuspended):
-				code, reason := closeFor(err)
-				c.Close(code, reason)
+			if !s.reverify(ctx, c, &failures) {
 				return
-			case ctx.Err() != nil:
-				return
-			default:
-				failures++
-				if failures >= maxReverifyFailures {
-					code, reason := closeFor(err)
-					c.Close(code, reason)
-					return
-				}
 			}
 		}
 	}
+}
+
+// reverify checks the socket's token with auth again, and closes the socket
+// if auth now refuses it - or has failed to answer too many times in a row,
+// counted in failures. It reports whether the socket is still open.
+func (s *Server) reverify(ctx context.Context, c *Conn, failures *int) bool {
+	_, err := s.Verifier.VerifyHash(ctx, c.hash)
+	switch {
+	case err == nil:
+		*failures = 0
+		return true
+	case errors.Is(err, authn.ErrInvalidToken), errors.Is(err, authn.ErrTokenSuspended):
+		code, reason := closeFor(err)
+		c.Close(code, reason)
+		return false
+	case ctx.Err() != nil:
+		return false
+	default:
+		*failures++
+		if *failures >= maxReverifyFailures {
+			code, reason := closeFor(err)
+			c.Close(code, reason)
+			return false
+		}
+		return true
+	}
+}
+
+// catchUpDelay picks how long a socket waits before a requested re-verify.
+func (s *Server) catchUpDelay() time.Duration {
+	spread := s.CatchUpSpread
+	if spread <= 0 {
+		spread = defaultCatchUpSpread
+	}
+	return rand.N(spread)
 }

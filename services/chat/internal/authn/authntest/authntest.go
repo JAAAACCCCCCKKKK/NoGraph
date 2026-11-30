@@ -18,6 +18,7 @@ type Fake struct {
 	byHash    map[string]authn.Identity
 	suspended map[string]bool
 	down      bool
+	verifies  int
 }
 
 // New returns a Fake that knows no tokens.
@@ -57,6 +58,14 @@ func (f *Fake) SetDown(down bool) {
 	f.down = down
 }
 
+// Verifies reports how many times a token has been verified, answered or
+// not. A test uses it to know that a check it caused has happened.
+func (f *Fake) Verifies() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.verifies
+}
+
 // Verify implements authn.Verifier.
 func (f *Fake) Verify(ctx context.Context, token string) (authn.Identity, error) {
 	return f.VerifyHash(ctx, authn.HashToken(token))
@@ -67,6 +76,7 @@ func (f *Fake) VerifyHash(_ context.Context, hash string) (authn.Identity, error
 	f.mu.Lock()
 	defer f.mu.Unlock()
 
+	f.verifies++
 	if f.down {
 		return authn.Identity{}, authn.ErrAuthService
 	}

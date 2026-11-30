@@ -50,18 +50,26 @@ services:
 
   rabbitmq:
     # Carries auth's token events to forum and chat, so a suspended, revoked
-    # or deleted token loses its open sockets at once. Not published: like the
-    # gRPC ports it is for the compose network alone.
+    # or deleted token loses its open sockets at once, and a deleted token is
+    # forgotten. Not published: like the gRPC ports it is for the compose
+    # network alone.
     image: rabbitmq:4-alpine
+    # The broker keeps its data under a directory named after the node, and
+    # the node is named after the host. Fixed, so a recreated container finds
+    # the volume's queues again rather than starting empty beside them.
+    hostname: rabbitmq
     environment:
       RABBITMQ_DEFAULT_USER: ${RABBITMQ_USER:-nograph}
       # No default, for the same reason Postgres has none. It goes into a URL
       # below, so keep it to letters and digits.
       RABBITMQ_DEFAULT_PASS: "${RABBITMQ_PASSWORD:?set RABBITMQ_PASSWORD in .env, see .env.example}"
-    # No volume, deliberately. Nothing durable lives in the broker: an event
-    # waits in auth's database until the broker has confirmed it, and each
-    # forum and chat replica listens on a queue that exists only while it is
-    # connected.
+    # A volume, because the broker now holds work: forum.auth-events and
+    # chat.auth-events keep the token deletions their service has not yet
+    # cleaned up after, and their .dead queues the ones it gave up on. The
+    # per-replica socket queues are still temporary, and an event still waits
+    # in auth's database until the broker has confirmed it.
+    volumes:
+      - rabbitmq-data:/var/lib/rabbitmq
     healthcheck:
       test: ["CMD", "rabbitmq-diagnostics", "-q", "ping"]
       interval: 10s
@@ -184,3 +192,4 @@ services:
 
 volumes:
   postgres-data:
+  rabbitmq-data:
