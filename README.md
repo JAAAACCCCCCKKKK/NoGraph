@@ -91,8 +91,19 @@ curl http://127.0.0.1:8081/readyz   # forum
 curl http://127.0.0.1:8082/readyz   # chat
 ```
 
+### Using the CLI
+The default frontend is a command-line client in [`cli/`](cli/README.md). NoGraph itself ships interfaces only; the CLI uses the same public REST and WebSocket APIs any client would.
+
+```bash
+uv tool install ./cli
+nograph status                 # are the three services up?
+nograph login                  # get a token in your browser, paste it back
+nograph forum threads general  # read; post, reply, chat, inbox...
+nograph inbox watch            # follow your notifications live
+```
+
 ### First Requests
-Get a token by opening `http://127.0.0.1:8080/auth/github/issue?name=laptop` in a browser, then:
+Without the CLI: get a token by opening `http://127.0.0.1:8080/auth/github/issue?name=laptop` in a browser, then:
 
 ```sh
 TOKEN=ngp_...
@@ -399,9 +410,10 @@ docker build --build-arg VERSION="$(git rev-parse --short HEAD)" -t nograph-auth
 ## Development Guide
 
 ### Project Structure
-One repository, four Go modules. The modules do not import one another: each has its own `go.mod`, and is built, tested and containerised from its own directory.
+One repository, four Go modules and a Python command-line client. The modules do not import one another: each has its own `go.mod`, and is built, tested and containerised from its own directory.
 
 ```
+├── cli/                  # nograph, the default client (Python, uv)
 ├── services/
 │   ├── auth/             # module nograph-auth
 │   ├── forum/            # module nograph-forum
