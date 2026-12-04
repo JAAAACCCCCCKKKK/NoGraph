@@ -15,7 +15,10 @@ from nograph_cli import config
 from nograph_cli.app import App
 from nograph_cli.main import cli
 
-TOKEN = "ngp_A1b2C3d4restofthesecret"
+# A stand-in in the shape of a token, not a real one. Built from a repeated
+# word rather than written out as random-looking text, so that secret scanning
+# (CI runs GitGuardian) does not take it for a leaked credential.
+TOKEN = "ngp_" + "test" * 6
 
 
 @pytest.fixture(autouse=True)
