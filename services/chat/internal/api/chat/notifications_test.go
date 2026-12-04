@@ -21,6 +21,12 @@ type inboxPage struct {
 	}
 	NextBefore  *int64 `json:"next_before"`
 	UnreadCount int64  `json:"unread_count"`
+	Version     int64
+}
+
+type inboxState struct {
+	UnreadCount int64 `json:"unread_count"`
+	Version     int64
 }
 
 func (e *env) notify(title string, recipients ...uuid.UUID) {
@@ -61,8 +67,19 @@ func TestTheInboxOverREST(t *testing.T) {
 
 	// Reading one: unread=1 drops it and the count follows.
 	third := page.Notifications[0].ID
-	e.must(http.StatusNoContent, "POST", fmt.Sprintf("/notifications/%d/read", third), "ngp_alice", nil, nil)
-	e.must(http.StatusNoContent, "POST", fmt.Sprintf("/notifications/%d/read", third), "ngp_alice", nil, nil)
+	if page.Version != 3 {
+		t.Errorf("version after three arrivals = %d, want 3", page.Version)
+	}
+	var state inboxState
+	e.must(http.StatusOK, "POST", fmt.Sprintf("/notifications/%d/read", third), "ngp_alice", nil, &state)
+	if state != (inboxState{UnreadCount: 2, Version: 4}) {
+		t.Errorf("after marking one read: %+v, want 2 unread at version 4", state)
+	}
+	// Again: nothing changes, so the version does not move.
+	e.must(http.StatusOK, "POST", fmt.Sprintf("/notifications/%d/read", third), "ngp_alice", nil, &state)
+	if state != (inboxState{UnreadCount: 2, Version: 4}) {
+		t.Errorf("marking it read again: %+v, want it unchanged", state)
+	}
 	var unread inboxPage
 	e.must(http.StatusOK, "GET", "/notifications?unread=1", "ngp_alice", nil, &unread)
 	if len(unread.Notifications) != 2 || unread.UnreadCount != 2 {
@@ -79,10 +96,13 @@ func TestTheInboxOverREST(t *testing.T) {
 		t.Errorf("marking someone else's read = %d, want 404", got)
 	}
 
-	e.must(http.StatusNoContent, "POST", "/notifications/read-all", "ngp_alice", nil, nil)
+	e.must(http.StatusOK, "POST", "/notifications/read-all", "ngp_alice", nil, &state)
+	if state != (inboxState{UnreadCount: 0, Version: 5}) {
+		t.Errorf("after read-all: %+v, want none unread at version 5", state)
+	}
 	e.must(http.StatusOK, "GET", "/notifications", "ngp_alice", nil, &page)
-	if page.UnreadCount != 0 {
-		t.Errorf("%d unread after read-all", page.UnreadCount)
+	if page.UnreadCount != 0 || page.Version != 5 {
+		t.Errorf("listing after read-all: %d unread at version %d, want 0 at 5", page.UnreadCount, page.Version)
 	}
 	e.must(http.StatusOK, "GET", "/notifications", "ngp_bob", nil, &bobs)
 	if bobs.UnreadCount != 1 {
@@ -108,15 +128,18 @@ func TestANewNotificationIsPushedWithItsID(t *testing.T) {
 
 	e.notify("Bob replied to Hello", alice.ID)
 	frame := s.expect("notification")
-	d := data(frame)
+	d := data(frame)["notification"].(obj)
 	if d["title"] != "Bob replied to Hello" || d["kind"] != "forum.reply" || d["read_at"] != nil {
 		t.Errorf("notification frame = %v", frame)
+	}
+	if data(frame)["unread_count"] != float64(1) || data(frame)["version"] != float64(1) {
+		t.Errorf("notification frame state = %v, want 1 unread at version 1", data(frame))
 	}
 	id, ok := d["id"].(float64)
 	if !ok || id <= 0 {
 		t.Fatalf("the frame carries no id: %v", frame)
 	}
-	e.must(http.StatusNoContent, "POST", fmt.Sprintf("/notifications/%d/read", int64(id)), "ngp_alice", nil, nil)
+	e.must(http.StatusOK, "POST", fmt.Sprintf("/notifications/%d/read", int64(id)), "ngp_alice", nil, nil)
 }
 
 // Forgetting a deleted token takes its inbox with it, and nothing new is

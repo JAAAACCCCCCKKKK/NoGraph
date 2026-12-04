@@ -34,6 +34,7 @@ A Go platform of three independent services — authentication, forum and chat �
 - **Live Conversation**: Send, typing indicators and membership events over WebSocket; a socket follows every room its actor is in
 - **Presence**: Fires on an actor's first socket opening and last one closing
 - **Notification Inbox**: A reply to your thread is stored in your inbox and pushed to your open sockets, so it reaches you even if you were offline. Read it over REST, page by page, with an unread count; mark one or all read. An inbox keeps its newest 200, and what was read more than 30 days ago is swept
+- **In Step Across Clients**: One token may be open in several clients at once - terminal windows, browser tabs. Reading in one shows as read in all of them: every change is pushed to each of the actor's sockets, and carries the inbox's version, which rises by one per change, so a client can tell an old push from a new one and notice one it missed. See the chat service's README for the rules a client follows
 
 ### 🔗 Service-to-Service gRPC
 - **One Contract Directory**: Every `.proto` lives in [`proto/`](proto); each service commits its generated stubs

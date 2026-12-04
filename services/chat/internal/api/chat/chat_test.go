@@ -788,7 +788,7 @@ func TestNotifyAndPresenceOverGRPC(t *testing.T) {
 	}
 	for _, s := range []*socket{a1, a2} {
 		got := s.expect("notification")
-		if d := data(got); d["kind"] != "forum.reply" || d["title"] != "Bob replied to Hello" || d["link"] != "/threads/1" {
+		if d := data(got)["notification"].(obj); d["kind"] != "forum.reply" || d["title"] != "Bob replied to Hello" || d["link"] != "/threads/1" {
 			t.Errorf("notification = %v", got)
 		}
 	}
@@ -801,7 +801,7 @@ func TestNotifyAndPresenceOverGRPC(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("Notify: %v", err)
 	}
-	if got := b.expect("notification"); data(got)["title"] != "for bob" {
+	if got := b.expect("notification"); data(got)["notification"].(obj)["title"] != "for bob" {
 		t.Errorf("bob received %v; a notification for alice leaked to him", got)
 	}
 

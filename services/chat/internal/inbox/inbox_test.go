@@ -248,7 +248,7 @@ func TestListPagesNewestFirstAndCountsUnread(t *testing.T) {
 
 	// Read two; the unread view and the count follow.
 	for _, e := range first.Entries {
-		if found, err := s.MarkRead(ctx, alice, e.ID); !found || err != nil {
+		if _, found, err := s.MarkRead(ctx, alice, e.ID); !found || err != nil {
 			t.Fatalf("MarkRead(%d) = %v, %v", e.ID, found, err)
 		}
 	}
@@ -275,27 +275,28 @@ func TestMarkingRead(t *testing.T) {
 	theirs := list(t, s, alice).Entries
 
 	// Someone else's notification is as good as missing.
-	if found, err := s.MarkRead(ctx, bob, theirs[0].ID); found || err != nil {
+	if _, found, err := s.MarkRead(ctx, bob, theirs[0].ID); found || err != nil {
 		t.Errorf("bob marking alice's = %v, %v; want not found", found, err)
 	}
-	if found, err := s.MarkRead(ctx, alice, 1<<40); found || err != nil {
+	if _, found, err := s.MarkRead(ctx, alice, 1<<40); found || err != nil {
 		t.Errorf("a notification that does not exist = %v, %v; want not found", found, err)
 	}
 
 	// Marking twice keeps the first time.
 	first := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
 	s.now = func() time.Time { return first }
-	if found, _ := s.MarkRead(ctx, alice, theirs[0].ID); !found {
-		t.Fatal("alice could not mark her own")
+	state, found, _ := s.MarkRead(ctx, alice, theirs[0].ID)
+	if !found || state.Unread != 1 {
+		t.Fatalf("alice marking her own = %+v, %v; want found, 1 left unread", state, found)
 	}
 	s.now = func() time.Time { return first.Add(time.Hour) }
-	_, _ = s.MarkRead(ctx, alice, theirs[0].ID)
+	_, _, _ = s.MarkRead(ctx, alice, theirs[0].ID)
 	if got := list(t, s, alice).Entries[0].ReadAt; got == nil || !got.Equal(first) {
 		t.Errorf("read_at = %v, want the first time it was read, %s", got, first)
 	}
 
-	if n, err := s.MarkAllRead(ctx, alice); n != 1 || err != nil {
-		t.Errorf("MarkAllRead = %d, %v; want the 1 still unread", n, err)
+	if state, err := s.MarkAllRead(ctx, alice); state.Unread != 0 || err != nil {
+		t.Errorf("MarkAllRead = %+v, %v; want nothing left unread", state, err)
 	}
 	if page := list(t, s, alice); page.Unread != 0 {
 		t.Errorf("%d unread after marking all read", page.Unread)
@@ -425,8 +426,8 @@ func TestDeliverPushesWhatItStored(t *testing.T) {
 		var env struct {
 			Topics []string `json:"topics"`
 			Frame  struct {
-				Type string `json:"type"`
-				Data Entry  `json:"data"`
+				Type string  `json:"type"`
+				Data Arrival `json:"data"`
 			} `json:"frame"`
 		}
 		if err := json.Unmarshal([]byte(msg.Payload), &env); err != nil {
@@ -436,8 +437,12 @@ func TestDeliverPushesWhatItStored(t *testing.T) {
 		if len(env.Topics) != 1 || env.Topics[0] != "actor:"+alice.String() {
 			t.Errorf("pushed to %v, want alice's topic", env.Topics)
 		}
-		if env.Frame.Type != "notification" || env.Frame.Data.ID != stored.ID || env.Frame.Data.Title != reply.Title {
+		got := env.Frame.Data
+		if env.Frame.Type != "notification" || got.Notification.ID != stored.ID || got.Notification.Title != reply.Title {
 			t.Errorf("pushed %+v, want the stored entry %+v", env.Frame, stored)
+		}
+		if got.Unread != 1 || got.Version != 1 {
+			t.Errorf("pushed state %+v, want 1 unread at version 1", got.State)
 		}
 	case <-time.After(5 * time.Second):
 		t.Fatal("nothing was pushed")

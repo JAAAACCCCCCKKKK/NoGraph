@@ -392,6 +392,9 @@ func (h *Handler) ForgetActor(ctx context.Context, actor uuid.UUID) error {
 		if err := tx.Where("actor_id = ?", actor).Delete(&models.Notification{}).Error; err != nil {
 			return err
 		}
+		if err := tx.Exec("DELETE FROM inbox_versions WHERE actor_id = ?", actor).Error; err != nil {
+			return err
+		}
 		return tx.Raw(`
 			DELETE FROM room_members AS m
 			USING rooms AS r

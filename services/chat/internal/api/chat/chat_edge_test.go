@@ -449,7 +449,7 @@ func TestEventsCrossReplicas(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("Notify: %v", err)
 	}
-	if got := b.expect("notification"); data(got)["title"] != "from the other replica" {
+	if got := b.expect("notification"); data(got)["notification"].(obj)["title"] != "from the other replica" {
 		t.Errorf("notification = %v", got)
 	}
 

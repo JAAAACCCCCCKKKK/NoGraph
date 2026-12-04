@@ -8,6 +8,12 @@
 // down and the forum stopping. Without one, the forum calls the Notify RPC
 // after the reply commits (Deliver): best effort, but stored all the same.
 //
+// An actor may have several clients at once - each terminal window, each
+// browser tab - and they stay in step through the inbox's version: every
+// change that a client must hear of moves the inbox to its next version and
+// is pushed to all of them with the state it leaves the inbox in, and every
+// listing carries the same state. See State, and migration 000004.
+//
 // An inbox is bounded. It keeps an actor's newest MaxPerActor notifications,
 // trimming older ones as new ones arrive, and Sweep removes what has been
 // read for longer than ReadRetention.
@@ -15,9 +21,11 @@ package inbox
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"fmt"
 	"log"
+	"slices"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -153,9 +161,10 @@ func (s *Store) Receive(ctx context.Context, event *eventsv1.NotificationEvent) 
 // redelivered event harmless. A recipient whose token was deleted - a
 // forgotten actor - is skipped; the database would refuse the row anyway.
 //
-// The push follows the commit and is best effort: the notification is in the
-// inbox whether or not it reaches a socket, and a client reads the inbox
-// after a reconnect.
+// Each inbox it lands in moves to its next version, and the push - the entry
+// with the inbox's new state - follows the commit. The push is best effort:
+// the notification is in the inbox whether or not it reaches a socket, and a
+// client that missed it sees the version skip.
 func (s *Store) Deliver(ctx context.Context, eventID uuid.UUID, recipients []uuid.UUID, n Notification, occurredAt time.Time) (int, error) {
 	if err := Check(n); err != nil {
 		return 0, err
@@ -176,8 +185,13 @@ func (s *Store) Deliver(ctx context.Context, eventID uuid.UUID, recipients []uui
 	}
 	array := "{" + strings.Join(ids, ",") + "}"
 
-	var stored []models.Notification
+	type arrival struct {
+		row   models.Notification
+		state State
+	}
+	var arrived []arrival
 	err := s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		var stored []models.Notification
 		if err := tx.Raw(`
 			INSERT INTO notifications (actor_id, event_id, kind, title, body, link, occurred_at)
 			SELECT r, ?, ?, ?, ?, ?, ?
@@ -191,8 +205,12 @@ func (s *Store) Deliver(ctx context.Context, eventID uuid.UUID, recipients []uui
 			return fmt.Errorf("storing notification: %w", err)
 		}
 
-		// Each inbox the notification landed in keeps its newest MaxPerActor.
+		// The insert took each recipient's lock (the trigger from migration
+		// 000002), so what follows - trimming, and numbering the change - is
+		// ordered against every other change to these inboxes.
 		for _, row := range stored {
+			// Each inbox the notification landed in keeps its newest
+			// MaxPerActor.
 			if err := tx.Exec(`
 				DELETE FROM notifications
 				WHERE actor_id = ? AND id <= (
@@ -202,6 +220,11 @@ func (s *Store) Deliver(ctx context.Context, eventID uuid.UUID, recipients []uui
 			).Error; err != nil {
 				return fmt.Errorf("trimming the inbox of %s: %w", row.ActorID, err)
 			}
+			state, err := bump(tx, row.ActorID)
+			if err != nil {
+				return err
+			}
+			arrived = append(arrived, arrival{row, state})
 		}
 		return nil
 	})
@@ -209,22 +232,96 @@ func (s *Store) Deliver(ctx context.Context, eventID uuid.UUID, recipients []uui
 		return 0, err
 	}
 
-	for _, row := range stored {
-		s.push(ctx, row.ActorID, toEntry(row))
+	for _, a := range arrived {
+		s.push(ctx, a.row.ActorID, "notification", Arrival{Notification: toEntry(a.row), State: a.state})
 	}
-	return len(stored), nil
+	return len(arrived), nil
 }
 
-// push sends an entry to the actor's open sockets, on whichever replicas hold
-// them. A failure is logged: the entry is already stored.
-func (s *Store) push(ctx context.Context, actor uuid.UUID, e Entry) {
+// State is where an inbox stands. Every push and every listing carries it.
+type State struct {
+	// Unread counts the inbox's unread entries as of Version.
+	Unread int64 `json:"unread_count"`
+	// Version rises by exactly one with each change pushed to the actor's
+	// sockets: a notification arriving, notifications being marked read. An
+	// inbox that has never changed is at 0. See migration 000004.
+	Version int64 `json:"version"`
+}
+
+// Arrival is the payload of the "notification" frame: the entry just stored,
+// and the inbox's state with it in.
+type Arrival struct {
+	Notification Entry `json:"notification"`
+	State
+}
+
+// Read is the payload of the "notifications.read" frame: the entries just
+// marked read, when, and the inbox's state afterwards. Applying it twice, or
+// after a later frame, changes nothing an entry's read_at does not already
+// say.
+type Read struct {
+	IDs    []int64   `json:"ids"`
+	ReadAt time.Time `json:"read_at"`
+	State
+}
+
+// bump numbers a change to the actor's inbox - made in tx, which holds the
+// actor's lock - and returns the state it leaves the inbox in.
+//
+// The count is read in the same statement, after the version row is locked:
+// every other change to this inbox either committed before it or waits for
+// this one, so the count is exactly the one the version names.
+func bump(tx *gorm.DB, actor uuid.UUID) (State, error) {
+	var state State
+	err := tx.Raw(`
+		WITH v AS (
+			INSERT INTO inbox_versions (actor_id, version) VALUES (?, 1)
+			ON CONFLICT (actor_id) DO UPDATE SET version = inbox_versions.version + 1
+			RETURNING version)
+		SELECT v.version,
+			(SELECT count(*) FROM notifications WHERE actor_id = ? AND read_at IS NULL) AS unread
+		FROM v`, actor, actor).Scan(&state).Error
+	if err != nil {
+		return State{}, fmt.Errorf("numbering a change to the inbox of %s: %w", actor, err)
+	}
+	return state, nil
+}
+
+// current reads the actor's inbox state without changing it.
+func current(tx *gorm.DB, actor uuid.UUID) (State, error) {
+	var state State
+	err := tx.Raw(`
+		SELECT COALESCE((SELECT version FROM inbox_versions WHERE actor_id = ?), 0) AS version,
+			(SELECT count(*) FROM notifications WHERE actor_id = ? AND read_at IS NULL) AS unread`,
+		actor, actor).Scan(&state).Error
+	if err != nil {
+		return State{}, fmt.Errorf("reading the state of the inbox of %s: %w", actor, err)
+	}
+	return state, nil
+}
+
+// lock takes the actor's lock for the rest of tx: the one the insert trigger
+// takes (migration 000002), so a change made here and an arrival are ordered.
+// Taken before anything else is touched, so two changes to one inbox never
+// wait on each other's rows while holding the lock the other wants.
+func lock(tx *gorm.DB, actor uuid.UUID) error {
+	if err := tx.Exec("SELECT lock_actor(?)", actor).Error; err != nil {
+		return fmt.Errorf("locking the inbox of %s: %w", actor, err)
+	}
+	return nil
+}
+
+// push sends a frame to every socket the actor has open - each of its
+// clients, on whichever replicas hold them. A failure is logged: the change
+// is already committed, and the version tells a client that missed it.
+func (s *Store) push(ctx context.Context, actor uuid.UUID, frameType string, data any) {
 	if s.hub == nil {
 		return
 	}
 	// The topic every socket of the actor follows; see actorTopic in the
 	// chat package.
-	if err := s.hub.PublishTo(ctx, []string{"actor:" + actor.String()}, "notification", e); err != nil {
-		log.Printf("inbox: pushing notification %d to %s: %v", e.ID, actor, err)
+	if err := s.hub.PublishTo(ctx, []string{"actor:" + actor.String()}, frameType, data); err != nil {
+		log.Printf("inbox: pushing %s to %s: %v", frameType, actor, err)
 	}
 }
 
@@ -234,68 +331,133 @@ type Page struct {
 	// NextBefore is the cursor for the next, older page, or nil if this is
 	// the last.
 	NextBefore *int64
-	// Unread counts the whole inbox's unread entries, not just this page's.
-	Unread int64
+	// State is the whole inbox's, not just this page's.
+	State
 }
 
 // List returns an actor's inbox newest first: up to limit entries with an ID
 // below before (0 for the newest), only the unread ones if unreadOnly.
+//
+// The entries and the state are read from one snapshot, so the page is
+// exactly the inbox at that version: a client that applies the page and then
+// any push above its version misses nothing.
 func (s *Store) List(ctx context.Context, actor uuid.UUID, unreadOnly bool, before int64, limit int) (Page, error) {
-	db := s.db.WithContext(ctx)
-
-	q := db.Where("actor_id = ?", actor)
-	if unreadOnly {
-		q = q.Where("read_at IS NULL")
-	}
-	if before > 0 {
-		q = q.Where("id < ?", before)
-	}
-	var rows []models.Notification
-	if err := q.Order("id DESC").Limit(limit + 1).Find(&rows).Error; err != nil {
-		return Page{}, fmt.Errorf("listing notifications: %w", err)
-	}
-
 	var page Page
-	if len(rows) > limit {
-		rows = rows[:limit]
-		page.NextBefore = &rows[len(rows)-1].ID
-	}
-	page.Entries = make([]Entry, 0, len(rows))
-	for _, row := range rows {
-		page.Entries = append(page.Entries, toEntry(row))
-	}
+	err := s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		state, err := current(tx, actor)
+		if err != nil {
+			return err
+		}
+		page.State = state
 
-	if err := db.Model(&models.Notification{}).
-		Where("actor_id = ? AND read_at IS NULL", actor).
-		Count(&page.Unread).Error; err != nil {
-		return Page{}, fmt.Errorf("counting unread notifications: %w", err)
+		q := tx.Where("actor_id = ?", actor)
+		if unreadOnly {
+			q = q.Where("read_at IS NULL")
+		}
+		if before > 0 {
+			q = q.Where("id < ?", before)
+		}
+		var rows []models.Notification
+		if err := q.Order("id DESC").Limit(limit + 1).Find(&rows).Error; err != nil {
+			return fmt.Errorf("listing notifications: %w", err)
+		}
+		if len(rows) > limit {
+			rows = rows[:limit]
+			page.NextBefore = &rows[len(rows)-1].ID
+		}
+		page.Entries = make([]Entry, 0, len(rows))
+		for _, row := range rows {
+			page.Entries = append(page.Entries, toEntry(row))
+		}
+		return nil
+	}, &sql.TxOptions{Isolation: sql.LevelRepeatableRead, ReadOnly: true})
+	if err != nil {
+		return Page{}, err
 	}
 	return page, nil
 }
 
-// MarkRead marks one of the actor's notifications read, reporting false if
-// the actor has no notification with that ID. Marking one already read is
-// not an error, and keeps the time it was first read.
-func (s *Store) MarkRead(ctx context.Context, actor uuid.UUID, id int64) (bool, error) {
-	res := s.db.WithContext(ctx).Model(&models.Notification{}).
-		Where("id = ? AND actor_id = ?", id, actor).
-		Update("read_at", gorm.Expr("COALESCE(read_at, ?)", s.now()))
-	if res.Error != nil {
-		return false, fmt.Errorf("marking notification read: %w", res.Error)
-	}
-	return res.RowsAffected > 0, nil
+// MarkRead marks one of the actor's notifications read and returns the
+// inbox's state afterwards, reporting false if the actor has no notification
+// with that ID. If it was unread, every client of the actor is told; marking
+// one already read changes nothing, keeps the time it was first read, and
+// tells nobody.
+func (s *Store) MarkRead(ctx context.Context, actor uuid.UUID, id int64) (State, bool, error) {
+	return s.markRead(ctx, actor, func(tx *gorm.DB, now time.Time) ([]models.Notification, bool, error) {
+		var changed []models.Notification
+		if err := tx.Raw(`
+			UPDATE notifications SET read_at = ?
+			WHERE id = ? AND actor_id = ? AND read_at IS NULL
+			RETURNING *`, now, id, actor).Scan(&changed).Error; err != nil {
+			return nil, false, err
+		}
+		if len(changed) > 0 {
+			return changed, true, nil
+		}
+		var n int64
+		if err := tx.Model(&models.Notification{}).Where("id = ? AND actor_id = ?", id, actor).Count(&n).Error; err != nil {
+			return nil, false, err
+		}
+		return nil, n > 0, nil
+	})
 }
 
-// MarkAllRead marks every unread notification of the actor read, reporting
-// how many that was.
-func (s *Store) MarkAllRead(ctx context.Context, actor uuid.UUID) (int64, error) {
-	res := s.db.WithContext(ctx).Model(&models.Notification{}).
-		Where("actor_id = ? AND read_at IS NULL", actor).
-		Update("read_at", s.now())
-	if res.Error != nil {
-		return 0, fmt.Errorf("marking notifications read: %w", res.Error)
+// MarkAllRead marks every unread notification of the actor read and returns
+// the inbox's state afterwards. If any were unread, every client of the
+// actor is told which.
+func (s *Store) MarkAllRead(ctx context.Context, actor uuid.UUID) (State, error) {
+	state, _, err := s.markRead(ctx, actor, func(tx *gorm.DB, now time.Time) ([]models.Notification, bool, error) {
+		var changed []models.Notification
+		err := tx.Raw(`
+			UPDATE notifications SET read_at = ?
+			WHERE actor_id = ? AND read_at IS NULL
+			RETURNING *`, now, actor).Scan(&changed).Error
+		return changed, true, err
+	})
+	return state, err
+}
+
+// markRead runs mark - which returns the rows it marked read, and whether
+// the notification it was asked about exists - under the actor's lock, numbers
+// the change if there was one, and tells the actor's clients after the
+// commit.
+func (s *Store) markRead(ctx context.Context, actor uuid.UUID,
+	mark func(tx *gorm.DB, now time.Time) ([]models.Notification, bool, error),
+) (State, bool, error) {
+	now := s.now()
+	var (
+		state   State
+		found   bool
+		changed []models.Notification
+	)
+	err := s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		if err := lock(tx, actor); err != nil {
+			return err
+		}
+		var err error
+		if changed, found, err = mark(tx, now); err != nil {
+			return fmt.Errorf("marking notifications read: %w", err)
+		}
+		if len(changed) == 0 {
+			state, err = current(tx, actor)
+			return err
+		}
+		state, err = bump(tx, actor)
+		return err
+	})
+	if err != nil {
+		return State{}, false, err
 	}
-	return res.RowsAffected, nil
+
+	if len(changed) > 0 {
+		ids := make([]int64, 0, len(changed))
+		for _, row := range changed {
+			ids = append(ids, row.ID)
+		}
+		slices.Sort(ids)
+		s.push(ctx, actor, "notifications.read", Read{IDs: ids, ReadAt: changed[0].ReadAt.UTC(), State: state})
+	}
+	return state, found, nil
 }
 
 // Sweep deletes notifications read more than ReadRetention ago, in batches,

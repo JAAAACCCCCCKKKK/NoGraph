@@ -103,13 +103,15 @@ not be asked. `online` is omitted if presence could not be read.
 
 | | | |
 | --- | --- | --- |
-| `GET` | `/notifications` | Your inbox, newest first → `{"notifications": [Notification], "next_before": int\|null, "unread_count": int}` |
-| `POST` | `/notifications/{id}/read` | `204`; `404` if it is not yours |
-| `POST` | `/notifications/read-all` | `204` |
+| `GET` | `/notifications` | Your inbox, newest first → `{"notifications": [Notification], "next_before": int\|null, "unread_count": int, "version": int}` |
+| `POST` | `/notifications/{id}/read` | `{"unread_count": int, "version": int}` afterwards; `404` if it is not yours |
+| `POST` | `/notifications/read-all` | `{"unread_count": int, "version": int}` afterwards |
 
 `?unread=1` lists only the unread ones; `?before=` is the previous page's
-`next_before`, and `?limit=` is 50 by default, 100 at most. `unread_count` is
-for the whole inbox, so a client can show a badge without paging.
+`next_before`, and `?limit=` is 50 by default, 100 at most. `unread_count` and
+`version` describe the whole inbox, not the page, and are read in the same
+snapshot as the entries. Marking a notification that is already read changes
+nothing and keeps the time it was first read.
 
 ```json
 {"id": 7, "kind": "forum.reply", "title": "Bob replied to Hello", "body": "hi alice",
@@ -128,6 +130,43 @@ stored once per recipient, keyed on its event ID, so a redelivery stores
 nothing twice; a failure is retried, and one that fails 20 times or can never
 be stored goes to `chat.notifications.dead`. Without a broker they arrive
 through the `Notify` RPC and are stored the same way.
+
+#### Keeping clients in step
+
+An inbox belongs to an actor - a token - and one token may be in use by
+several clients at once: each terminal window, each browser tab is a client
+of its own. Marking a notification read in one must show it read in all of
+them. (Two different tokens are two actors with two inboxes; nothing is
+shared between them.)
+
+Each inbox has a **version**: it starts at 0 and rises by exactly 1 with every
+change a client must hear of - a notification arriving, notifications being
+marked read - and with nothing else. Every listing, every answer to marking
+read, and every socket frame about the inbox carries the version together
+with `unread_count` as of that version. Versions are numbered in the order
+the changes commit, whichever replica made them.
+
+Pushes reach every socket the actor has open, on whichever replicas hold
+them, but a push can be late, can overtake an earlier one (two replicas
+publish independently), or can be lost (a socket that was reconnecting). A
+client that follows these rules ends up agreeing with every other client of
+the actor regardless:
+
+1. On connecting, read `GET /notifications` and remember its `version` as the
+   last one applied.
+2. On a `notification` frame, add the entry; on a `notifications.read` frame,
+   set `read_at` on the listed entries. Both are safe to apply twice and in
+   any order.
+3. Take a frame's `unread_count` only if its `version` is greater than the
+   last one applied, and remember that version. A frame at or below it is
+   old news for the count.
+4. If a frame's `version` is more than one above the last applied, a push was
+   missed: read `GET /notifications` again.
+
+A client with no socket - a command that runs and exits - needs none of
+this: it reads the inbox when it runs, and a long-running one without a
+socket can poll `GET /notifications?limit=1` and look again only when
+`version` has changed.
 
 ### Messages
 
@@ -205,7 +244,8 @@ the same path and produce the same event.
 | `member.joined` | The room, including the newcomer | `{room_id, actor_id, role}` |
 | `member.left` | The room, including the one who left | `{room_id, actor_id}` |
 | `presence` | Everyone sharing a room with the actor, once | `{actor_id, online}` |
-| `notification` | One actor's sockets | `Notification` - the inbox entry just stored, `id` included |
+| `notification` | Every socket of the actor | `{"notification": Notification, "unread_count", "version"}` - the entry just stored, and the inbox's state with it |
+| `notifications.read` | Every socket of the actor | `{"ids": [int], "read_at", "unread_count", "version"}` - entries just marked read, by any of the actor's clients |
 | `error` | The sender | `{code, message}` |
 
 A `member.joined` naming *you* is how an open client learns of a new room.
