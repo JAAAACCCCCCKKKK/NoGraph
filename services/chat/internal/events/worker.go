@@ -24,6 +24,11 @@ const (
 	NotificationsExchange = "nograph.forum"
 	notificationKey       = "notification.#"
 
+	// threadDeletedKey is the routing key the forum announces a deleted
+	// thread with, on the same exchange; see
+	// proto/nograph/events/v1/thread.proto.
+	threadDeletedKey = "thread.deleted"
+
 	// prefetch is how many unacknowledged messages the broker lets one
 	// replica hold. Small, so that a replica that is struggling does not sit
 	// on work another could be doing.
@@ -76,6 +81,12 @@ func Notifications(queue string) Subscription {
 	return Subscription{Queue: queue, Exchange: NotificationsExchange, Key: notificationKey}
 }
 
+// DeletedThreads is the subscription for the forum's thread.deleted events,
+// on queue.
+func DeletedThreads(queue string) Subscription {
+	return Subscription{Queue: queue, Exchange: NotificationsExchange, Key: threadDeletedKey}
+}
+
 // ForgetDeletedTokens returns the WorkHandler that removes what this service
 // keeps about a token once auth announces that the token was deleted. forget
 // must be safe to repeat.
@@ -120,6 +131,42 @@ func StoreNotifications(store func(ctx context.Context, event *eventsv1.Notifica
 				return fmt.Errorf("%w: notification event %s: %v", ErrUnprocessable, event.GetEventId(), err)
 			}
 			return fmt.Errorf("notification event %s: %w", event.GetEventId(), err)
+		}
+		return nil
+	}
+}
+
+// DeletedThread is a thread.deleted event, checked.
+type DeletedThread struct {
+	EventID    uuid.UUID
+	ThreadID   uuid.UUID
+	Title      string
+	OccurredAt time.Time
+}
+
+// DetachDeletedThreads returns the WorkHandler that hands each thread.deleted
+// event to detach, which must be safe to repeat. An event whose IDs are not
+// UUIDs can never be acted on, and is dead-lettered rather than retried.
+func DetachDeletedThreads(detach func(ctx context.Context, thread DeletedThread) error) WorkHandler {
+	return func(ctx context.Context, body []byte) error {
+		var event eventsv1.ThreadDeletedEvent
+		if err := proto.Unmarshal(body, &event); err != nil {
+			return fmt.Errorf("%w: not a thread event: %v", ErrUnprocessable, err)
+		}
+		eventID, err := uuid.Parse(event.GetEventId())
+		if err != nil {
+			return fmt.Errorf("%w: thread event id %q is not a UUID", ErrUnprocessable, event.GetEventId())
+		}
+		threadID, err := uuid.Parse(event.GetThreadId())
+		if err != nil {
+			return fmt.Errorf("%w: thread event %s has a malformed thread id: %v", ErrUnprocessable, eventID, err)
+		}
+		thread := DeletedThread{EventID: eventID, ThreadID: threadID, Title: event.GetTitle(), OccurredAt: time.Now()}
+		if at := event.GetOccurredAt(); at != nil {
+			thread.OccurredAt = at.AsTime()
+		}
+		if err := detach(ctx, thread); err != nil {
+			return fmt.Errorf("thread event %s: %w", eventID, err)
 		}
 		return nil
 	}

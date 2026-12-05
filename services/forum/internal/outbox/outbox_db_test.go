@@ -136,6 +136,9 @@ func TestNilOutboxDoesNothing(t *testing.T) {
 	if err := o.RecordNotification(nil, []uuid.UUID{uuid.New()}, reply); err != nil {
 		t.Errorf("RecordNotification on a nil outbox = %v, want nil", err)
 	}
+	if err := o.RecordThreadDeleted(nil, uuid.New(), "t", "b"); err != nil {
+		t.Errorf("RecordThreadDeleted on a nil outbox = %v, want nil", err)
+	}
 	o.Wake() // must not panic
 }
 

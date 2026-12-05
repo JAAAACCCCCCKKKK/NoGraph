@@ -4,12 +4,14 @@ import (
 	"context"
 	"net/http"
 	"strings"
+	"sync"
 	"testing"
 	"unicode/utf8"
 
 	"github.com/JAAAACCCCCCKKKK/nograph-forum/internal/outbox"
 	eventsv1 "github.com/JAAAACCCCCCKKKK/nograph-forum/internal/pb/nograph/events/v1"
 	"github.com/JAAAACCCCCCKKKK/nograph-forum/internal/testdb"
+	"github.com/google/uuid"
 	"google.golang.org/protobuf/proto"
 	"gorm.io/gorm"
 )
@@ -124,5 +126,58 @@ func TestAReplyNotificationTitleFitsChatsLimit(t *testing.T) {
 	}
 	if n := utf8.RuneCountInString(body); n > 140 {
 		t.Errorf("body is %d characters, want at most 140", n)
+	}
+}
+
+// With a broker, deleting a thread is announced - recorded with the deletion,
+// for the relay to carry to chat - and only once, however many requests
+// arrive to delete it.
+func TestADeletedThreadIsAnnouncedOnce(t *testing.T) {
+	db := testdb.New(t)
+	e := newEnvWithOutbox(t, db, outbox.New(db, idlePublisher{}))
+	e.board("general")
+	e.auth.Issue("ngp_alice")
+	e.auth.Issue("ngp_bob")
+	threadID := e.thread("ngp_alice", "general", "Hello")
+
+	// Someone who may not delete it announces nothing.
+	e.must(http.StatusForbidden, "DELETE", "/threads/"+threadID, "ngp_bob", nil, nil)
+	if rows := outboxRows(t, db); len(rows) != 0 {
+		t.Fatalf("a refused deletion recorded %d event(s)", len(rows))
+	}
+
+	// Several deletions at once: each may get past the lookup, but only the
+	// one that deletes the thread announces it. (Twelve, released together,
+	// stay inside the per-actor burst of 20.)
+	var wg sync.WaitGroup
+	start := make(chan struct{})
+	for range 12 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-start
+			e.do("DELETE", "/threads/"+threadID, "ngp_alice", nil, nil)
+		}()
+	}
+	close(start)
+	wg.Wait()
+	e.must(http.StatusNotFound, "DELETE", "/threads/"+threadID, "ngp_alice", nil, nil)
+
+	rows := outboxRows(t, db)
+	if len(rows) != 1 {
+		t.Fatalf("%d event(s) recorded for one deletion, want 1", len(rows))
+	}
+	if rows[0].RoutingKey != outbox.ThreadDeletedKey {
+		t.Errorf("routing key = %q, want %q", rows[0].RoutingKey, outbox.ThreadDeletedKey)
+	}
+	var event eventsv1.ThreadDeletedEvent
+	if err := proto.Unmarshal(rows[0].Payload, &event); err != nil {
+		t.Fatalf("payload is not a ThreadDeletedEvent: %v", err)
+	}
+	if event.GetThreadId() != threadID || event.GetTitle() != "Hello" || event.GetBoardSlug() != "general" {
+		t.Errorf("event = %v, want thread %s, title Hello, board general", &event, threadID)
+	}
+	if _, err := uuid.Parse(event.GetEventId()); err != nil || event.GetOccurredAt() == nil {
+		t.Errorf("event id %q and occurred_at %v: want a UUID and a time", event.GetEventId(), event.GetOccurredAt())
 	}
 }

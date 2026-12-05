@@ -252,11 +252,28 @@ func (h *Handler) deleteThread(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if err := h.DB.WithContext(r.Context()).Model(&models.Thread{}).
-		Where("id = ? AND deleted_at IS NULL", thread.ID).
-		Update("deleted_at", time.Now()).Error; err != nil {
+	// With a broker the deletion is announced to the rest of the platform -
+	// chat detaches the thread's room - and the announcement is recorded
+	// with the deletion, so it exists exactly when the deletion does. Only
+	// the request that actually deleted the thread records it.
+	var deleted bool
+	if err := h.DB.WithContext(r.Context()).Transaction(func(tx *gorm.DB) error {
+		res := tx.Model(&models.Thread{}).
+			Where("id = ? AND deleted_at IS NULL", thread.ID).
+			Update("deleted_at", time.Now())
+		if res.Error != nil {
+			return res.Error
+		}
+		if deleted = res.RowsAffected == 1; !deleted {
+			return nil
+		}
+		return h.Outbox.RecordThreadDeleted(tx, thread.ID, thread.Title, thread.BoardSlug)
+	}); err != nil {
 		httpx.ServerError(w, "deleting thread", err)
 		return
+	}
+	if deleted {
+		h.Outbox.Wake()
 	}
 
 	gone := map[string]any{"id": thread.ID, "board_slug": thread.BoardSlug}

@@ -323,6 +323,7 @@ What a service announces to whoever is listening, through RabbitMQ, rather than 
 | `TokenEvent` (revoked) | `nograph.auth` / `token.revoked` | auth → forum, chat | The token is dead for good: close its sockets with `4403`. |
 | `TokenEvent` (deleted) | `nograph.auth` / `token.deleted` | auth → forum, chat | The token no longer exists: close its sockets with `4401`, remove its forum profile, take it out of its public and private chat rooms, and delete its inbox. |
 | `NotificationEvent` | `nograph.forum` / `notification.<kind>`, e.g. `notification.forum.reply` | forum → chat | Store it in each recipient's inbox, then push it to their sockets. |
+| `ThreadDeletedEvent` | `nograph.forum` / `thread.deleted` | forum → chat | Keep the room attached to the thread but detach it, tell each of its members in their inbox, and send `room.thread_deleted` to the room. Deploy chat before forum: until chat's queue exists the event waits in forum's outbox, holding back the notifications after it. |
 
 ```
    tokens.go ──┐ one transaction
@@ -337,13 +338,14 @@ What a service announces to whoever is listening, through RabbitMQ, rather than 
 ```
 
 ```
-   forum createPost ──┐ one transaction
-                      ▼
-   posts + outbox_events ──relay, publisher confirms, mandatory──▶ nograph.forum (topic exchange)
-                                                                        │ notification.#
-                                                                        ▼
-                                                     chat.notifications (durable, shared)
-                                                     store in the inbox, then push
+   forum createPost, deleteThread ──┐ one transaction
+                                    ▼
+   posts / threads + outbox_events ──relay, publisher confirms, mandatory──▶ nograph.forum (topic exchange)
+                                                                                  │
+                                              notification.# ┌────────────────────┴──────┐ thread.deleted
+                                                             ▼                           ▼
+                                        chat.notifications (durable, shared)   chat.thread-events (durable, shared)
+                                        store in the inbox, then push          tell the room's members, detach the room
 ```
 
 The message body is the protobuf in [`proto/nograph/events/v1`](proto/nograph/events/v1). Delivery is at least once and unordered, so a subscriber must tolerate a repeat and an event that is no longer current.

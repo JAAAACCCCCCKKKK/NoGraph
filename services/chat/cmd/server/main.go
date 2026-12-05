@@ -41,6 +41,11 @@ const authEventsQueue = "chat.auth-events"
 // recipients' inboxes.
 const notificationsQueue = "chat.notifications"
 
+// threadEventsQueue is the durable RabbitMQ queue this service's replicas
+// share for the forum's thread.deleted events, so that a room attached to a
+// deleted thread is detached once, even while this service was down.
+const threadEventsQueue = "chat.thread-events"
+
 // sweepEvery is how often each replica clears notifications read more than
 // inbox.ReadRetention ago. Any replica may do it; doing it twice is harmless.
 const sweepEvery = time.Hour
@@ -130,7 +135,8 @@ func run(parent context.Context) error {
 
 	// The broker is optional. Through it, a token that has been taken away
 	// loses its sockets at once, a deleted token is taken out of its rooms,
-	// and the forum's notifications arrive even while this service is down.
+	// a room whose forum thread is deleted is detached from it, and the
+	// forum's notifications arrive even while this service is down.
 	// Every consumer reconnects on its own, so the broker need not be up
 	// yet, and all of them stop with ctx.
 	if cfg.AMQPURL != "" {
@@ -153,8 +159,15 @@ func run(parent context.Context) error {
 			return err
 		}
 		go notifications.Run(ctx)
+
+		threads, err := events.NewWorker(cfg.AMQPURL, events.DeletedThreads(threadEventsQueue),
+			events.DetachDeletedThreads(chatH.DetachDeletedThread))
+		if err != nil {
+			return err
+		}
+		go threads.Run(ctx)
 	} else {
-		log.Println("AMQP_URL is not set: a revoked token keeps its sockets until their next re-verify, a deleted token keeps its room memberships, and notifications arrive only through the Notify RPC")
+		log.Println("AMQP_URL is not set: a revoked token keeps its sockets until their next re-verify, a deleted token keeps its room memberships, a room keeps pointing at a deleted thread, and notifications arrive only through the Notify RPC")
 	}
 
 	httpServer := &http.Server{

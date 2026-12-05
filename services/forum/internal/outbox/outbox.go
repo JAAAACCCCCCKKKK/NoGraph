@@ -132,6 +132,27 @@ func (o *Outbox) RecordNotification(tx *gorm.DB, recipients []uuid.UUID, n Notif
 	})
 }
 
+// ThreadDeletedKey is the routing key of a ThreadDeletedEvent; see the
+// contract in proto/nograph/events/v1/thread.proto.
+const ThreadDeletedKey = "thread.deleted"
+
+// RecordThreadDeleted writes the announcement that a thread was deleted to
+// the outbox using tx, which must be the transaction deleting it. An error
+// must fail that transaction. A no-op on a nil Outbox.
+func (o *Outbox) RecordThreadDeleted(tx *gorm.DB, threadID uuid.UUID, title, boardSlug string) error {
+	if o == nil {
+		return nil
+	}
+	id := uuid.New()
+	return o.record(tx, id, ThreadDeletedKey, &eventsv1.ThreadDeletedEvent{
+		EventId:    id.String(),
+		ThreadId:   threadID.String(),
+		Title:      title,
+		BoardSlug:  boardSlug,
+		OccurredAt: timestamppb.Now(),
+	})
+}
+
 func (o *Outbox) record(tx *gorm.DB, id uuid.UUID, routingKey string, event proto.Message) error {
 	payload, err := proto.Marshal(event)
 	if err != nil {

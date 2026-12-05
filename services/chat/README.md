@@ -71,7 +71,8 @@ Errors are always `{"error": "…"}`.
 
 `kind` is `public` (default) or `private`. `thread_id` attaches the room to a
 forum thread; the forum is asked whether the thread exists, and a thread may
-have only one room.
+have only one room. If the thread is deleted later, the room stays and is
+detached from it - see [Deleted threads](#deleted-threads).
 
 ```json
 {
@@ -130,6 +131,9 @@ stored once per recipient, keyed on its event ID, so a redelivery stores
 nothing twice; a failure is retried, and one that fails 20 times or can never
 be stored goes to `chat.notifications.dead`. Without a broker they arrive
 through the `Notify` RPC and are stored the same way.
+
+Chat writes one kind of its own, `chat.thread_deleted`: see
+[Deleted threads](#deleted-threads).
 
 #### Keeping clients in step
 
@@ -243,6 +247,7 @@ the same path and produce the same event.
 | `typing` | The room | `{room_id, actor_id}` |
 | `member.joined` | The room, including the newcomer | `{room_id, actor_id, role}` |
 | `member.left` | The room, including the one who left | `{room_id, actor_id}` |
+| `room.thread_deleted` | The room | `{room_id, thread_id, title}` - the forum thread the room was attached to was deleted; the room stays, now with no `thread_id` |
 | `presence` | Everyone sharing a room with the actor, once | `{actor_id, online}` |
 | `notification` | Every socket of the actor | `{"notification": Notification, "unread_count", "version"}` - the entry just stored, and the inbox's state with it |
 | `notifications.read` | Every socket of the actor | `{"ids": [int], "read_at", "unread_count", "version"}` - entries just marked read, by any of the actor's clients |
@@ -318,6 +323,45 @@ and the cleanup take the same per-actor lock first, so a write that is already
 under way finishes before the cleanup removes it. Migration
 `000002_forgotten_actors` has the details.
 
+## Deleted threads
+
+A room attached to a forum thread outlives it. With `AMQP_URL` set, the forum
+announces each deleted thread as a `thread.deleted` event (the contract is
+`ThreadDeletedEvent` in `proto/nograph/events/v1/thread.proto`), and the room
+attached to it, if there is one, keeps its kind, owner, members and messages
+but is detached: it reports no `thread_id`, and `GET /rooms/public?thread_id=`
+no longer finds it.
+
+Its members are told twice over. Each gets a notification in their inbox, so
+it reaches them whether or not they are online:
+
+```json
+{
+  "kind": "chat.thread_deleted",
+  "title": "The thread \"Hello\" was deleted",
+  "body": "Room \"about Hello\" was attached to it. The room stays, with its members and messages; it is no longer attached to a thread.",
+  "link": "/rooms/5d0c…"
+}
+```
+
+and anyone in the room live is sent `room.thread_deleted`. Its `occurred_at`
+is when the forum deleted the thread. A title longer than fits is cut short
+with `…`; a room bigger than one notification may name is told in batches.
+
+The events come from the durable quorum queue `chat.thread-events`, bound to
+`thread.deleted` on the forum's `nograph.forum` exchange and consumed by every
+replica, with the same retries and the same dead-letter queue
+(`chat.thread-events.dead`) as deleted tokens. A repeat is harmless: the
+members are told first, keyed on the event's ID, and the room is detached
+after, so a redelivery stores nothing twice and, once the room is detached,
+finds nothing to do.
+
+Deploy chat before the forum. The forum publishes the event as mandatory, so
+until chat has declared `chat.thread-events` the broker returns it and it
+waits in the forum's outbox - holding back the notifications recorded after
+it, since the relay sends in order. Without a broker nothing is announced,
+and a room keeps pointing at a thread that is gone.
+
 ## gRPC
 
 `nograph.chat.v1.ChatService` on `GRPC_PORT`, for other NoGraph services. The
@@ -368,7 +412,8 @@ that dies takes its sockets' presence with it within a minute, with nothing
 needing to notice the crash. Each replica also listens for token events on a
 RabbitMQ queue of its own, so whichever replica holds a revoked token's
 sockets hears about it, and all of them share `chat.auth-events`, so a deleted
-token is forgotten once.
+token is forgotten once - and `chat.notifications` and `chat.thread-events`,
+so each notification is stored once and each deleted thread is handled once.
 
 ## Development
 

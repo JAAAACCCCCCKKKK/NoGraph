@@ -164,7 +164,7 @@ func run(parent context.Context) error {
 		}
 		go worker.Run(ctx)
 	} else {
-		log.Println("AMQP_URL is not set: a revoked token keeps its sockets until their next re-verify, and a deleted token's profile is kept")
+		log.Println("AMQP_URL is not set: a revoked token keeps its sockets until their next re-verify, a deleted token's profile is kept, and a deleted thread is not announced, so its chat room keeps pointing at it")
 	}
 
 	httpServer := &http.Server{

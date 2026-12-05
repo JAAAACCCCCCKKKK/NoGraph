@@ -321,3 +321,15 @@ def test_a_board_goes_on_when_one_of_its_threads_is_deleted(run, fake, monkeypat
 
     assert result.exit_code == 3
     assert "stopped watching" not in result.output
+
+
+def test_a_room_view_says_when_its_thread_is_deleted(fake, capsys, monkeypatch):
+    monkeypatch.setenv("NOGRAPH_TOKEN", TOKEN)
+    fake.on("chat", "GET", f"/rooms/{ROOM}/members", (200, {"members": []}))
+    view = RoomView(App(transport=fake.transport()), ROOM)
+    gone = {"thread_id": THREAD_ID, "title": "Hello\x1b[2J"}
+    view.on_frame({"type": "room.thread_deleted", "data": {**gone, "room_id": "another-room"}})
+    view.on_frame({"type": "room.thread_deleted", "data": {**gone, "room_id": ROOM}})
+    out = capsys.readouterr().out
+    assert out.count("was deleted; the room stays") == 1  # only this room's
+    assert "'Hello[2J'" in out and "\x1b" not in out

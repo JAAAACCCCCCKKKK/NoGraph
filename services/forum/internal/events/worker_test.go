@@ -94,6 +94,47 @@ func TestSubscriptionsNameTheContract(t *testing.T) {
 	if got, want := Notifications("q"), (Subscription{Queue: "q", Exchange: "nograph.forum", Key: "notification.#"}); got != want {
 		t.Errorf("Notifications = %+v, want %+v", got, want)
 	}
+	if got, want := DeletedThreads("q"), (Subscription{Queue: "q", Exchange: "nograph.forum", Key: "thread.deleted"}); got != want {
+		t.Errorf("DeletedThreads = %+v, want %+v", got, want)
+	}
+}
+
+func TestDetachDeletedThreadsDecodesAndClassifiesFailures(t *testing.T) {
+	at := time.Date(2026, 12, 5, 18, 0, 0, 0, time.UTC)
+	event := &eventsv1.ThreadDeletedEvent{
+		EventId: uuid.NewString(), ThreadId: uuid.NewString(), Title: "Hello",
+		BoardSlug: "general", OccurredAt: timestamppb.New(at),
+	}
+
+	var got DeletedThread
+	handle := DetachDeletedThreads(func(_ context.Context, d DeletedThread) error {
+		got = d
+		return nil
+	})
+	if err := handle(context.Background(), marshal(t, event)); err != nil {
+		t.Fatalf("handling a good event: %v", err)
+	}
+	if got.EventID.String() != event.GetEventId() || got.ThreadID.String() != event.GetThreadId() ||
+		got.Title != "Hello" || !got.OccurredAt.Equal(at) {
+		t.Errorf("handed on %+v, want the event's ids, title and time", got)
+	}
+
+	unprocessable := map[string][]byte{
+		"a body that is not a thread event": {0xff},
+		"a malformed event id":              marshal(t, &eventsv1.ThreadDeletedEvent{EventId: "x", ThreadId: uuid.NewString()}),
+		"a malformed thread id":             marshal(t, &eventsv1.ThreadDeletedEvent{EventId: uuid.NewString(), ThreadId: "x"}),
+	}
+	for name, body := range unprocessable {
+		if err := handle(context.Background(), body); !errors.Is(err, ErrUnprocessable) {
+			t.Errorf("%s: err = %v, want ErrUnprocessable", name, err)
+		}
+	}
+
+	boom := errors.New("database is down")
+	fail := DetachDeletedThreads(func(context.Context, DeletedThread) error { return boom })
+	if err := fail(context.Background(), marshal(t, event)); !errors.Is(err, boom) || errors.Is(err, ErrUnprocessable) {
+		t.Errorf("a failure to detach: err = %v, want it, retryable", err)
+	}
 }
 
 func TestStoreNotificationsDecodesAndClassifiesFailures(t *testing.T) {
@@ -683,6 +724,54 @@ func TestNotificationsWorkerTakesEveryKindAndNothingElse(t *testing.T) {
 	select {
 	case got := <-stored:
 		t.Errorf("stored something else as well: %v", got)
+	case <-time.After(300 * time.Millisecond):
+	}
+}
+
+func TestDeletedThreadsWorkerTakesThreadDeletionsAlone(t *testing.T) {
+	url := brokerURL(t)
+	queue := testQueue(t, url)
+
+	detached := make(chan DeletedThread, 4)
+	awaitSubscription(t, workingOn(t, url, DeletedThreads(queue), DetachDeletedThreads(
+		func(_ context.Context, d DeletedThread) error {
+			detached <- d
+			return nil
+		})))
+
+	conn, err := amqp.Dial(url)
+	if err != nil {
+		t.Fatalf("connecting: %v", err)
+	}
+	t.Cleanup(func() { _ = conn.Close() })
+	ch, err := conn.Channel()
+	if err != nil {
+		t.Fatalf("opening a channel: %v", err)
+	}
+	publish := func(key string, body []byte) {
+		t.Helper()
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		if err := ch.PublishWithContext(ctx, NotificationsExchange, key, false, false, amqp.Publishing{Body: body}); err != nil {
+			t.Fatalf("publishing %s: %v", key, err)
+		}
+	}
+
+	publish("notification.forum.reply", []byte("not about a thread going"))
+	gone := &eventsv1.ThreadDeletedEvent{EventId: uuid.NewString(), ThreadId: uuid.NewString(), Title: "Hello"}
+	publish("thread.deleted", marshal(t, gone))
+
+	select {
+	case got := <-detached:
+		if got.ThreadID.String() != gone.GetThreadId() {
+			t.Errorf("detached %s, want %s", got.ThreadID, gone.GetThreadId())
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("the thread deletion never arrived")
+	}
+	select {
+	case got := <-detached:
+		t.Errorf("took something else as well: %+v", got)
 	case <-time.After(300 * time.Millisecond):
 	}
 }

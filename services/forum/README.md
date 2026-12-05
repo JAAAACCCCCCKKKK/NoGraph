@@ -255,6 +255,16 @@ declared the queue that takes it, the broker returns it and it stays in the
 outbox, rather than being confirmed and dropped. A row that lingers in
 `outbox_events` means exactly that, or that the broker is unreachable.
 
+Deleting a thread is announced the same way: recorded in the deletion's
+transaction - by the one request that actually deleted it, however many
+arrive - and published to `nograph.forum` as `thread.deleted` (the contract
+is `ThreadDeletedEvent` in `proto/nograph/events/v1/thread.proto`). Chat
+detaches the room attached to the thread and tells its members; the room
+itself stays. Deploy chat before this service: the relay sends in order, so a
+`thread.deleted` that the broker returns because chat has not declared its
+queue yet holds back the notifications recorded after it. Without a broker
+nothing is announced, and the room keeps pointing at the thread.
+
 ## Running
 
 The whole platform, from the workspace root:

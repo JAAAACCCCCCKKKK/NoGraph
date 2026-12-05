@@ -339,6 +339,13 @@ class RoomView:
             click.secho(f"  → {who(self.names, data['actor_id'])} joined", dim=True)
         elif kind == "member.left":
             click.secho(f"  ← {who(self.names, data['actor_id'])} left", dim=True)
+        elif kind == "room.thread_deleted":
+            title = clean(data.get("title")) or data.get("thread_id")
+            click.secho(
+                f"  ⚠ the forum thread {title!r} this room was attached to was deleted;"
+                " the room stays",
+                dim=True,
+            )
         elif kind == "notification":
             n = data.get("notification") or {}
             click.secho(

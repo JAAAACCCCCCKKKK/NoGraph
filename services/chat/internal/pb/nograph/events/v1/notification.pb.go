@@ -29,7 +29,8 @@ const (
 // routing key "notification." followed by the notification's kind - for a
 // reply, "notification.forum.reply". Chat binds "notification.#", so a new
 // kind of notification reaches the inbox without a change to chat. Anything
-// else the forum may one day announce on that exchange stays out of it.
+// else the forum announces on that exchange - "thread.deleted", see
+// ThreadDeletedEvent - stays out of it.
 //
 // The event is generic on purpose: the sender composes the text, and chat
 // stores and shows it without needing to understand what happened. Chat
