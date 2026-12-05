@@ -875,6 +875,17 @@ func (h *Handler) handleVerify(w http.ResponseWriter, r *http.Request) {
 	httpx.WriteJSON(w, http.StatusOK, body)
 }
 
+// TokenExists reports whether a token with this ID was issued and has not
+// been deleted; a suspended or revoked one still exists. It backs the gRPC
+// AuthService.TokenExists, which other services ask before recording an actor
+// someone else named. Straight from the database: the caches are keyed on
+// hashes, and an ID is never reused, so there is nothing to keep fresh.
+func (h *Handler) TokenExists(ctx context.Context, id uuid.UUID) (bool, error) {
+	var count int64
+	err := h.DB.WithContext(ctx).Model(&models.APIToken{}).Where("id = ?", id).Count(&count).Error
+	return count > 0, err
+}
+
 // VerifyHash resolves a token hash to the actor it names. It is the whole of
 // verification, shared by POST /auth/verify and the gRPC AuthService so the
 // two cannot drift: one miss cache, one answer cache, one record of last use.

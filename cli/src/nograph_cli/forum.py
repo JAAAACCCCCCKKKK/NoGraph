@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from datetime import datetime
 from typing import Any
 
 import click
@@ -87,7 +88,10 @@ def threads(app: App, board: str, limit: int | None, cursor: str | None) -> None
             ["ID", "TITLE", "AUTHOR", "POSTS", "LAST POST", ""],
         )
         if d.get("next_cursor"):
-            click.echo(f"\nmore: nograph forum threads {board} --cursor {d['next_cursor']}")
+            click.echo(
+                f"\nmore: nograph forum threads {board} --cursor {d['next_cursor']}"
+                + (f" --limit {limit}" if limit else "")
+            )
 
     emit(data, human)
 
@@ -128,7 +132,10 @@ def read(app: App, thread_id: str, limit: int | None, after: int | None) -> None
         for p in posts.get("posts", []):
             print_post(p)
         if posts.get("next_after"):
-            click.echo(f"more: nograph forum read {thread_id} --after {posts['next_after']}")
+            click.echo(
+                f"more: nograph forum read {thread_id} --after {posts['next_after']}"
+                + (f" --limit {limit}" if limit else "")
+            )
 
     emit({"thread": thread, **posts}, human)
 
@@ -216,7 +223,13 @@ def delete_post(app: App, post_id: int, yes: bool) -> None:
 def describe_event(frame: dict[str, Any]) -> str | None:
     """One line for a forum socket event, or None for frames that are not events."""
     kind, data = frame.get("type"), frame.get("data") or {}
-    stamp = clock(data.get("last_post_at") or data.get("created_at") or data.get("edited_at"))
+    if kind == "post.updated":
+        stamp = clock(data.get("edited_at"))
+    elif kind in ("thread.deleted", "post.deleted"):
+        # The event carries no time; it is live, so it happened just now.
+        stamp = datetime.now().strftime("%H:%M")
+    else:
+        stamp = clock(data.get("last_post_at") or data.get("created_at"))
     title = clean(data.get("title"))
     if kind == "thread.created":
         return f"[{stamp}] new thread {title!r} by {author(data.get('author'))} ({data.get('id')})"
@@ -224,15 +237,15 @@ def describe_event(frame: dict[str, Any]) -> str | None:
         flags = thread_flags(data)
         return f"[{stamp}] thread {title!r}: {data.get('post_count')} posts {flags}".rstrip()
     if kind == "thread.deleted":
-        return f"thread {data.get('id')} deleted"
+        return f"[{stamp}] thread {data.get('id')} deleted"
     if kind == "post.created":
         return (
             f"[{stamp}] #{data.get('id')} {author(data.get('author'))}: {clean(data.get('body'))}"
         )
     if kind == "post.updated":
-        return f"#{data.get('id')} edited: {clean(data.get('body'))}"
+        return f"[{stamp}] #{data.get('id')} edited: {clean(data.get('body'))}"
     if kind == "post.deleted":
-        return f"#{data.get('id')} deleted"
+        return f"[{stamp}] #{data.get('id')} deleted"
     if kind == "error":
         return f"error: {clean(data.get('message'))}"
     return None
@@ -279,5 +292,10 @@ def watch(app: App, what: str, target: str) -> None:
         line = describe_event(frame)
         if line:
             click.echo(line)
+        # A deleted thread has nothing more to say; a board goes on. The
+        # subscription is to this one thread, so the event can only be its own.
+        if what == "thread" and frame.get("type") == "thread.deleted":
+            note("· the thread was deleted; stopped watching")
+            raise ws.Finished
 
     ws.run(app.cfg.url("forum"), token, on_open=on_open, on_frame=on_frame)

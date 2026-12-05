@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import _thread
+import shlex
 import threading
 from typing import Any
 
@@ -118,11 +119,23 @@ def join(app: App, room: str) -> None:
 
 @chat.command("leave")
 @click.argument("room")
+@click.option("--yes", is_flag=True, help="Do not ask for confirmation.")
 @pass_app
-def leave(app: App, room: str) -> None:
-    """Leave a room. Direct rooms cannot be left."""
+def leave(app: App, room: str, yes: bool) -> None:
+    """Leave a room. Direct rooms cannot be left.
+
+    A room you own is left with no owner, for good, so you are asked first.
+    """
     room_id = resolve_room(app, room)
-    app.client().post("chat", f"/rooms/{room_id}/leave")
+    client = app.client()
+    if not yes and client.get("chat", f"/rooms/{room_id}").get("role") == "owner":
+        click.confirm(
+            "You own this room. Leaving leaves it with no owner, for good: nobody can add "
+            "members again, and only a chat moderator can remove them. Leave anyway?",
+            abort=True,
+            err=True,
+        )
+    client.post("chat", f"/rooms/{room_id}/leave")
     done({"left": room_id}, f"Left {room_id}.")
 
 
@@ -171,7 +184,7 @@ def members(app: App, room: str) -> None:
 @click.argument("actor_id")
 @pass_app
 def add(app: App, room: str, actor_id: str) -> None:
-    """Add someone to your private room (owner only)."""
+    """Add someone to a room you own, private or public."""
     room_id = resolve_room(app, room)
     app.client().post("chat", f"/rooms/{room_id}/members", json={"actor_id": actor_id})
     done({"room_id": room_id, "added": actor_id}, f"Added {actor_id}.")
@@ -233,7 +246,10 @@ def history(app: App, room: str, limit: int, before: int | None) -> None:
         for m in reversed(d.get("messages", [])):
             click.echo(message_line(m, names))
         if d.get("next_before"):
-            click.echo(f"\nolder: nograph chat history {room} --before {d['next_before']}")
+            click.echo(
+                f"\nolder: nograph chat history {shlex.quote(room)} --before {d['next_before']}"
+                + (f" --limit {limit}" if limit else "")
+            )
 
     emit(data, human)
 
@@ -265,9 +281,12 @@ def edit(app: App, message_id: int, body: str | None) -> None:
 
 @chat.command("delete")
 @click.argument("message_id", type=int)
+@click.option("--yes", is_flag=True, help="Do not ask for confirmation.")
 @pass_app
-def delete(app: App, message_id: int) -> None:
+def delete(app: App, message_id: int, yes: bool) -> None:
     """Delete a message (author, or chat.moderate). It stays as a placeholder."""
+    if not yes:
+        click.confirm(f"Delete message #{message_id}?", abort=True, err=True)
     app.client().delete("chat", f"/messages/{message_id}")
     done({"deleted": message_id}, f"Deleted #{message_id}.")
 

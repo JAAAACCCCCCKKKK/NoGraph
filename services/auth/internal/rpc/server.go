@@ -13,6 +13,7 @@ import (
 
 	"github.com/JAAAACCCCCCKKKK/nograph-auth/internal/api/auth"
 	authv1 "github.com/JAAAACCCCCCKKKK/nograph-auth/internal/pb/nograph/auth/v1"
+	"github.com/google/uuid"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/health"
@@ -20,15 +21,17 @@ import (
 	"google.golang.org/grpc/status"
 )
 
-// maxRecvBytes caps an inbound message. The only request this service accepts
-// is a 64-character hash, so gRPC's 4 MiB default would be four megabytes of
-// allowance for nothing.
+// maxRecvBytes caps an inbound message. The requests this service accepts
+// carry one 64-character hash or one UUID, so gRPC's 4 MiB default would be
+// four megabytes of allowance for nothing.
 const maxRecvBytes = 4 << 10
 
-// Verifier resolves a token hash. *auth.Handler is the implementation; the
-// interface is what lets this package be tested without a database.
+// Verifier resolves a token hash and says whether a token ID exists.
+// *auth.Handler is the implementation; the interface is what lets this package
+// be tested without a database.
 type Verifier interface {
 	VerifyHash(ctx context.Context, hash string) (auth.VerifyResult, error)
+	TokenExists(ctx context.Context, id uuid.UUID) (bool, error)
 }
 
 // NewServer builds the gRPC server with AuthService and the standard health
@@ -82,6 +85,23 @@ func (s *authServer) VerifyToken(ctx context.Context, req *authv1.VerifyTokenReq
 		Usable:      result.Usable,
 		Permissions: result.Permissions,
 	}, nil
+}
+
+// TokenExists answers whether a token ID names a token, for a service about
+// to record an actor someone else named. Unauthenticated like VerifyToken: an
+// ID is no secret - it is the actor ID every other service shows - and saying
+// whether it exists tells the caller nothing it could act with.
+func (s *authServer) TokenExists(ctx context.Context, req *authv1.TokenExistsRequest) (*authv1.TokenExistsResponse, error) {
+	id, err := uuid.Parse(req.GetId())
+	if err != nil {
+		return nil, status.Error(codes.InvalidArgument, "id must be a UUID")
+	}
+	exists, err := s.verifier.TokenExists(ctx, id)
+	if err != nil {
+		log.Printf("rpc: looking up token %s: %v", id, err)
+		return nil, status.Error(codes.Internal, "could not look up token")
+	}
+	return &authv1.TokenExistsResponse{Exists: exists}, nil
 }
 
 // recoverUnary turns a panic in a handler into INTERNAL for that one call

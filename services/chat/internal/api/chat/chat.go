@@ -357,6 +357,27 @@ func refuseForgotten(w http.ResponseWriter, r *http.Request, err error) bool {
 	return true
 }
 
+// actorExists asks auth whether target names a token, and answers the request
+// itself when it does not or when auth cannot say. A member being added and a
+// direct room's peer are IDs somebody typed: stored unchecked, a mistake
+// would be a member nobody is, who can never act or be told apart from a real
+// one. A token deleted after this check is still caught, by the trigger
+// refuseForgotten reports.
+func (h *Handler) actorExists(w http.ResponseWriter, r *http.Request, target uuid.UUID) bool {
+	exists, err := h.Verifier.TokenExists(r.Context(), target)
+	switch {
+	case err != nil:
+		if r.Context().Err() == nil {
+			authn.WriteError(w, err)
+		}
+		return false
+	case !exists:
+		httpx.WriteError(w, http.StatusBadRequest, "that actor does not exist")
+		return false
+	}
+	return true
+}
+
 // roomTopic carries everything that happens in a room; actorTopic carries
 // what is addressed to one person, whichever rooms they are in.
 func roomTopic(id uuid.UUID) string  { return "room:" + id.String() }

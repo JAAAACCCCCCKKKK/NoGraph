@@ -308,7 +308,8 @@ cache them yourself — is in
 
 The same question can be asked over gRPC, which is what the forum and chat
 services do: `nograph.auth.v1.AuthService/VerifyToken` on `GRPC_PORT`, backed
-by the same lookup and the same cache. See
+by the same lookup and the same cache. Beside it, `TokenExists` tells chat
+whether an actor ID it is about to store names any token. See
 [Verifying over gRPC](docs/API.md#verifying-over-grpc).
 
 ---
@@ -358,7 +359,7 @@ present. A missing required variable fails startup by name.
 | `GOOGLE_CLIENT_ID` | no | — | From your Google OAuth client. Both this and `GOOGLE_CLIENT_SECRET` must be set for `/auth/google/*` to be mounted at all. |
 | `GOOGLE_CLIENT_SECRET` | no | — | |
 | `PORT` | no | `8080` | |
-| `GRPC_PORT` | no | `9090` | Internal gRPC surface (`AuthService.VerifyToken`). Unauthenticated and not rate limited — do not publish it beyond the service network. |
+| `GRPC_PORT` | no | `9090` | Internal gRPC surface (`AuthService.VerifyToken`, `AuthService.TokenExists`). Unauthenticated and not rate limited — do not publish it beyond the service network. |
 | `PUBLIC_BASE_URL` | no | `http://127.0.0.1:8080` | Every provider's callback URL is derived from this and must match that provider's OAuth app exactly. Use `127.0.0.1`, not `localhost` — cookies are host-scoped, and mixing the two drops the login state mid-flow. |
 | `FIRST_SUPERUSER_GITHUB_EMAIL` | no | — | Grants the whole permission catalogue to the next **new** GitHub-created account with this verified address. Fires once, at account creation. |
 | `FIRST_SUPERUSER_GOOGLE_EMAIL` | no | — | Google's counterpart, for accounts created through the Google flow. Independent of the GitHub variable. |

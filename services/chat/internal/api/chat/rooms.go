@@ -207,6 +207,10 @@ func (h *Handler) openDirect(w http.ResponseWriter, r *http.Request) {
 		httpx.WriteJSON(w, http.StatusOK, toRoomDTO(room, caller.ID, models.RoleMember))
 		return
 	}
+	// Only for a new room: an existing one was checked when it was made.
+	if !h.actorExists(w, r, peer) {
+		return
+	}
 
 	room = models.Room{Kind: models.KindDirect, DMKey: &key, CreatedBy: caller.ID}
 	err = h.DB.WithContext(r.Context()).Transaction(func(tx *gorm.DB) error {

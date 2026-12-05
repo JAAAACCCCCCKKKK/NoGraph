@@ -290,3 +290,43 @@ func TestNoLoginOrLogoutRoutes(t *testing.T) {
 		t.Fatalf("token should still be live, got %d", rec.Code)
 	}
 }
+
+// TokenExists is what lets chat refuse a room member nobody is: a token exists
+// from issue until deletion, revoked or not, and an ID never issued does not.
+func TestTokenExistsFromIssueUntilDeletion(t *testing.T) {
+	s, db := dbServer(t)
+	user := seedUser(t, db, 5)
+	plaintext := seedToken(t, s, user)
+
+	var tok models.APIToken
+	if err := db.Where("token_hash = ?", srvauth.HashToken(plaintext)).First(&tok).Error; err != nil {
+		t.Fatalf("loading seeded token: %v", err)
+	}
+	exists := func(id uuid.UUID) bool {
+		t.Helper()
+		ok, err := s.TokenExists(t.Context(), id)
+		if err != nil {
+			t.Fatalf("TokenExists: %v", err)
+		}
+		return ok
+	}
+
+	if !exists(tok.ID) {
+		t.Error("an issued token does not exist")
+	}
+	if err := db.Model(&tok).UpdateColumn("revoked_at", gorm.Expr("now()")).Error; err != nil {
+		t.Fatalf("revoking: %v", err)
+	}
+	if !exists(tok.ID) {
+		t.Error("a revoked token stopped existing; it still holds its slot")
+	}
+	if err := db.Delete(&tok).Error; err != nil {
+		t.Fatalf("deleting: %v", err)
+	}
+	if exists(tok.ID) {
+		t.Error("a deleted token still exists")
+	}
+	if exists(uuid.New()) {
+		t.Error("an ID never issued exists")
+	}
+}

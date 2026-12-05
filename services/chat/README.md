@@ -64,7 +64,7 @@ Errors are always `{"error": "…"}`.
 | `GET` | `/rooms` | Rooms you are in → `{"rooms": [Room]}` |
 | `POST` | `/rooms` | Body `{name, kind?, thread_id?}` → `201 Room`. You become its owner. |
 | `GET` | `/rooms/public` | Public rooms, newest first. `?thread_id=` finds the room for a forum thread. |
-| `POST` | `/dms` | Body `{actor_id}` → the direct room with that actor: `201` if new, `200` if it existed. `400` if that actor's token was deleted and no room existed. |
+| `POST` | `/dms` | Body `{actor_id}` → the direct room with that actor: `201` if new, `200` if it existed. If none existed, `400` if no token has that ID (never issued, or deleted), and `503` if auth cannot say. |
 | `GET` | `/rooms/{id}` | `Room` |
 | `POST` | `/rooms/{id}/join` | Public rooms only → `Room` |
 | `POST` | `/rooms/{id}/leave` | `204` |
@@ -89,7 +89,7 @@ have only one room.
 | | | |
 | --- | --- | --- |
 | `GET` | `/rooms/{id}/members` | `{"members": [Member]}` |
-| `POST` | `/rooms/{id}/members` | Owner only. Body `{actor_id}` → `204`; `400` if that actor's token was deleted |
+| `POST` | `/rooms/{id}/members` | Owner only. Body `{actor_id}` → `204`; `400` if no token has that ID (never issued, or deleted); `503` if auth cannot say |
 | `DELETE` | `/rooms/{id}/members/{actorID}` | Yourself, or anyone if you are the owner or hold `chat.moderate` → `204` |
 
 ```json
@@ -338,6 +338,7 @@ This service is also a client:
 | Calls | When | If it fails |
 | --- | --- | --- |
 | `AuthService.VerifyToken` | Every request; every socket, on an interval | The request is refused with 503 |
+| `AuthService.TokenExists` | Adding a member; opening a new direct room | Nothing is stored: 503 |
 | `ForumService.GetThread` | Creating a room with a `thread_id` | The room is not created: 404 or 503 |
 | `ForumService.GetProfiles` | `GET /rooms/{id}/members` | Members are listed without names |
 

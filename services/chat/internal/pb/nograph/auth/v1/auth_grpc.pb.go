@@ -20,6 +20,7 @@ const _ = grpc.SupportPackageIsVersion9
 
 const (
 	AuthService_VerifyToken_FullMethodName = "/nograph.auth.v1.AuthService/VerifyToken"
+	AuthService_TokenExists_FullMethodName = "/nograph.auth.v1.AuthService/TokenExists"
 )
 
 // AuthServiceClient is the client API for AuthService service.
@@ -37,6 +38,14 @@ type AuthServiceClient interface {
 	//	NOT_FOUND         no token has this hash
 	//	INVALID_ARGUMENT  the hash is not a hex-encoded SHA-256 digest
 	VerifyToken(ctx context.Context, in *VerifyTokenRequest, opts ...grpc.CallOption) (*VerifyTokenResponse, error)
+	// TokenExists says whether a token with this ID was issued and has not been
+	// deleted. Suspended and revoked tokens exist. A service asks before it
+	// records an actor someone else named - a room member, a direct room's
+	// peer - so that a mistyped or invented ID is refused instead of stored.
+	//
+	//	OK                answered; see `exists`
+	//	INVALID_ARGUMENT  the ID is not a UUID
+	TokenExists(ctx context.Context, in *TokenExistsRequest, opts ...grpc.CallOption) (*TokenExistsResponse, error)
 }
 
 type authServiceClient struct {
@@ -51,6 +60,16 @@ func (c *authServiceClient) VerifyToken(ctx context.Context, in *VerifyTokenRequ
 	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
 	out := new(VerifyTokenResponse)
 	err := c.cc.Invoke(ctx, AuthService_VerifyToken_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *authServiceClient) TokenExists(ctx context.Context, in *TokenExistsRequest, opts ...grpc.CallOption) (*TokenExistsResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(TokenExistsResponse)
+	err := c.cc.Invoke(ctx, AuthService_TokenExists_FullMethodName, in, out, cOpts...)
 	if err != nil {
 		return nil, err
 	}
@@ -72,6 +91,14 @@ type AuthServiceServer interface {
 	//	NOT_FOUND         no token has this hash
 	//	INVALID_ARGUMENT  the hash is not a hex-encoded SHA-256 digest
 	VerifyToken(context.Context, *VerifyTokenRequest) (*VerifyTokenResponse, error)
+	// TokenExists says whether a token with this ID was issued and has not been
+	// deleted. Suspended and revoked tokens exist. A service asks before it
+	// records an actor someone else named - a room member, a direct room's
+	// peer - so that a mistyped or invented ID is refused instead of stored.
+	//
+	//	OK                answered; see `exists`
+	//	INVALID_ARGUMENT  the ID is not a UUID
+	TokenExists(context.Context, *TokenExistsRequest) (*TokenExistsResponse, error)
 	mustEmbedUnimplementedAuthServiceServer()
 }
 
@@ -84,6 +111,9 @@ type UnimplementedAuthServiceServer struct{}
 
 func (UnimplementedAuthServiceServer) VerifyToken(context.Context, *VerifyTokenRequest) (*VerifyTokenResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "method VerifyToken not implemented")
+}
+func (UnimplementedAuthServiceServer) TokenExists(context.Context, *TokenExistsRequest) (*TokenExistsResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method TokenExists not implemented")
 }
 func (UnimplementedAuthServiceServer) mustEmbedUnimplementedAuthServiceServer() {}
 func (UnimplementedAuthServiceServer) testEmbeddedByValue()                     {}
@@ -124,6 +154,24 @@ func _AuthService_VerifyToken_Handler(srv interface{}, ctx context.Context, dec 
 	return interceptor(ctx, in, info, handler)
 }
 
+func _AuthService_TokenExists_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(TokenExistsRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(AuthServiceServer).TokenExists(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: AuthService_TokenExists_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(AuthServiceServer).TokenExists(ctx, req.(*TokenExistsRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
 // AuthService_ServiceDesc is the grpc.ServiceDesc for AuthService service.
 // It's only intended for direct use with grpc.RegisterService,
 // and not to be introspected or modified (even as a copy)
@@ -134,6 +182,10 @@ var AuthService_ServiceDesc = grpc.ServiceDesc{
 		{
 			MethodName: "VerifyToken",
 			Handler:    _AuthService_VerifyToken_Handler,
+		},
+		{
+			MethodName: "TokenExists",
+			Handler:    _AuthService_TokenExists_Handler,
 		},
 	},
 	Streams:  []grpc.StreamDesc{},

@@ -509,3 +509,57 @@ func TestFrameOrderingGuarantees(t *testing.T) {
 		cancel()
 	}
 }
+
+// An actor ID is something a person typed. One that names no token is
+// refused, not stored as a member nobody is - in a private room or a public
+// one, or as a direct room's peer.
+func TestAnActorNobodyIsCannotBeAddedOrMessaged(t *testing.T) {
+	e := newEnv(t)
+	e.auth.Issue("ngp_bob")
+	nobody := uuid.New()
+
+	for _, kind := range []string{"private", "public"} {
+		room := e.room("ngp_bob", kind)
+		if got := e.do("POST", "/rooms/"+room+"/members", "ngp_bob", obj{"actor_id": nobody}, nil); got != http.StatusBadRequest {
+			t.Errorf("adding an unknown actor to a %s room = %d, want 400", kind, got)
+		}
+	}
+	if got := e.do("POST", "/dms", "ngp_bob", obj{"actor_id": nobody}, nil); got != http.StatusBadRequest {
+		t.Errorf("opening a direct room with an unknown actor = %d, want 400", got)
+	}
+	assertNothingStoredFor(t, e, nobody)
+}
+
+// Auth not answering is an outage, never "nobody": 503, and nothing stored.
+func TestNamingAnActorWhileAuthCannotSayIsUnavailable(t *testing.T) {
+	e := newEnv(t)
+	e.auth.Issue("ngp_bob")
+	carol := e.auth.Issue("ngp_carol")
+	private := e.room("ngp_bob", "private")
+
+	e.auth.SetLookupsDown(true)
+	if got := e.do("POST", "/rooms/"+private+"/members", "ngp_bob", obj{"actor_id": carol.ID}, nil); got != http.StatusServiceUnavailable {
+		t.Errorf("adding a member while auth cannot say = %d, want 503", got)
+	}
+	if got := e.do("POST", "/dms", "ngp_bob", obj{"actor_id": carol.ID}, nil); got != http.StatusServiceUnavailable {
+		t.Errorf("opening a direct room while auth cannot say = %d, want 503", got)
+	}
+	assertNothingStoredFor(t, e, carol.ID)
+
+	e.auth.SetLookupsDown(false)
+	e.must(http.StatusNoContent, "POST", "/rooms/"+private+"/members", "ngp_bob", obj{"actor_id": carol.ID}, nil)
+}
+
+func assertNothingStoredFor(t *testing.T, e *env, actor uuid.UUID) {
+	t.Helper()
+	var memberships, rooms int64
+	if err := e.db.Table("room_members").Where("actor_id = ?", actor).Count(&memberships).Error; err != nil {
+		t.Fatalf("counting memberships: %v", err)
+	}
+	if err := e.db.Table("rooms").Where("dm_key LIKE ?", "%"+actor.String()+"%").Count(&rooms).Error; err != nil {
+		t.Fatalf("counting rooms: %v", err)
+	}
+	if memberships != 0 || rooms != 0 {
+		t.Errorf("%d membership(s) and %d direct room(s) for %s, want none", memberships, rooms, actor)
+	}
+}

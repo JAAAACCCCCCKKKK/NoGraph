@@ -35,6 +35,11 @@ func (s *stubAuth) VerifyToken(_ context.Context, req *authv1.VerifyTokenRequest
 	return a.resp, a.err
 }
 
+// TokenExists completes the interface; the forum never asks it.
+func (s *stubAuth) TokenExists(context.Context, *authv1.TokenExistsRequest, ...grpc.CallOption) (*authv1.TokenExistsResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "the forum does not ask this")
+}
+
 func live(id uuid.UUID, perms ...string) answer {
 	return answer{resp: &authv1.VerifyTokenResponse{Id: id.String(), Usable: true, Permissions: perms}}
 }

@@ -19,6 +19,9 @@ type Fake struct {
 	suspended map[string]bool
 	down      bool
 	verifies  int
+	// lookupsDown fails TokenExists alone: auth answering one call and not
+	// the next, so a test can reach what happens after a caller is verified.
+	lookupsDown bool
 }
 
 // New returns a Fake that knows no tokens.
@@ -58,6 +61,14 @@ func (f *Fake) SetDown(down bool) {
 	f.down = down
 }
 
+// SetLookupsDown makes TokenExists fail as though auth were unreachable,
+// while tokens still verify.
+func (f *Fake) SetLookupsDown(down bool) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.lookupsDown = down
+}
+
 // Verifies reports how many times a token has been verified, answered or
 // not. A test uses it to know that a check it caused has happened.
 func (f *Fake) Verifies() int {
@@ -88,4 +99,21 @@ func (f *Fake) VerifyHash(_ context.Context, hash string) (authn.Identity, error
 		return identity, authn.ErrTokenSuspended
 	}
 	return identity, nil
+}
+
+// TokenExists implements authn.Verifier: a token exists from Issue until
+// Delete, suspended or not.
+func (f *Fake) TokenExists(_ context.Context, id uuid.UUID) (bool, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+
+	if f.down || f.lookupsDown {
+		return false, authn.ErrAuthService
+	}
+	for _, identity := range f.byHash {
+		if identity.ID == id {
+			return true, nil
+		}
+	}
+	return false, nil
 }

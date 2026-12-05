@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
+import re
 import threading
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
@@ -271,3 +273,51 @@ def test_attach_sends_typed_lines_and_quits(run, fake, monkeypatch):
     assert result.exit_code == 0, result.output
     bodies = [c.body["body"] for c in fake.called("chat", "POST", f"/rooms/{ROOM}/messages")]
     assert bodies == ["hello", "world"]
+
+
+THREAD_ID = "0b9c0000-0000-4000-8000-000000000001"
+STAMP = r"\[\d\d:\d\d\] "
+
+
+def test_watching_a_thread_stops_when_it_is_deleted(run, fake, monkeypatch):
+    fake.on("forum", "GET", f"/threads/{THREAD_ID}", (200, {"id": THREAD_ID}))
+    connections: list[int] = []
+
+    def script(conn: ServerConnection, n: int) -> None:
+        connections.append(n)
+        conn.recv(timeout=5)  # the subscription
+        conn.send(
+            frame("post.updated", {"id": 42, "body": "fixed", "edited_at": "2026-12-04T10:05:00Z"})
+        )
+        conn.send(frame("post.deleted", {"id": 43}))
+        conn.send(frame("thread.deleted", {"id": THREAD_ID}))
+        with contextlib.suppress(Exception):
+            conn.recv(timeout=5)  # until the client hangs up
+
+    with socket_server(script) as url:
+        monkeypatch.setenv("NOGRAPH_FORUM_URL", url)
+        result = run("forum", "watch", "thread", THREAD_ID)
+
+    assert result.exit_code == 0, result.output
+    assert connections == [1]  # it did not reconnect to a thread that is gone
+    # Every event line carries its time, edits and deletions included.
+    assert re.search(STAMP + "#42 edited: fixed", result.output)
+    assert re.search(STAMP + "#43 deleted", result.output)
+    assert re.search(STAMP + f"thread {THREAD_ID} deleted", result.output)
+    assert "stopped watching" in result.output
+
+
+def test_a_board_goes_on_when_one_of_its_threads_is_deleted(run, fake, monkeypatch):
+    fake.on("forum", "GET", "/boards/general", (200, {"slug": "general"}))
+
+    def script(conn: ServerConnection, n: int) -> None:
+        conn.recv(timeout=5)
+        conn.send(frame("thread.deleted", {"id": THREAD_ID}))
+        conn.close(4401, "done")  # what ends this test, not the deletion
+
+    with socket_server(script) as url:
+        monkeypatch.setenv("NOGRAPH_FORUM_URL", url)
+        result = run("forum", "watch", "board", "general")
+
+    assert result.exit_code == 3
+    assert "stopped watching" not in result.output

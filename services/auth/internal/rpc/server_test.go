@@ -23,6 +23,15 @@ type stubVerifier struct {
 	err    error
 	panics bool
 	asked  string
+
+	exists    bool
+	existsErr error
+	askedID   uuid.UUID
+}
+
+func (s *stubVerifier) TokenExists(_ context.Context, id uuid.UUID) (bool, error) {
+	s.askedID = id
+	return s.exists, s.existsErr
 }
 
 func (s *stubVerifier) VerifyHash(_ context.Context, hash string) (auth.VerifyResult, error) {
@@ -127,5 +136,45 @@ func TestHealthReportsServing(t *testing.T) {
 	}
 	if resp.GetStatus() != healthpb.HealthCheckResponse_SERVING {
 		t.Errorf("status = %s, want SERVING", resp.GetStatus())
+	}
+}
+
+func TestTokenExistsAnswersForTheID(t *testing.T) {
+	for _, exists := range []bool{true, false} {
+		id := uuid.New()
+		stub := &stubVerifier{exists: exists}
+		client := authv1.NewAuthServiceClient(dial(t, stub))
+
+		resp, err := client.TokenExists(context.Background(), &authv1.TokenExistsRequest{Id: id.String()})
+		if err != nil {
+			t.Fatalf("TokenExists: %v", err)
+		}
+		if resp.GetExists() != exists {
+			t.Errorf("exists = %v, want %v", resp.GetExists(), exists)
+		}
+		if stub.askedID != id {
+			t.Errorf("verifier was asked about %s, want %s", stub.askedID, id)
+		}
+	}
+}
+
+func TestTokenExistsRefusesWhatIsNotAnID(t *testing.T) {
+	client := authv1.NewAuthServiceClient(dial(t, &stubVerifier{}))
+	_, err := client.TokenExists(context.Background(), &authv1.TokenExistsRequest{Id: "not-a-uuid"})
+	if status.Code(err) != codes.InvalidArgument {
+		t.Errorf("code = %s, want InvalidArgument", status.Code(err))
+	}
+}
+
+// The cause names hosts and queries: it is logged, and the caller learns only
+// that there was no answer.
+func TestTokenExistsHidesALookupFailure(t *testing.T) {
+	client := authv1.NewAuthServiceClient(dial(t, &stubVerifier{existsErr: errors.New("dial tcp 10.0.0.5:5432: refused")}))
+	_, err := client.TokenExists(context.Background(), &authv1.TokenExistsRequest{Id: uuid.NewString()})
+	if status.Code(err) != codes.Internal {
+		t.Fatalf("code = %s, want Internal", status.Code(err))
+	}
+	if msg := status.Convert(err).Message(); msg != "could not look up token" {
+		t.Errorf("message = %q leaks or differs", msg)
 	}
 }

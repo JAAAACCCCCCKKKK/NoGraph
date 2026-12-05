@@ -44,7 +44,15 @@ class CLIError(Exception):
 class APIError(CLIError):
     """A service answered with an error."""
 
-    def __init__(self, service: str, status: int, message: str, retry_after: str | None = None):
+    def __init__(
+        self,
+        service: str,
+        status: int,
+        message: str,
+        retry_after: str | None = None,
+        *,
+        authenticated: bool = True,
+    ):
         self.service = service
         self.status = status
         self.retry_after = retry_after
@@ -52,7 +60,9 @@ class APIError(CLIError):
             status, EXIT_FAILED
         )
         text = f"{service}: {message}"
-        if status == 401:
+        # Only when a token was sent is it the token that was refused. Without
+        # one - a recovery code, say - logging in is no answer.
+        if status == 401 and authenticated:
             text += " (run `nograph login`)"
         elif status == 429 and retry_after:
             text += f" (retry in {retry_after}s)"
@@ -111,7 +121,11 @@ class Client:
 
         if resp.status_code >= 400:
             raise APIError(
-                service, resp.status_code, _message(resp), resp.headers.get("Retry-After")
+                service,
+                resp.status_code,
+                _message(resp),
+                resp.headers.get("Retry-After"),
+                authenticated=auth,
             )
         if not resp.content:
             return None

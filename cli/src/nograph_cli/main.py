@@ -5,7 +5,6 @@ from __future__ import annotations
 import json
 import socket
 import sys
-import webbrowser
 from typing import Any
 from urllib.parse import urlencode
 
@@ -14,6 +13,7 @@ import click
 from . import __version__, config, credentials
 from .api import EXIT_UNAVAILABLE, APIError, Client, CLIError
 from .app import App, pass_app
+from .browser import open_url
 from .chat import chat
 from .forum import forum
 from .inbox import inbox
@@ -170,6 +170,10 @@ def parse_token(raw: str) -> tuple[str, list[str]]:
     return token, list(codes)
 
 
+def stdin_is_terminal() -> bool:
+    return sys.stdin.isatty()
+
+
 @cli.command()
 @click.option(
     "--provider",
@@ -179,10 +183,27 @@ def parse_token(raw: str) -> tuple[str, list[str]]:
     help="Who vouches for you.",
 )
 @click.option("--name", help="A label for the new token. Default: 'nograph CLI on <this host>'.")
+@click.option(
+    "--permissions",
+    metavar="LIST",
+    help="Comma-separated permissions for the new token, e.g. forum.moderate,chat.moderate. "
+    "It gets at most what your account holds.",
+)
 @click.option("--no-browser", is_flag=True, help="Print the address instead of opening it.")
-@click.option("--with-token", is_flag=True, help="Read an existing token from stdin instead.")
+@click.option(
+    "--with-token",
+    is_flag=True,
+    help="Take an existing token instead: piped in, or pasted at the prompt.",
+)
 @pass_app
-def login(app: App, provider: str, name: str | None, no_browser: bool, with_token: bool) -> None:
+def login(
+    app: App,
+    provider: str,
+    name: str | None,
+    permissions: str | None,
+    no_browser: bool,
+    with_token: bool,
+) -> None:
     """Get a token through your browser, check it, and keep it.
 
     A token can only be issued in a browser: auth sends you to GitHub (or
@@ -190,15 +211,26 @@ def login(app: App, provider: str, name: str | None, no_browser: bool, with_toke
     kept in your system's credential store.
     """
     auth = app.cfg.url("auth")
-    if with_token:
+    wanted = [p for p in (s.strip() for s in (permissions or "").split(",")) if p]
+    if with_token and wanted:
+        raise click.UsageError("--permissions applies to a new token, not to --with-token")
+    if with_token and stdin_is_terminal():
+        # Pasted at a terminal there is no end of input to wait for, and
+        # reading to one would sit there silently: the line is the token.
+        raw = click.prompt("token", hide_input=True, err=True)
+    elif with_token:
         raw = sys.stdin.read()
     else:
         label = name or f"nograph CLI on {socket.gethostname()}"
-        url = f"{auth}/auth/{provider}/issue?" + urlencode({"name": label})
-        note("Approve the request in your browser:")
+        query = {"name": label}
+        if wanted:
+            query["permissions"] = ",".join(wanted)
+        url = f"{auth}/auth/{provider}/issue?" + urlencode(query, safe=",")
+        if no_browser or not open_url(url):
+            note("Open this address in a browser and approve the request:")
+        else:
+            note("Approve the request in your browser. If none opened, open this address:")
         note(f"  {url}")
-        if not no_browser:
-            webbrowser.open(url)
         note('The page then shows JSON. Copy the value of "token" (ngp_…) and paste it here.')
         raw = click.prompt("token", hide_input=True, err=True)
     token, codes = parse_token(raw)
@@ -208,7 +240,11 @@ def login(app: App, provider: str, name: str | None, no_browser: bool, with_toke
         me = checker.get("auth", "/auth/me")
     except APIError as e:
         if e.status == 401:
-            raise CLIError("auth does not recognise that token", e.exit_code) from e
+            raise CLIError(
+                "auth does not recognise that token: check it was copied whole, "
+                "or it may have been deleted",
+                e.exit_code,
+            ) from e
         raise
     finally:
         checker.close()
@@ -222,6 +258,10 @@ def login(app: App, provider: str, name: str | None, no_browser: bool, with_toke
             "keep that file private."
         )
     done({"account": me, "stored_in": where}, message)
+    # Auth silently caps a request at what the account holds.
+    missing = [p for p in wanted if p not in me.get("token_permissions", [])]
+    if missing:
+        note(f"Not granted: {', '.join(missing)}. Your account does not hold them; see `whoami`.")
     if codes:
         note("This login created your account. The page also showed recovery codes:")
         note("store them somewhere safe now - they are shown only once, and they are the")

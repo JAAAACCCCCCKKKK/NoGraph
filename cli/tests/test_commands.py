@@ -7,6 +7,7 @@ import json
 import pytest
 
 from nograph_cli import credentials
+from nograph_cli import main as main_module
 from nograph_cli.api import CLIError
 from nograph_cli.main import parse_token
 
@@ -49,6 +50,17 @@ def test_login_checks_the_token_before_keeping_it(run, fake):
     assert "readable only by you" in result.output
 
 
+def test_login_with_token_at_a_terminal_prompts_for_one_line(run, fake, monkeypatch):
+    # Waiting for the end of input there would look like a hang.
+    monkeypatch.setattr(main_module, "stdin_is_terminal", lambda: True)
+    fake.on("auth", "GET", "/auth/me", (200, ME))
+    result = run("login", "--with-token", token=None, input=TOKEN + "\n")
+    assert result.exit_code == 0, result.output
+    assert "token:" in result.output
+    assert TOKEN not in result.output  # not echoed
+    assert credentials.get(AUTH).token == TOKEN
+
+
 def test_login_refuses_a_token_auth_does_not_know(run, fake):
     fake.on("auth", "GET", "/auth/me", (401, {"error": "a valid API token is required"}))
     result = run("login", "--with-token", token=None, input=TOKEN)
@@ -65,6 +77,47 @@ def test_login_through_the_browser_prompts_and_reminds_about_recovery_codes(run,
     assert "/auth/github/issue?name=test+box" in result.output
     assert "recovery codes" in result.output
     assert credentials.get(AUTH).token == TOKEN
+
+
+@pytest.mark.parametrize(
+    ("started", "hint"),
+    [(True, "If none opened, open this address"), (False, "Open this address in a browser")],
+)
+def test_login_opens_the_browser_and_prints_the_address_anyway(
+    run, fake, monkeypatch, started, hint
+):
+    opened: list[str] = []
+    monkeypatch.setattr(main_module, "open_url", lambda url: opened.append(url) or started)
+    fake.on("auth", "GET", "/auth/me", (200, ME))
+    result = run("login", "--name", "test box", token=None, input=TOKEN)
+    assert result.exit_code == 0, result.output
+    assert opened == [f"{AUTH}/auth/github/issue?name=test+box"]
+    assert hint in result.output
+    assert opened[0] in result.output
+
+
+def test_login_requests_permissions_and_says_which_were_not_granted(run, fake):
+    fake.on("auth", "GET", "/auth/me", (200, {**ME, "token_permissions": ["forum.moderate"]}))
+    result = run(
+        "login",
+        "--no-browser",
+        "--name",
+        "mod",
+        "--permissions",
+        "forum.moderate, chat.moderate",
+        token=None,
+        input=TOKEN,
+    )
+    assert result.exit_code == 0, result.output
+    assert "/auth/github/issue?name=mod&permissions=forum.moderate,chat.moderate" in result.output
+    assert "Not granted: chat.moderate." in result.output
+
+
+def test_login_will_not_take_permissions_for_an_existing_token(run, fake):
+    args = ("login", "--with-token", "--permissions", "forum.moderate")
+    result = run(*args, token=None, input=TOKEN)
+    assert result.exit_code == 2
+    assert not fake.called("auth", "GET", "/auth/me")
 
 
 def test_logout_forgets_and_optionally_deletes_on_the_server(run, fake):
@@ -194,6 +247,14 @@ def test_profile(run, fake):
     assert "online:       yes" in run("profile", "show", BOB).output
 
 
+def test_no_profile_of_your_own_is_said_once(run, fake):
+    fake.on("forum", "GET", "/profiles/me", (404, {"error": "PUT /profiles/me to create one"}))
+    result = run("profile", "show")
+    assert result.exit_code == 1
+    assert result.output.count("no profile yet") == 1
+    assert "PUT /profiles/me" not in result.output
+
+
 # ---- forum --------------------------------------------------------------------
 
 THREAD = {
@@ -221,7 +282,7 @@ def test_threads_are_listed_safely_with_a_next_page_hint(run, fake):
     assert "\x1b" not in result.output  # the title's escape never reaches the terminal
     assert "Hello[31m red" in result.output
     assert f"({BOB[:8]})" in result.output  # no display name: the actor ID stands in
-    assert "--cursor abc" in result.output
+    assert "--cursor abc --limit 1" in result.output  # the next page is the same size
     assert fake.calls[0].params == {"limit": "1"}
 
 
@@ -264,6 +325,14 @@ def test_reading_a_thread(run, fake):
     assert "  line one\n  line two" in result.output
     assert "[deleted]" in result.output
     assert "[pinned]" in result.output
+
+
+def test_reading_on_keeps_the_page_size(run, fake):
+    tid = THREAD["id"]
+    fake.on("forum", "GET", f"/threads/{tid}", (200, THREAD))
+    fake.on("forum", "GET", f"/threads/{tid}/posts", (200, {"posts": [], "next_after": 9}))
+    result = run("forum", "read", tid, "--limit", "3", token=None)
+    assert f"more: nograph forum read {tid} --after 9 --limit 3" in result.output
 
 
 def test_posting_reads_the_body_from_stdin(run, fake):
@@ -380,6 +449,48 @@ def test_history_reads_oldest_first_with_names(run, fake, rooms):
     assert result.output.index("first") < result.output.index("second")
     assert "Bob: first" in result.output
     assert "--before 8" in result.output
+    # The next page keeps the size asked for, and a room name with a space
+    # is quoted so the hint can be pasted as it is.
+    paged = run("chat", "history", "Lobby", "--limit", "2").output
+    assert "older: nograph chat history Lobby --before 8 --limit 2" in paged
+    renamed = {**ROOMS["rooms"][0], "name": "Big room"}
+    fake.on("chat", "GET", "/rooms", (200, {"rooms": [renamed]}))
+    fake.on("chat", "GET", "/rooms/public", (200, {"rooms": [renamed]}))
+    assert "history 'Big room' --before 8" in run("chat", "history", "Big room").output
+
+
+def test_leaving_a_room_you_own_asks_first(run, fake):
+    fake.on("chat", "GET", f"/rooms/{ROOM_A}", (200, {**ROOMS["rooms"][0], "role": "owner"}))
+    fake.on("chat", "POST", f"/rooms/{ROOM_A}/leave", (204, None))
+
+    declined = run("chat", "leave", ROOM_A, input="n\n")
+    assert declined.exit_code == 1
+    assert "no owner, for good" in declined.output
+    assert fake.called("chat", "POST", f"/rooms/{ROOM_A}/leave") == []
+
+    assert run("chat", "leave", ROOM_A, "--yes").exit_code == 0
+    assert len(fake.called("chat", "POST", f"/rooms/{ROOM_A}/leave")) == 1
+
+
+def test_leaving_a_room_you_do_not_own_just_leaves(run, fake):
+    fake.on("chat", "GET", f"/rooms/{ROOM_A}", (200, ROOMS["rooms"][0]))  # a member
+    fake.on("chat", "POST", f"/rooms/{ROOM_A}/leave", (204, None))
+    result = run("chat", "leave", ROOM_A)
+    assert result.exit_code == 0, result.output
+    assert "for good" not in result.output
+
+
+def test_deleting_a_message_asks_first(run, fake):
+    fake.on("chat", "DELETE", "/messages/7", (204, None))
+    assert run("chat", "delete", "7", input="n\n").exit_code == 1
+    assert fake.called("chat", "DELETE", "/messages/7") == []
+    assert run("chat", "delete", "7", "--yes").exit_code == 0
+    assert len(fake.called("chat", "DELETE", "/messages/7")) == 1
+
+
+def test_adding_a_member_says_who_may():
+    help_text = main_module.cli.commands["chat"].commands["add"].help
+    assert "you own" in help_text and "private room (owner only)" not in help_text
 
 
 def test_dm_and_room_creation(run, fake):
@@ -431,3 +542,14 @@ def test_inbox_list_and_marking_read(run, fake):
     fake.on("chat", "POST", "/notifications/read-all", (200, {"unread_count": 0, "version": 6}))
     data = json.loads(run("--json", "inbox", "read-all").output)
     assert data == {"unread_count": 0, "version": 6}
+
+
+def test_inbox_paging_keeps_the_filter_and_the_size(run, fake):
+    fake.on(
+        "chat",
+        "GET",
+        "/notifications",
+        (200, {"notifications": [], "next_before": 2, "unread_count": 0, "version": 1}),
+    )
+    result = run("inbox", "list", "--unread", "--limit", "5")
+    assert "older: nograph inbox list --before 2 --unread --limit 5" in result.output

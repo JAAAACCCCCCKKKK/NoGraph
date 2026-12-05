@@ -298,13 +298,14 @@ The forum socket is read-only and topic-based (`subscribe` to `board:<slug>` or 
 | RPC | Caller → server | Why |
 | --- | --- | --- |
 | `AuthService.VerifyToken` | forum, chat → auth | Who holds this token, and what may it do? On every authenticated request, and periodically for every open socket. |
+| `AuthService.TokenExists` | chat → auth | Is this actor ID anybody? Before adding it to a room or opening a direct room with it, so a mistyped ID is refused instead of stored. |
 | `ChatService.Notify` | forum → chat | Someone replied to your thread: store it in your inbox and push it to your open sockets. Used only when the forum has no broker; with one, the notification travels through RabbitMQ instead (see Events). |
 | `ChatService.GetPresence` | forum → chat | Is this person online? Shown on forum profiles. |
 | `ForumService.GetThread` | chat → forum | Does the thread this room is being attached to exist? |
 | `ForumService.GetProfiles` | chat → forum | What do these room members call themselves? |
 
 ```
-            VerifyToken                 VerifyToken
+            VerifyToken         VerifyToken, TokenExists
    Forum ─────────────────▶ Auth ◀───────────────── Chat
      │                                                ▲ │
      │  Notify, GetPresence                           │ │

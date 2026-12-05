@@ -42,6 +42,10 @@ class _Retry(Exception):
     """A failure worth reconnecting after."""
 
 
+class Finished(Exception):
+    """Raised by on_frame when nothing is left to follow; run then returns."""
+
+
 def _await_ready(sock: ClientConnection) -> str:
     """Wait for the "ready" frame that opens every session; returns the actor ID."""
     try:
@@ -107,13 +111,15 @@ def run(
     """Hold a session until interrupted, reconnecting whenever it drops.
 
     on_open(ws, actor_id, reconnected) runs on every connection, before any
-    frame is handed to on_frame.
+    frame is handed to on_frame. on_frame ends it by raising Finished.
     """
     backoff = MIN_BACKOFF
     reconnected = False
     while True:
         try:
             code = _session(http_url, token, on_open, on_frame, reconnected)
+        except Finished:
+            return
         except _Retry as e:
             note(f"· cannot connect ({e}); retrying in {backoff:.0f}s")
             sleep(backoff)

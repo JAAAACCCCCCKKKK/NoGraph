@@ -35,6 +35,11 @@ approve with GitHub (or `--provider google`), and the page shows JSON once.
 Paste the value of `"token"`. If that login created your account, the page
 also shows recovery codes - save them, they are shown only once.
 
+A token's permissions are fixed when it is issued, and `login` asks for none.
+To create boards, moderate, or suspend tokens, log in with them:
+`nograph login --permissions forum.moderate,chat.moderate,tokens.revoke`. A
+token gets at most what your account holds; `whoami` shows both.
+
 The services default to the ports the root `docker-compose.yml` publishes.
 Point the client elsewhere with `nograph config set auth-url https://…` (and
 `forum-url`, `chat-url`), or with `NOGRAPH_AUTH_URL` and friends.

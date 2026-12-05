@@ -51,7 +51,11 @@ def list_(app: App, unread: bool, limit: int | None, before: int | None) -> None
         table(entry_rows(d.get("notifications", [])), ["ID", "", "WHEN", "TITLE", "LINK"])
         click.echo(f"\n{d.get('unread_count')} unread.")
         if d.get("next_before"):
-            click.echo(f"older: nograph inbox list --before {d['next_before']}")
+            click.echo(
+                f"older: nograph inbox list --before {d['next_before']}"
+                + (" --unread" if unread else "")
+                + (f" --limit {limit}" if limit else "")
+            )
 
     emit(data, human)
 

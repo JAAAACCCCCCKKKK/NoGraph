@@ -141,6 +141,9 @@ func (h *Handler) addMember(w http.ResponseWriter, r *http.Request) {
 		httpx.WriteError(w, http.StatusBadRequest, "invalid actor_id")
 		return
 	}
+	if !h.actorExists(w, r, target) {
+		return
+	}
 
 	added, err := h.insertMember(r.Context(), a.room.ID, target)
 	if err != nil {

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import stat
+import subprocess
 import sys
 
 import httpx
@@ -11,7 +12,7 @@ import keyring
 import pytest
 from keyring.backend import KeyringBackend
 
-from nograph_cli import api, config, credentials
+from nograph_cli import api, browser, config, credentials
 from nograph_cli.output import clean, truncate, width
 
 # ---- config -----------------------------------------------------------------
@@ -153,6 +154,15 @@ def test_a_401_says_how_to_recover_and_a_429_says_when():
         client_answering(429, {"error": "slow down"}, {"Retry-After": "7"}).get("chat", "/rooms")
 
 
+def test_a_401_without_a_token_does_not_suggest_logging_in():
+    # A refused recovery code: the person is there because they cannot log in.
+    refused = client_answering(401, {"error": "invalid or already used recovery code"})
+    with pytest.raises(api.APIError) as caught:
+        refused.post("auth", "/auth/recovery/tokens", json={}, auth=False)
+    assert "nograph login" not in str(caught.value)
+    assert caught.value.exit_code == api.EXIT_UNAUTHENTICATED
+
+
 def test_no_token_is_caught_before_sending():
     with pytest.raises(api.NotLoggedIn) as e:
         client_answering(200, {}, token=None).get("chat", "/rooms")
@@ -201,3 +211,73 @@ def test_width_counts_terminal_cells():
     assert width("é") == 1  # e + combining accent
     assert truncate("你好世界", 5) == "你好…"
     assert truncate("short", 10) == "short"
+
+
+# ---- browser ----------------------------------------------------------------
+
+URL = "http://127.0.0.1:8080/auth/github/issue?name=a+b&permissions=x"
+
+
+@pytest.fixture
+def launched(monkeypatch):
+    """What open_url would start, recorded instead of started."""
+    started: list[list[str]] = []
+    monkeypatch.setattr(browser.subprocess, "Popen", lambda args, **_: started.append(args))
+    monkeypatch.setattr(
+        browser.webbrowser, "open", lambda url: started.append(["webbrowser", url]) or True
+    )
+    monkeypatch.delenv("BROWSER", raising=False)
+    return started
+
+
+def on_path(monkeypatch, *names):
+    def which(name):
+        return f"/bin/{name}" if name in names else None
+
+    monkeypatch.setattr(browser.shutil, "which", which)
+
+
+@pytest.mark.parametrize(
+    ("available", "expected"),
+    [
+        (("wslview", "rundll32.exe"), ["/bin/wslview", URL]),
+        (("rundll32.exe",), ["/bin/rundll32.exe", "url.dll,FileProtocolHandler", URL]),
+        ((), ["webbrowser", URL]),
+    ],
+)
+def test_from_wsl_the_url_goes_to_windows_whole(monkeypatch, launched, available, expected):
+    monkeypatch.setattr(browser, "in_wsl", lambda: True)
+    on_path(monkeypatch, *available)
+    assert browser.open_url(URL)
+    assert launched == [expected]
+
+
+def test_outside_wsl_or_with_browser_set_webbrowser_decides(monkeypatch, launched):
+    on_path(monkeypatch, "wslview")
+    monkeypatch.setattr(browser, "in_wsl", lambda: False)
+    browser.open_url(URL)
+    monkeypatch.setattr(browser, "in_wsl", lambda: True)
+    monkeypatch.setenv("BROWSER", "firefox")
+    browser.open_url(URL)
+    assert launched == [["webbrowser", URL], ["webbrowser", URL]]
+
+
+def test_wsl_is_recognised(monkeypatch):
+    monkeypatch.setattr(browser.sys, "platform", "linux")
+    monkeypatch.setattr(browser.platform, "release", lambda: "6.8.0-45-generic")
+    monkeypatch.setenv("WSL_DISTRO_NAME", "Ubuntu")
+    assert browser.in_wsl()
+    monkeypatch.delenv("WSL_DISTRO_NAME")
+    assert not browser.in_wsl()
+    monkeypatch.setattr(browser.platform, "release", lambda: "5.15.167.4-microsoft-standard-WSL2")
+    assert browser.in_wsl()
+    monkeypatch.setattr(browser.sys, "platform", "win32")
+    assert not browser.in_wsl()
+
+
+def test_a_failing_helper_cannot_write_into_the_prompt(capfd):
+    with browser._stderr_silenced():
+        noise = "import sys; sys.stderr.write('gio: Operation not supported')"
+        subprocess.run([sys.executable, "-c", noise], check=True)
+    os.write(2, b"after")
+    assert capfd.readouterr().err == "after"

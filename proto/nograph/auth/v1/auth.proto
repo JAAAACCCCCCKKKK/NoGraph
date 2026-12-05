@@ -13,6 +13,15 @@ service AuthService {
   //   NOT_FOUND         no token has this hash
   //   INVALID_ARGUMENT  the hash is not a hex-encoded SHA-256 digest
   rpc VerifyToken(VerifyTokenRequest) returns (VerifyTokenResponse);
+
+  // TokenExists says whether a token with this ID was issued and has not been
+  // deleted. Suspended and revoked tokens exist. A service asks before it
+  // records an actor someone else named - a room member, a direct room's
+  // peer - so that a mistyped or invented ID is refused instead of stored.
+  //
+  //   OK                answered; see `exists`
+  //   INVALID_ARGUMENT  the ID is not a UUID
+  rpc TokenExists(TokenExistsRequest) returns (TokenExistsResponse);
 }
 
 message VerifyTokenRequest {
@@ -28,4 +37,13 @@ message VerifyTokenResponse {
   // refusing service can record who it turned away.
   bool usable = 2;
   repeated string permissions = 3;
+}
+
+message TokenExistsRequest {
+  // The token's ID: the actor ID the other services know it by.
+  string id = 1;
+}
+
+message TokenExistsResponse {
+  bool exists = 1;
 }

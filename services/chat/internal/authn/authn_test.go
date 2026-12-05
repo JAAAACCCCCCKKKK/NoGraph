@@ -21,6 +21,10 @@ type stubAuth struct {
 	answers []answer
 	calls   int
 	hashes  []string
+
+	lookups     []lookup
+	lookupCalls int
+	ids         []string
 }
 
 type answer struct {
@@ -33,6 +37,19 @@ func (s *stubAuth) VerifyToken(_ context.Context, req *authv1.VerifyTokenRequest
 	s.calls++
 	s.hashes = append(s.hashes, req.GetHash())
 	return a.resp, a.err
+}
+
+// TokenExists replays its own script the same way.
+func (s *stubAuth) TokenExists(_ context.Context, req *authv1.TokenExistsRequest, _ ...grpc.CallOption) (*authv1.TokenExistsResponse, error) {
+	a := s.lookups[min(s.lookupCalls, len(s.lookups)-1)]
+	s.lookupCalls++
+	s.ids = append(s.ids, req.GetId())
+	return a.resp, a.err
+}
+
+type lookup struct {
+	resp *authv1.TokenExistsResponse
+	err  error
 }
 
 func live(id uuid.UUID, perms ...string) answer {
@@ -149,5 +166,60 @@ func TestRequireMapsFailuresToStatus(t *testing.T) {
 				t.Error("handler ran for a refused request")
 			}
 		})
+	}
+}
+
+func TestTokenExistsAsksAuthByID(t *testing.T) {
+	for _, exists := range []bool{true, false} {
+		id := uuid.New()
+		stub := &stubAuth{lookups: []lookup{{resp: &authv1.TokenExistsResponse{Exists: exists}}}}
+
+		got, err := fastClient(stub, 2).TokenExists(context.Background(), id)
+		if err != nil {
+			t.Fatalf("TokenExists: %v", err)
+		}
+		if got != exists || stub.lookupCalls != 1 || stub.ids[0] != id.String() {
+			t.Errorf("exists=%v after %d calls with %v; want %v after 1 call with %s",
+				got, stub.lookupCalls, stub.ids, exists, id)
+		}
+	}
+}
+
+// Like verifying: an outage is retried and then reported as one, never as
+// "nobody"; a request auth could not parse is this package's bug, not retried.
+func TestTokenExistsClassifiesFailures(t *testing.T) {
+	cases := []struct {
+		name      string
+		code      codes.Code
+		want      error
+		wantCalls int
+	}{
+		{"auth down", codes.Unavailable, ErrAuthService, 3},
+		{"malformed request", codes.InvalidArgument, ErrVerifyRequest, 1},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			stub := &stubAuth{lookups: []lookup{{err: status.Error(tc.code, "nope")}}}
+			exists, err := fastClient(stub, 2).TokenExists(context.Background(), uuid.New())
+			if !errors.Is(err, tc.want) || exists {
+				t.Errorf("got (%v, %v), want (false, %v)", exists, err, tc.want)
+			}
+			if stub.lookupCalls != tc.wantCalls {
+				t.Errorf("%d calls, want %d", stub.lookupCalls, tc.wantCalls)
+			}
+		})
+	}
+}
+
+func TestTokenExistsStopsWhenTheCallerLeaves(t *testing.T) {
+	stub := &stubAuth{lookups: []lookup{{err: status.Error(codes.Unavailable, "nope")}}}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	_, err := New(stub, Config{RetryCount: 3, RetryBackoff: time.Hour}).TokenExists(ctx, uuid.New())
+	if !errors.Is(err, ErrAuthService) || !errors.Is(err, context.Canceled) {
+		t.Errorf("err = %v, want a cancelled ErrAuthService", err)
+	}
+	if stub.lookupCalls != 1 {
+		t.Errorf("%d calls, want 1: nobody is waiting for a retry", stub.lookupCalls)
 	}
 }

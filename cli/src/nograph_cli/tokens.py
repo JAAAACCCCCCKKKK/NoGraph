@@ -6,7 +6,7 @@ from typing import Any
 
 import click
 
-from .api import APIError, Client
+from .api import APIError, Client, CLIError
 from .app import App, pass_app
 from .output import clean, done, emit, note, table, when
 
@@ -207,7 +207,11 @@ def profile_show(app: App, actor_id: str | None) -> None:
         data = app.client().get("forum", path)
     except APIError as e:
         if e.status == 404 and not actor_id:
-            note("You have no profile yet: `nograph profile set NAME`.")
+            # Said once, in this client's words: the forum's own message is
+            # written for whoever calls its API.
+            raise CLIError(
+                "you have no profile yet: `nograph profile set NAME`", e.exit_code
+            ) from e
         raise
     emit(data, _show_profile)
 

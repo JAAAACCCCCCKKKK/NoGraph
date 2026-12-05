@@ -896,6 +896,7 @@ connection than make an HTTP request per inbound call. It listens on
 ```proto
 service AuthService {
   rpc VerifyToken(VerifyTokenRequest) returns (VerifyTokenResponse);
+  rpc TokenExists(TokenExistsRequest) returns (TokenExistsResponse);
 }
 
 message VerifyTokenRequest  { string hash = 1; }
@@ -904,6 +905,9 @@ message VerifyTokenResponse {
   bool usable = 2;
   repeated string permissions = 3;
 }
+
+message TokenExistsRequest  { string id = 1; }
+message TokenExistsResponse { bool exists = 1; }
 ```
 
 Fully qualified: `nograph.auth.v1.AuthService/VerifyToken`. The contract lives
@@ -925,6 +929,19 @@ unchanged. Only the encoding of the outcome differs:
 A suspended token is an `OK` rather than `PERMISSION_DENIED` so that its ID
 arrives in the ordinary response instead of in error details. **Check `usable`
 — an `OK` alone does not mean the token may be served.**
+
+`TokenExists` answers a different question: does a token with this ID exist
+at all, live, suspended or revoked? Chat asks it before storing an ID someone
+typed as a room member or a direct room's peer, so that a mistyped or deleted
+actor is refused rather than kept as a member nobody is. It has no HTTP twin
+and no cache, as it is asked only when a membership is being made.
+
+| `TokenExists` | Meaning |
+| --- | --- |
+| `OK`, `exists: true` | A token has this ID, whatever its state. |
+| `OK`, `exists: false` | None does: never issued, or deleted. |
+| `INVALID_ARGUMENT` | `id` is not a UUID. |
+| `INTERNAL` | The lookup failed. Treat as an outage, never as "no". |
 
 Two things the HTTP route has that this does not: a rate limit, and CORS. The
 listener is unauthenticated for the reason verify always is, and with no limit
