@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import sys
 from typing import Any
 
 import click
@@ -13,15 +14,17 @@ from .output import clean, done, emit, note, table, when
 # ---- tokens -----------------------------------------------------------------
 
 
+def token_state(t: dict[str, Any]) -> str:
+    """active, suspended or revoked: a revoked token is suspended too, for good."""
+    if t.get("revoked_at"):
+        return "revoked"
+    return "suspended" if t.get("suspended") else "active"
+
+
 def token_rows(listing: dict[str, Any], current_prefix: str | None) -> list[tuple[Any, ...]]:
     rows = []
     for t in listing.get("tokens", []):
-        if t.get("revoked_at"):
-            state = "revoked"
-        elif t.get("suspended"):
-            state = "suspended"
-        else:
-            state = "active"
+        state = token_state(t)
         mark = "*" if current_prefix and t.get("prefix") == current_prefix else ""
         rows.append(
             (
@@ -141,7 +144,19 @@ def recovery() -> None:
 
 
 def _code() -> str:
-    return click.prompt("recovery code", hide_input=True, err=True).strip()
+    """The recovery code: typed at a hidden prompt, or piped in.
+
+    A hidden prompt reads the terminal, not stdin, so a piped code would be
+    ignored and the command would wait on the keyboard. Read the pipe instead.
+    """
+    if sys.stdin.isatty():
+        code = click.prompt("recovery code", hide_input=True, err=True)
+    else:
+        code = sys.stdin.readline()
+    code = code.strip()
+    if not code:
+        raise CLIError("no recovery code given")
+    return code
 
 
 @recovery.command("list")

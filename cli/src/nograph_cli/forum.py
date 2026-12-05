@@ -127,7 +127,7 @@ def read(app: App, thread_id: str, limit: int | None, after: int | None) -> None
         click.secho(clean(thread["title"]) + (f"  [{flags}]" if flags else ""), bold=True)
         click.echo(
             f"in {clean(thread['board_slug'])} by {author(thread.get('author'))} · "
-            f"{thread.get('post_count')} posts · id {thread['id']}\n"
+            f"{posts_label(thread.get('post_count'))} · id {thread['id']}\n"
         )
         for p in posts.get("posts", []):
             print_post(p)
@@ -220,6 +220,10 @@ def delete_post(app: App, post_id: int, yes: bool) -> None:
 # ---- live -------------------------------------------------------------------
 
 
+def posts_label(count: Any) -> str:
+    return f"{count} post" if count == 1 else f"{count} posts"
+
+
 def describe_event(frame: dict[str, Any]) -> str | None:
     """One line for a forum socket event, or None for frames that are not events."""
     kind, data = frame.get("type"), frame.get("data") or {}
@@ -235,7 +239,7 @@ def describe_event(frame: dict[str, Any]) -> str | None:
         return f"[{stamp}] new thread {title!r} by {author(data.get('author'))} ({data.get('id')})"
     if kind == "thread.updated":
         flags = thread_flags(data)
-        return f"[{stamp}] thread {title!r}: {data.get('post_count')} posts {flags}".rstrip()
+        return f"[{stamp}] thread {title!r}: {posts_label(data.get('post_count'))} {flags}".rstrip()
     if kind == "thread.deleted":
         return f"[{stamp}] thread {data.get('id')} deleted"
     if kind == "post.created":

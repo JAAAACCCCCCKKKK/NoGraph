@@ -553,3 +553,43 @@ def test_inbox_paging_keeps_the_filter_and_the_size(run, fake):
     )
     result = run("inbox", "list", "--unread", "--limit", "5")
     assert "older: nograph inbox list --before 2 --unread --limit 5" in result.output
+
+
+def test_whoami_still_answers_for_a_suspended_token(run, fake):
+    fake.on("auth", "GET", "/auth/me", (200, ME))
+    fake.on(
+        "auth",
+        "GET",
+        "/auth/tokens",
+        (200, {"tokens": [{**own_tokens()["tokens"][0], "suspended": True}]}),
+    )
+    fake.on("forum", "GET", "/profiles/me", (403, {"error": "this token is suspended or revoked"}))
+    result = run("whoami")
+    assert result.exit_code == 0, result.output
+    assert "state:        suspended" in result.output
+    assert "display name: (unavailable: forum: this token is suspended or revoked)" in result.output
+
+
+def test_logout_with_nothing_kept_says_so_once(run):
+    result = run("logout", token=None)
+    assert result.exit_code == 0
+    assert "nothing to forget" in result.output
+    assert "Forgot" not in result.output
+
+
+def test_one_post_is_not_posts():
+    from nograph_cli.forum import describe_event
+
+    line = describe_event({"type": "thread.updated", "data": {"title": "t", "post_count": 1}})
+    assert line.endswith("'t': 1 post")
+
+
+def test_a_piped_recovery_code_is_read_from_the_pipe(run, fake):
+    fake.on("auth", "POST", "/auth/recovery/tokens", (401, {"error": "invalid recovery code"}))
+    result = run("recovery", "list", input="ngr_piped\n", token=None)
+    assert fake.called("auth", "POST", "/auth/recovery/tokens")[0].body == {
+        "recovery_code": "ngr_piped"
+    }
+    assert "recovery code:" not in result.output  # no prompt: it came from the pipe
+    assert "nograph login" not in result.output
+    assert run("recovery", "list", input="\n", token=None).exit_code == 1

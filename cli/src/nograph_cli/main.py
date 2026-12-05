@@ -18,7 +18,7 @@ from .chat import chat
 from .forum import forum
 from .inbox import inbox
 from .output import clean, done, emit, note, table, when
-from .tokens import admin, profile, recovery, tokens
+from .tokens import admin, profile, recovery, token_state, tokens
 
 
 class Root(click.Group):
@@ -287,9 +287,12 @@ def logout(app: App, delete_remote: bool) -> None:
         app.client().delete("auth", f"/auth/tokens/{summary['id']}")
         deleted = summary["id"]
     removed = credentials.delete(auth)
-    if not removed and not deleted:
-        note(f"no token was kept for {auth}")
-    message = f"Forgot the token for {auth}."
+    if removed:
+        message = f"Forgot the token for {auth}."
+    elif deleted:
+        message = "It was not kept here; nothing to forget."
+    else:
+        message = f"No token was kept for {auth}; nothing to forget."
     if deleted:
         message += f" Deleted it on the server ({deleted})."
     done({"forgotten": removed, "deleted_on_server": deleted}, message)
@@ -302,23 +305,25 @@ def whoami(app: App) -> None:
     client = app.client()
     me = client.get("auth", "/auth/me")
     summary = app.own_token()
+    # The profile is the one part forum may refuse - to a suspended token, or
+    # while it is down. Who you are still comes from auth, so say the rest.
+    prof, prof_note = None, "(none: `nograph profile set NAME`)"
     try:
         prof = client.get("forum", "/profiles/me")
     except APIError as e:
         if e.status != 404:
-            raise
-        prof = None
+            prof_note = f"(unavailable: {e})"
     except CLIError as e:
-        note(f"forum: {e}")
-        prof = None
+        prof_note = f"(unavailable: {e})"
     data = {"account": me, "token": summary, "profile": prof}
 
     def human(_: Any) -> None:
         click.echo(f"actor id:     {summary['id'] if summary else '?'}  (others reach you by this)")
         if summary:
             click.echo(f"token:        {clean(summary['name'])} ({clean(summary['prefix'])}…)")
+            click.echo(f"state:        {token_state(summary)}")
             click.echo(f"permissions:  {', '.join(summary.get('permissions') or []) or '(none)'}")
-        name = clean(prof["display_name"]) if prof else "(none: `nograph profile set NAME`)"
+        name = clean(prof["display_name"]) if prof else prof_note
         click.echo(f"display name: {name}")
         click.echo(f"account:      {me['id']}, since {when(me.get('created_at'))}")
         click.echo(f"token slots:  {me['tokens_used']} of {me['max_tokens']} used")
