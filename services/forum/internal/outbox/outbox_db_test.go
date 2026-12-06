@@ -393,11 +393,11 @@ func TestRunMakesALastPassWhenStopped(t *testing.T) {
 	pub := &fakePublisher{}
 	o := New(db, pub)
 	o.pollEvery = time.Hour
-	stop := run(t, o)
 
-	// Proves the relay is past its first pass and idle.
+	// Sent by the pass Run makes as it starts. Nothing wakes the relay after
+	// that, and it polls hourly, so only the last pass can send the second.
 	record(t, db, o, uuid.New())
-	o.Wake()
+	stop := run(t, o)
 	pub.waitFor(t, 1)
 
 	record(t, db, o, uuid.New()) // deliberately not woken
@@ -425,5 +425,82 @@ func TestRunStopsWithTheBrokerDown(t *testing.T) {
 
 	if left := pending(t, db); left != 1 {
 		t.Errorf("%d event(s) in the outbox, want the unsent one kept", left)
+	}
+}
+
+// Stopping does not cut a pass off halfway. Torn, its transaction would roll
+// back: the event it had sent would go out again, or, while Postgres had not
+// yet noticed the abandoned transaction, its row lock would make the last
+// pass skip the row and leave it behind. Instead the pass sends nothing more,
+// commits what it sent, and the last pass sends the rest.
+func TestStoppingLetsThePassInProgressFinish(t *testing.T) {
+	db := testdb.New(t)
+	entered, release := make(chan struct{}), make(chan struct{})
+	var unblock sync.Once
+	pub := &fakePublisher{fail: func(call int) error {
+		if call == 1 {
+			close(entered)
+			<-release
+		}
+		return nil
+	}}
+	o := New(db, pub)
+	o.pollEvery = time.Hour
+
+	record(t, db, o, uuid.New())
+	record(t, db, o, uuid.New())
+	stop := run(t, o)
+	t.Cleanup(func() { unblock.Do(func() { close(release) }) })
+	select {
+	case <-entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the relay never started publishing")
+	}
+
+	stopped := make(chan struct{})
+	go func() {
+		stop()
+		close(stopped)
+	}()
+	select {
+	case <-stopped:
+		t.Fatal("Run returned while a publish was still in progress")
+	case <-time.After(100 * time.Millisecond):
+	}
+	unblock.Do(func() { close(release) })
+	<-stopped
+
+	sent := pub.messages()
+	if len(sent) != 2 || string(sent[0].body) == string(sent[1].body) {
+		t.Errorf("published %d message(s), want each of the two events once", len(sent))
+	}
+	if left := pending(t, db); left != 0 {
+		t.Errorf("%d event(s) left in the outbox at shutdown", left)
+	}
+}
+
+// outlive's context ends grace after its parent does, not with it, and at
+// once when released.
+func TestOutliveEndsGraceAfterItsParent(t *testing.T) {
+	parent, cancelParent := context.WithCancel(context.Background())
+	ctx, release := outlive(parent, 100*time.Millisecond)
+	defer release()
+
+	cancelParent()
+	select {
+	case <-ctx.Done():
+		t.Fatal("it ended with its parent, want the grace first")
+	case <-time.After(30 * time.Millisecond):
+	}
+	select {
+	case <-ctx.Done():
+	case <-time.After(5 * time.Second):
+		t.Fatal("it had not ended long after the grace ran out")
+	}
+
+	ctx, release = outlive(context.Background(), time.Hour)
+	release()
+	if ctx.Err() == nil {
+		t.Error("release did not end it")
 	}
 }

@@ -52,7 +52,10 @@ const (
 	// publishTimeout bounds one publish, confirm included.
 	publishTimeout = 5 * time.Second
 
-	// shutdownGrace bounds the last pass Run makes after it is told to stop.
+	// shutdownGrace is how long a pass goes on once it is told to stop - to
+	// finish the publish in hand and commit what it sent - and how long the
+	// last pass Run makes after that has to send. Run returns within three
+	// of these of being told to stop.
 	shutdownGrace = 3 * time.Second
 )
 
@@ -182,6 +185,9 @@ func (o *Outbox) Wake() {
 // bounded pass, so that an event recorded just before shutdown is sent rather
 // than left for whoever starts next. Events still in the outbox when it
 // returns stay there, for the next start or another replica.
+//
+// A pass in progress when ctx is cancelled is finished rather than torn;
+// see relayBatch.
 func (o *Outbox) Run(ctx context.Context) {
 	ticker := time.NewTicker(o.pollEvery)
 	defer ticker.Stop()
@@ -216,9 +222,9 @@ func (o *Outbox) Run(ctx context.Context) {
 	}
 }
 
-// drain relays until the outbox is empty or a pass fails.
+// drain relays until the outbox is empty, a pass fails or ctx is done.
 func (o *Outbox) drain(ctx context.Context) error {
-	for {
+	for ctx.Err() == nil {
 		n, err := o.relayBatch(ctx)
 		if err != nil {
 			return err
@@ -227,6 +233,7 @@ func (o *Outbox) drain(ctx context.Context) error {
 			return nil
 		}
 	}
+	return ctx.Err()
 }
 
 // relayBatch publishes up to batchSize of the oldest events and deletes the
@@ -239,12 +246,21 @@ func (o *Outbox) drain(ctx context.Context) error {
 // A publish that fails ends the pass, but the deletions before it are still
 // committed: those events were delivered, and rolling them back would send
 // every one of them again.
+//
+// For the same reason ctx ends the pass but not its transaction. Once ctx is
+// done the pass sends nothing more; it finishes the publish in hand and
+// commits what it sent, with shutdownGrace to do it in. Cut off halfway, the
+// transaction would roll back, so the events already sent would go out again;
+// and its row locks would outlast it for a moment, long enough for Run's last
+// pass to skip those rows and leave them behind.
 func (o *Outbox) relayBatch(ctx context.Context) (int, error) {
 	var (
 		sent       []uuid.UUID
 		publishErr error
 	)
-	err := o.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+	txCtx, release := outlive(ctx, shutdownGrace)
+	defer release()
+	err := o.db.WithContext(txCtx).Transaction(func(tx *gorm.DB) error {
 		var batch []outboxEvent
 		if err := tx.
 			Clauses(clause.Locking{Strength: "UPDATE", Options: "SKIP LOCKED"}).
@@ -255,7 +271,11 @@ func (o *Outbox) relayBatch(ctx context.Context) (int, error) {
 		}
 
 		for _, event := range batch {
-			publishCtx, cancel := context.WithTimeout(ctx, publishTimeout)
+			if err := ctx.Err(); err != nil {
+				publishErr = fmt.Errorf("stopped before sending them all: %w", err)
+				break
+			}
+			publishCtx, cancel := context.WithTimeout(txCtx, publishTimeout)
 			publishErr = o.publisher.Publish(publishCtx, event.ID.String(), event.RoutingKey, event.Payload)
 			cancel()
 			if publishErr != nil {
@@ -281,4 +301,24 @@ func (o *Outbox) relayBatch(ctx context.Context) (int, error) {
 		return len(sent), fmt.Errorf("publishing: %w", publishErr)
 	}
 	return len(sent), nil
+}
+
+// outlive returns a context that ctx's cancellation reaches only grace later,
+// for work that must not be cut off halfway: it gets that long to finish what
+// it started. Call release when the work is done.
+func outlive(ctx context.Context, grace time.Duration) (_ context.Context, release context.CancelFunc) {
+	detached, cancel := context.WithCancel(context.WithoutCancel(ctx))
+	stop := context.AfterFunc(ctx, func() {
+		timer := time.NewTimer(grace)
+		defer timer.Stop()
+		select {
+		case <-timer.C:
+			cancel()
+		case <-detached.Done():
+		}
+	})
+	return detached, func() {
+		stop()
+		cancel()
+	}
 }
