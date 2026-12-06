@@ -7,6 +7,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/google/uuid"
 	amqp "github.com/rabbitmq/amqp091-go"
 )
 
@@ -26,9 +27,33 @@ func brokerURL(t *testing.T) string {
 	return url
 }
 
-// subscribe binds a throwaway queue to Exchange the way a subscriber would,
+// isolated declares an exchange for one test, like Exchange but its own, and
+// deletes it when the test ends.
+//
+// The tests publish there rather than to Exchange because go test runs
+// packages at the same time: internal/events binds a test queue to the real
+// exchange with notification.#, and while it exists that queue takes
+// whatever these tests send - a message meant to be unroutable included - and
+// they would send into it in turn.
+func isolated(t *testing.T, url string) string {
+	t.Helper()
+	exchange := Exchange + ".test." + uuid.NewString()
+	t.Cleanup(func() {
+		conn, err := amqp.Dial(url)
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		if ch, err := conn.Channel(); err == nil {
+			_ = ch.ExchangeDelete(exchange, false, false)
+		}
+	})
+	return exchange
+}
+
+// subscribe binds a throwaway queue to exchange the way a subscriber would,
 // and returns what arrives on it.
-func subscribe(t *testing.T, url, bindingKey string) <-chan amqp.Delivery {
+func subscribe(t *testing.T, url, exchange, bindingKey string) <-chan amqp.Delivery {
 	t.Helper()
 
 	conn, err := amqp.Dial(url)
@@ -41,14 +66,14 @@ func subscribe(t *testing.T, url, bindingKey string) <-chan amqp.Delivery {
 	if err != nil {
 		t.Fatalf("opening a channel: %v", err)
 	}
-	if err := ch.ExchangeDeclare(Exchange, amqp.ExchangeTopic, true, false, false, false, nil); err != nil {
+	if err := ch.ExchangeDeclare(exchange, amqp.ExchangeTopic, true, false, false, false, nil); err != nil {
 		t.Fatalf("declaring the exchange: %v", err)
 	}
 	queue, err := ch.QueueDeclare("", false, true, true, false, nil)
 	if err != nil {
 		t.Fatalf("declaring a queue: %v", err)
 	}
-	if err := ch.QueueBind(queue.Name, bindingKey, Exchange, false, nil); err != nil {
+	if err := ch.QueueBind(queue.Name, bindingKey, exchange, false, nil); err != nil {
 		t.Fatalf("binding the queue: %v", err)
 	}
 	deliveries, err := ch.Consume(queue.Name, "", true, true, false, false, nil)
@@ -69,14 +94,28 @@ func receive(t *testing.T, deliveries <-chan amqp.Delivery) amqp.Delivery {
 	}
 }
 
-func newPublisher(t *testing.T, url string) *AMQPPublisher {
+// newPublisher is a publisher to exchange; see isolated.
+func newPublisher(t *testing.T, url, exchange string) *AMQPPublisher {
 	t.Helper()
 	p, err := NewAMQPPublisher(url)
 	if err != nil {
 		t.Fatalf("NewAMQPPublisher: %v", err)
 	}
+	p.exchange = exchange
 	t.Cleanup(func() { _ = p.Close() })
 	return p
+}
+
+// What the tests change is the exchange; what ships publishes to the one in
+// the contract.
+func TestNewAMQPPublisherPublishesToTheForumExchange(t *testing.T) {
+	p, err := NewAMQPPublisher("amqp://guest:guest@127.0.0.1:5672/")
+	if err != nil {
+		t.Fatalf("NewAMQPPublisher: %v", err)
+	}
+	if p.exchange != Exchange || Exchange != "nograph.forum" {
+		t.Errorf("publishes to %q, want nograph.forum", p.exchange)
+	}
 }
 
 func TestNewAMQPPublisherRejectsAMalformedURL(t *testing.T) {
@@ -106,8 +145,9 @@ func TestAMQPPublisherReportsAnUnreachableBroker(t *testing.T) {
 
 func TestAMQPPublisherDeliversToABoundQueue(t *testing.T) {
 	url := brokerURL(t)
-	deliveries := subscribe(t, url, "notification.test.delivers")
-	p := newPublisher(t, url)
+	exchange := isolated(t, url)
+	deliveries := subscribe(t, url, exchange, "notification.test.delivers")
+	p := newPublisher(t, url, exchange)
 
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
@@ -122,8 +162,8 @@ func TestAMQPPublisherDeliversToABoundQueue(t *testing.T) {
 	if got.RoutingKey != "notification.test.delivers" || string(got.Body) != "payload" {
 		t.Errorf("received %q on %q", got.Body, got.RoutingKey)
 	}
-	if got.Exchange != Exchange {
-		t.Errorf("arrived through exchange %q, want %q", got.Exchange, Exchange)
+	if got.Exchange != exchange {
+		t.Errorf("arrived through exchange %q, want %q", got.Exchange, exchange)
 	}
 	if got.DeliveryMode != amqp.Persistent {
 		t.Errorf("delivery mode = %d, want persistent", got.DeliveryMode)
@@ -142,8 +182,9 @@ func TestAMQPPublisherDeliversToABoundQueue(t *testing.T) {
 // as ErrUnroutable so the relay keeps it, and must not upset the next publish.
 func TestAMQPPublisherRefusesAMessageNobodyIsBoundFor(t *testing.T) {
 	url := brokerURL(t)
-	deliveries := subscribe(t, url, "notification.test.bound")
-	p := newPublisher(t, url)
+	exchange := isolated(t, url)
+	deliveries := subscribe(t, url, exchange, "notification.test.bound")
+	p := newPublisher(t, url, exchange)
 
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
@@ -163,8 +204,9 @@ func TestAMQPPublisherRefusesAMessageNobodyIsBoundFor(t *testing.T) {
 
 func TestAMQPPublisherReconnectsAfterLosingItsConnection(t *testing.T) {
 	url := brokerURL(t)
-	deliveries := subscribe(t, url, "notification.test.reconnects")
-	p := newPublisher(t, url)
+	exchange := isolated(t, url)
+	deliveries := subscribe(t, url, exchange, "notification.test.reconnects")
+	p := newPublisher(t, url, exchange)
 
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
@@ -199,8 +241,9 @@ func TestAMQPPublisherReconnectsAfterLosingItsConnection(t *testing.T) {
 // publisher usable.
 func TestAMQPPublisherHonoursACancelledContext(t *testing.T) {
 	url := brokerURL(t)
-	subscribe(t, url, "notification.test.cancel")
-	p := newPublisher(t, url)
+	exchange := isolated(t, url)
+	subscribe(t, url, exchange, "notification.test.cancel")
+	p := newPublisher(t, url, exchange)
 
 	// Connect first, so the cancelled publish below fails at the publish and
 	// not at the dial.

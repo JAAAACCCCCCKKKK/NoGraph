@@ -31,6 +31,11 @@ var ErrUnroutable = errors.New("no queue is bound for it")
 // Safe for concurrent use; publishes are serialised.
 type AMQPPublisher struct {
 	url string
+	// exchange is Exchange, except in this package's tests, which each
+	// publish to one of their own so that no other package's test queue,
+	// bound to the real exchange at the same moment, can take their
+	// messages.
+	exchange string
 
 	mu      sync.Mutex
 	conn    *amqp.Connection
@@ -46,7 +51,7 @@ func NewAMQPPublisher(url string) (*AMQPPublisher, error) {
 	if _, err := amqp.ParseURI(url); err != nil {
 		return nil, fmt.Errorf("parsing AMQP_URL: %w", err)
 	}
-	return &AMQPPublisher{url: url}, nil
+	return &AMQPPublisher{url: url, exchange: Exchange}, nil
 }
 
 // Publish sends body to Exchange under routingKey and waits for the broker to
@@ -68,7 +73,7 @@ func (p *AMQPPublisher) Publish(ctx context.Context, id, routingKey string, body
 		return err
 	}
 
-	confirmation, err := ch.PublishWithDeferredConfirmWithContext(ctx, Exchange, routingKey, true, false, amqp.Publishing{
+	confirmation, err := ch.PublishWithDeferredConfirmWithContext(ctx, p.exchange, routingKey, true, false, amqp.Publishing{
 		ContentType:  "application/x-protobuf",
 		DeliveryMode: amqp.Persistent,
 		MessageId:    id,
@@ -97,7 +102,7 @@ func (p *AMQPPublisher) Publish(ctx context.Context, id, routingKey string, body
 	select {
 	case ret := <-p.returns:
 		if ret.MessageId == id {
-			return fmt.Errorf("publishing %s to %s: %w", routingKey, Exchange, ErrUnroutable)
+			return fmt.Errorf("publishing %s to %s: %w", routingKey, p.exchange, ErrUnroutable)
 		}
 	default:
 	}
@@ -129,7 +134,7 @@ func (p *AMQPPublisher) channel() (*amqp.Channel, error) {
 		// Durable, so the exchange outlives a broker restart. Subscribers
 		// declare it too, identically: whichever side starts first creates
 		// it.
-		err = ch.ExchangeDeclare(Exchange, amqp.ExchangeTopic, true, false, false, false, nil)
+		err = ch.ExchangeDeclare(p.exchange, amqp.ExchangeTopic, true, false, false, false, nil)
 	}
 	if err != nil {
 		_ = conn.Close()
