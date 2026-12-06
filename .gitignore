@@ -53,4 +53,5 @@ debug
 
 # Local notes and assistant state
 /TODO.md
+/deploy/k3s/PREPARATION.md
 .claude/
