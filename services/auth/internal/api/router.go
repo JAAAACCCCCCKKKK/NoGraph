@@ -11,6 +11,7 @@ import (
 	"github.com/JAAAACCCCCCKKKK/nograph-auth/internal/api/docs"
 	"github.com/JAAAACCCCCCKKKK/nograph-auth/internal/api/health"
 	"github.com/JAAAACCCCCCKKKK/nograph-auth/internal/api/ratelimit"
+	"github.com/JAAAACCCCCCKKKK/nograph-auth/internal/api/realip"
 	"github.com/JAAAACCCCCCKKKK/nograph-auth/internal/config"
 	"github.com/go-chi/chi/v5"
 	"github.com/go-chi/chi/v5/middleware"
@@ -48,7 +49,9 @@ func NewRouter(s *Server) http.Handler {
 	r := chi.NewRouter()
 
 	r.Use(middleware.RequestID)
-	r.Use(middleware.RealIP)
+	// The client's address, for the rate limiter and the request log. A
+	// forwarding header counts only from a proxy in TRUSTED_PROXIES.
+	r.Use(realip.Middleware(s.Cfg.TrustedProxies))
 	// CORS runs before Logger so preflights are logged like any other request.
 	r.Use(s.cors)
 	r.Use(middleware.Logger)

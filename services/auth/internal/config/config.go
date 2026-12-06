@@ -2,11 +2,13 @@ package config
 
 import (
 	"fmt"
+	"net/netip"
 	"os"
 	"strconv"
 	"strings"
 	"time"
 
+	"github.com/JAAAACCCCCCKKKK/nograph-auth/internal/api/realip"
 	"github.com/joho/godotenv"
 )
 
@@ -67,6 +69,14 @@ type Config struct {
 	// CORSAllowedOrigins is the exact-match allowlist for cross-origin
 	// requests, e.g. "http://127.0.0.1:5173". Empty disables CORS entirely.
 	CORSAllowedOrigins []string
+
+	// TrustedProxies are the reverse proxies whose X-Forwarded-For is
+	// believed, from TRUSTED_PROXIES: IP addresses and CIDR prefixes,
+	// separated by commas. Empty, the default, believes no forwarding header,
+	// which is right when clients connect directly; behind a proxy, leaving it
+	// empty rate limits every anonymous client as one. An entry that cannot be
+	// read stops the service from starting. See internal/api/realip.
+	TrustedProxies []netip.Prefix
 
 	// RateLimitRPS is the sustained requests-per-second budget per rate-limit
 	// key (IP or user). Optional; defaults to 5 if unset or unparsable.
@@ -168,6 +178,12 @@ func Load() (*Config, error) {
 			return nil, fmt.Errorf("missing required environment variable: %s", name)
 		}
 	}
+
+	trusted, err := realip.ParseTrusted(os.Getenv("TRUSTED_PROXIES"))
+	if err != nil {
+		return nil, fmt.Errorf("TRUSTED_PROXIES: %w", err)
+	}
+	cfg.TrustedProxies = trusted
 
 	return cfg, nil
 }

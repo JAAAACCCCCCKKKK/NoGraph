@@ -1,6 +1,7 @@
 package config
 
 import (
+	"net/netip"
 	"reflect"
 	"strings"
 	"testing"
@@ -21,7 +22,7 @@ var required = map[string]string{
 var optional = []string{
 	"PORT", "GRPC_PORT", "FORUM_GRPC_ADDR", "INTERNAL_GRPC_SECRET", "CORS_ALLOWED_ORIGINS",
 	"RATE_LIMIT_RPS", "RATE_LIMIT_BURST", "AUTH_VERIFY_TIMEOUT_MS", "AUTH_VERIFY_RETRIES",
-	"WS_REVERIFY_SECONDS", "AMQP_URL",
+	"WS_REVERIFY_SECONDS", "AMQP_URL", "TRUSTED_PROXIES",
 }
 
 func setRequired(t *testing.T) {
@@ -55,7 +56,7 @@ func TestLoadAppliesDefaults(t *testing.T) {
 		t.Errorf("reverify interval = %v, want 30s", cfg.WSReverifyInterval)
 	}
 	// Optional peers and secrets are off, not defaulted to something.
-	if cfg.ForumGRPCAddr != "" || cfg.InternalGRPCSecret != "" || cfg.CORSAllowedOrigins != nil ||
+	if cfg.ForumGRPCAddr != "" || cfg.InternalGRPCSecret != "" || cfg.CORSAllowedOrigins != nil || cfg.TrustedProxies != nil ||
 		cfg.AMQPURL != "" {
 		t.Errorf("optional settings were not empty: %+v", cfg)
 	}
@@ -75,6 +76,7 @@ func TestLoadReadsEveryVariable(t *testing.T) {
 		"AUTH_VERIFY_RETRIES":    "3",
 		"WS_REVERIFY_SECONDS":    "5",
 		"AMQP_URL":               " amqp://user:pass@broker:5672/ ",
+		"TRUSTED_PROXIES":        " 10.42.0.0/16, ,192.0.2.7 ",
 	} {
 		t.Setenv(key, value)
 	}
@@ -101,6 +103,8 @@ func TestLoadReadsEveryVariable(t *testing.T) {
 		VerifyRetries:      3,
 		WSReverifyInterval: 5 * time.Second,
 		AMQPURL:            "amqp://user:pass@broker:5672/",
+		// One address is a prefix of its own.
+		TrustedProxies: []netip.Prefix{netip.MustParsePrefix("10.42.0.0/16"), netip.MustParsePrefix("192.0.2.7/32")},
 	}
 	if !reflect.DeepEqual(cfg, want) {
 		t.Errorf("config =\n %+v\nwant\n %+v", cfg, want)
@@ -139,5 +143,18 @@ func TestLoadNamesTheMissingVariable(t *testing.T) {
 				t.Errorf("error %q does not name %s", err, name)
 			}
 		})
+	}
+}
+
+// Unlike a number, a trusted proxy that cannot be read is not defaulted: no
+// default is right. Trusting nothing behind a proxy rate limits everyone as
+// one client, and guessing could trust a client to choose its own address.
+func TestLoadRefusesAnUnreadableTrustedProxy(t *testing.T) {
+	setRequired(t)
+	t.Setenv("TRUSTED_PROXIES", "10.42.0.0/16, traefik")
+
+	_, err := Load()
+	if err == nil || !strings.Contains(err.Error(), "TRUSTED_PROXIES") || !strings.Contains(err.Error(), "traefik") {
+		t.Errorf("Load = %v, want an error naming TRUSTED_PROXIES and the entry", err)
 	}
 }

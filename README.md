@@ -156,6 +156,7 @@ These configure the root `docker-compose.yml`. Each service has its own `.env.ex
 | `FIRST_SUPERUSER_GOOGLE_EMAIL` | Google's counterpart to the above | _(unset)_ |
 | `SPA_REDIRECT_URL` | Where auth's OAuth callback sends a browser; empty returns the token as JSON | _(unset)_ |
 | `CORS_ALLOWED_ORIGINS` | Comma-separated exact origins allowed to call the APIs and open WebSockets | _(unset)_ |
+| `TRUSTED_PROXIES` | Comma-separated addresses and CIDR prefixes of the reverse proxies whose `X-Forwarded-For` is believed; empty believes none | _(unset)_ |
 | `WS_REVERIFY_SECONDS` | How often forum and chat re-verify the token behind an open WebSocket; the backstop for a token event that never arrived | `30` |
 | `VERSION` | Stamped into each binary and reported by `/healthz` | `dev` |
 
@@ -395,7 +396,7 @@ Found a security problem? Do not open a public issue; see [services/auth/docs/SE
 ## Deployment Recommendations
 
 ### Production Environment
-- **TLS**: Run the services behind something that terminates TLS and sets `X-Forwarded-For`, which rate limiting keys on
+- **TLS**: Run the services behind something that terminates TLS and appends the client's address to `X-Forwarded-For`, and list it in `TRUSTED_PROXIES`. Rate limiting keys anonymous requests on the client's address, and only a trusted proxy's word for it counts
 - **Shared State**: Point every replica of a service at the same Postgres and Redis
 - **Probes**: Use `/healthz` for liveness and `/readyz` for readiness
 - **gRPC Ports**: Keep them off the public network and set `INTERNAL_GRPC_SECRET`
@@ -409,6 +410,18 @@ Each service builds from its own directory into a static binary in a distroless 
 cd services/auth
 docker build --build-arg VERSION="$(git rev-parse --short HEAD)" -t nograph-auth .
 ```
+
+The same `Dockerfile` builds the service's migrations into an image of their own with `--target migrations`: what compose runs before each service, and what Kubernetes runs as an init container. Both images run as a numeric, non-root user.
+
+To build all six images for a server, tagged with the commit they come from:
+
+```sh
+deploy/build-images.sh --platform linux/arm64             # the server's architecture; default linux/amd64
+deploy/build-images.sh --registry ghcr.io/<owner> --push  # or push them to a registry
+deploy/build-images.sh --save dist/                       # or write them to one file, for: sudo k3s ctr images import <file>
+```
+
+It refuses to tag uncommitted changes in `services/` with the commit, unless given `--allow-dirty`.
 
 ## Development Guide
 

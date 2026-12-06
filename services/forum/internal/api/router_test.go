@@ -3,6 +3,7 @@ package api
 import (
 	"net/http"
 	"net/http/httptest"
+	"net/netip"
 	"reflect"
 	"strings"
 	"testing"
@@ -145,5 +146,44 @@ func TestOriginHosts(t *testing.T) {
 	want := []string{"app.example.com", "127.0.0.1:5173"}
 	if !reflect.DeepEqual(got, want) {
 		t.Errorf("originHosts = %q, want %q", got, want)
+	}
+}
+
+// An anonymous client is rate limited by its address, and naming another
+// address in a header of its own does not buy it a fresh budget. Behind a
+// trusted proxy the address the proxy reports is the one limited, so two
+// clients behind the same proxy are not limited as one.
+func TestAForgedForwardingHeaderDoesNotEscapeTheRateLimit(t *testing.T) {
+	get := func(handler http.Handler, remote, claimed string) int {
+		req := httptest.NewRequest(http.MethodGet, "/", nil)
+		req.RemoteAddr = remote
+		req.Header.Set("X-Forwarded-For", claimed)
+		req.Header.Set("X-Real-IP", claimed)
+		req.Header.Set("True-Client-IP", claimed)
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+		return rec.Code
+	}
+
+	direct := testServer(t, &config.Config{RateLimitRPS: 0.0001, RateLimitBurst: 1})
+	if code := get(direct, "198.51.100.9:4000", "203.0.113.1"); code != http.StatusOK {
+		t.Fatalf("first request = %d, want 200", code)
+	}
+	if code := get(direct, "198.51.100.9:4000", "203.0.113.2"); code != http.StatusTooManyRequests {
+		t.Errorf("a client claiming another address = %d, want 429: the claim must not count", code)
+	}
+
+	proxied := testServer(t, &config.Config{
+		RateLimitRPS: 0.0001, RateLimitBurst: 1,
+		TrustedProxies: []netip.Prefix{netip.MustParsePrefix("10.42.0.0/16")},
+	})
+	if code := get(proxied, "10.42.0.7:5000", "203.0.113.1"); code != http.StatusOK {
+		t.Fatalf("first client behind the proxy = %d, want 200", code)
+	}
+	if code := get(proxied, "10.42.0.7:5000", "203.0.113.2"); code != http.StatusOK {
+		t.Errorf("second client behind the proxy = %d, want 200 from a budget of its own", code)
+	}
+	if code := get(proxied, "10.42.0.7:5000", "203.0.113.1"); code != http.StatusTooManyRequests {
+		t.Errorf("first client again = %d, want 429", code)
 	}
 }

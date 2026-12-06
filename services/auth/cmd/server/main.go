@@ -132,6 +132,12 @@ func run(parent context.Context) error {
 	}
 	grpcServer := rpc.NewServer(authH)
 
+	if len(cfg.TrustedProxies) == 0 {
+		log.Println("TRUSTED_PROXIES is not set: forwarding headers are ignored and clients are told apart by the address they connect from; behind a reverse proxy, that is the proxy's")
+	} else {
+		log.Printf("believing X-Forwarded-For from %v", cfg.TrustedProxies)
+	}
+
 	// Start both servers in goroutines so we can wait for shutdown signals.
 	serverErr := make(chan error, 2)
 	go func() {

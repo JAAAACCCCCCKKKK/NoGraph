@@ -78,24 +78,25 @@ services:
       retries: 12
 
   # ---- migrations: each runs to completion before its service starts -------
+  #
+  # Each is the migrations stage of its service's Dockerfile: the image a
+  # Kubernetes deployment runs as an init container, built from the same
+  # directory as the service, so the two cannot drift apart.
 
   migrate-auth:
-    image: migrate/migrate:v4.19.0
-    volumes: ["./services/auth/migrations:/migrations:ro"]
+    build: { context: ./services/auth, target: migrations }
     command: ["-path=/migrations", "-database=postgres://${POSTGRES_USER:-nograph}:${POSTGRES_PASSWORD}@postgres:5432/nograph_auth?sslmode=disable", "up"]
     depends_on:
       postgres: { condition: service_healthy }
 
   migrate-forum:
-    image: migrate/migrate:v4.19.0
-    volumes: ["./services/forum/migrations:/migrations:ro"]
+    build: { context: ./services/forum, target: migrations }
     command: ["-path=/migrations", "-database=postgres://${POSTGRES_USER:-nograph}:${POSTGRES_PASSWORD}@postgres:5432/nograph_forum?sslmode=disable", "up"]
     depends_on:
       postgres: { condition: service_healthy }
 
   migrate-chat:
-    image: migrate/migrate:v4.19.0
-    volumes: ["./services/chat/migrations:/migrations:ro"]
+    build: { context: ./services/chat, target: migrations }
     command: ["-path=/migrations", "-database=postgres://${POSTGRES_USER:-nograph}:${POSTGRES_PASSWORD}@postgres:5432/nograph_chat?sslmode=disable", "up"]
     depends_on:
       postgres: { condition: service_healthy }
@@ -126,6 +127,7 @@ services:
       FIRST_SUPERUSER_GOOGLE_EMAIL: ${FIRST_SUPERUSER_GOOGLE_EMAIL:-}
       SPA_REDIRECT_URL: ${SPA_REDIRECT_URL:-}
       CORS_ALLOWED_ORIGINS: ${CORS_ALLOWED_ORIGINS:-}
+      TRUSTED_PROXIES: ${TRUSTED_PROXIES:-}
     depends_on:
       postgres: { condition: service_healthy }
       redis: { condition: service_healthy }
@@ -154,6 +156,7 @@ services:
       CHAT_GRPC_ADDR: chat:9090
       INTERNAL_GRPC_SECRET: ${INTERNAL_GRPC_SECRET:?set INTERNAL_GRPC_SECRET in .env}
       CORS_ALLOWED_ORIGINS: ${CORS_ALLOWED_ORIGINS:-}
+      TRUSTED_PROXIES: ${TRUSTED_PROXIES:-}
       WS_REVERIFY_SECONDS: ${WS_REVERIFY_SECONDS:-30}
     depends_on:
       postgres: { condition: service_healthy }
@@ -182,6 +185,7 @@ services:
       FORUM_GRPC_ADDR: forum:9090
       INTERNAL_GRPC_SECRET: ${INTERNAL_GRPC_SECRET:?set INTERNAL_GRPC_SECRET in .env}
       CORS_ALLOWED_ORIGINS: ${CORS_ALLOWED_ORIGINS:-}
+      TRUSTED_PROXIES: ${TRUSTED_PROXIES:-}
       WS_REVERIFY_SECONDS: ${WS_REVERIFY_SECONDS:-30}
     depends_on:
       postgres: { condition: service_healthy }

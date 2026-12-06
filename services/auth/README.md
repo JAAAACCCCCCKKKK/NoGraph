@@ -365,6 +365,7 @@ present. A missing required variable fails startup by name.
 | `FIRST_SUPERUSER_GOOGLE_EMAIL` | no | — | Google's counterpart, for accounts created through the Google flow. Independent of the GitHub variable. |
 | `SPA_REDIRECT_URL` | no | — | Empty returns the token as JSON. Set it for the handoff flow above. |
 | `CORS_ALLOWED_ORIGINS` | no | — | Comma-separated exact origins. Empty disables CORS. |
+| `TRUSTED_PROXIES` | no | — | Comma-separated IP addresses and CIDR prefixes of the reverse proxies whose `X-Forwarded-For` is believed. Empty believes no forwarding header, which is right when clients connect directly; behind a proxy it rate limits every anonymous client as one. `X-Real-IP` and `True-Client-IP` are never read. Unlike the numbers here, an entry that cannot be read stops startup. |
 | `RATE_LIMIT_RPS` | no | `5` | Per-key budget: per user when authenticated, per IP otherwise. Covers every route except the two probes and `/auth/verify`. |
 | `RATE_LIMIT_BURST` | no | `20` | Instantaneous allowance. |
 | `VERIFY_RATE_LIMIT_RPS` | no | `2000` | `/auth/verify`'s own budget, independent of the two above. It is unauthenticated by design so it always keys on IP — and that IP is a whole downstream service calling once per inbound request, not one person. Sized as an abuse backstop, not a capacity limit. |
@@ -373,7 +374,8 @@ present. A missing required variable fails startup by name.
 | `AMQP_URL` | no | _(unset)_ | RabbitMQ broker to announce token events on, so forum and chat can close a suspended, revoked or deleted token's sockets at once. Unset, nothing is published. An unreachable broker does not stop the service: events wait in the `outbox_events` table. |
 
 Optional variables fall back to their default when unset **or unparsable**, so
-a typo in a number is silently the default.
+a typo in a number is silently the default. `TRUSTED_PROXIES` is the
+exception: no default is safe to fall back to, so a typo there stops startup.
 
 ### Deploying
 
@@ -384,6 +386,20 @@ The `Dockerfile` produces a static binary in a distroless image (~37 MB,
 docker build --build-arg VERSION="$(git rev-parse --short HEAD)" -t nograph-auth .
 ```
 
+The same `Dockerfile` has a `migrations` stage: the schema migrations in a
+`migrate/migrate` image, for a runtime that cannot mount this directory, such
+as Kubernetes running it as an init container. Both images run as a numeric,
+non-root user, which is what lets Kubernetes' `runAsNonRoot` check them.
+
+```sh
+docker build --target migrations -t nograph-auth-migrations .
+docker run --rm nograph-auth-migrations -path=/migrations -database "$DATABASE_URL" up
+```
+
+[`deploy/build-images.sh`](../../deploy/build-images.sh) builds all six
+images (each service and its migrations) for a given architecture, tagged
+with the commit they come from.
+
 | Probe | Path | Behaviour |
 | --- | --- | --- |
 | Liveness | `GET /healthz` | Touches nothing. Stays 200 through a database outage — restarting a replica for that would not help. |
@@ -392,8 +408,10 @@ docker build --build-arg VERSION="$(git rev-parse --short HEAD)" -t nograph-auth
 Replicas are stateless and interchangeable: rate-limit budgets and the token
 cache live in Redis, so point every replica at the same Redis and Postgres and
 a revocation takes effect everywhere at once. Shutdown drains in-flight
-requests on `SIGTERM`. Run it behind something that terminates TLS and sets
-`X-Forwarded-For`, which is what rate limiting keys on.
+requests on `SIGTERM`. Run it behind something that terminates TLS and appends
+the client's address to `X-Forwarded-For`, and list that proxy in
+`TRUSTED_PROXIES`: rate limiting keys anonymous requests on the client's
+address, and only a trusted proxy's word for it counts.
 
 With `AMQP_URL` set, a suspension, revocation or deletion is also announced
 through RabbitMQ, on the `nograph.auth` exchange, so that the forum and chat
