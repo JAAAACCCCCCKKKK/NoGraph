@@ -1,13 +1,13 @@
-# Keep Go sources LF in the working tree on every platform: CI enforces gofmt,
-# and a CRLF checkout makes gofmt report every file as unformatted.
-*.go text eol=lf
-*.mod text eol=lf
-*.sum text eol=lf
-*.yml text eol=lf
-*.yaml text eol=lf
-*.md text eol=lf
-*.work text eol=lf
-*.proto text eol=lf
-*.sql text eol=lf
-*.py text eol=lf
-Dockerfile text eol=lf
+# Every text file is LF, in the repository and in every checkout, whatever
+# core.autocrlf says (Git for Windows sets it to true). CI enforces gofmt,
+# which reports a CRLF Go file as unformatted, and the shell scripts and
+# Dockerfiles run on Linux, where a stray CR breaks them. Editors and tools on
+# Windows read LF without complaint.
+#
+# text=auto leaves alone whatever Git detects as binary.
+* text=auto eol=lf
+
+# Binary, whatever their content looks like.
+*.png binary
+*.jpg binary
+*.ico binary
