@@ -34,7 +34,7 @@ RUN CGO_ENABLED=0 GOOS=$TARGETOS GOARCH=$TARGETARCH go build \
 # it with --target migrations; without --target a build still produces the
 # service, which is the last stage. It runs as migrate does:
 #   docker run --rm <image> -path=/migrations -database=postgres://... up
-FROM migrate/migrate:v4.19.0 AS migrations
+FROM migrate/migrate:v4.20.1 AS migrations
 
 COPY migrations /migrations
 
