@@ -20,7 +20,6 @@ resources:
   - ingress.yaml
   - networkpolicy.yaml
   - backup.yaml
-  - traefik.yaml
 
 # Everything goes into the nograph namespace, except what names a namespace
 # itself: Traefik's configuration, which K3s reads from kube-system. (The

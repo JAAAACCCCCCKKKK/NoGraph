@@ -12,7 +12,7 @@ metadata:
     traefik.ingress.kubernetes.io/router.tls: "true"
     # letsencrypt-staging until all three hosts have a certificate, then
     # letsencrypt. README.md, "Certificates".
-    traefik.ingress.kubernetes.io/router.tls.certresolver: letsencrypt-staging
+    traefik.ingress.kubernetes.io/router.tls.certresolver: letsencrypt
 spec:
   ingressClassName: traefik
   rules:
