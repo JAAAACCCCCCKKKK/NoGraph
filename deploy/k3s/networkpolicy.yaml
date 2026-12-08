@@ -1,0 +1,158 @@
+# Who may open a connection to whom in the nograph namespace. K3s enforces
+# NetworkPolicy with its embedded controller. The first policy closes every
+# pod to all incoming connections; each after it opens one path. Outgoing
+# connections are not restricted: auth calls GitHub, the backup calls S3.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: default-deny-ingress
+spec:
+  podSelector: {}
+  policyTypes: [Ingress]
+---
+# The three HTTP APIs, from Traefik only: TRUSTED_PROXIES believes the
+# X-Forwarded-For of any pod, so no other pod may connect to them.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: http-from-traefik
+spec:
+  podSelector:
+    matchExpressions:
+      - key: app.kubernetes.io/name
+        operator: In
+        values: [auth, forum, chat]
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: traefik
+      ports:
+        - port: 8080
+          protocol: TCP
+---
+# auth's gRPC verifies tokens for anyone who asks, unauthenticated: forum
+# and chat only.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: auth-grpc
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: auth
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        - podSelector:
+            matchExpressions:
+              - key: app.kubernetes.io/name
+                operator: In
+                values: [forum, chat]
+      ports:
+        - port: 9090
+          protocol: TCP
+---
+# forum's gRPC: chat only. It checks INTERNAL_GRPC_SECRET as well.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: forum-grpc
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: forum
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: chat
+      ports:
+        - port: 9090
+          protocol: TCP
+---
+# chat's gRPC: forum only. It checks INTERNAL_GRPC_SECRET as well.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: chat-grpc
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: chat
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: forum
+      ports:
+        - port: 9090
+          protocol: TCP
+---
+# Postgres: the three services (their migrations run in the same pods) and
+# the nightly backup.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: postgres
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: postgres
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        - podSelector:
+            matchExpressions:
+              - key: app.kubernetes.io/name
+                operator: In
+                values: [auth, forum, chat, postgres-backup]
+      ports:
+        - port: 5432
+          protocol: TCP
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: redis
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: redis
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        - podSelector:
+            matchExpressions:
+              - key: app.kubernetes.io/name
+                operator: In
+                values: [auth, forum, chat]
+      ports:
+        - port: 6379
+          protocol: TCP
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: rabbitmq
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: rabbitmq
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        - podSelector:
+            matchExpressions:
+              - key: app.kubernetes.io/name
+                operator: In
+                values: [auth, forum, chat]
+      ports:
+        - port: 5672
+          protocol: TCP

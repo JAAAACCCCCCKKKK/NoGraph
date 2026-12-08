@@ -1,0 +1,185 @@
+# auth: issues and verifies tokens. HTTP on 8080 through Traefik; gRPC on
+# 9090 for forum and chat only, since it is unauthenticated.
+apiVersion: v1
+kind: Service
+metadata:
+  name: auth
+  labels:
+    app.kubernetes.io/name: auth
+spec:
+  selector:
+    app.kubernetes.io/name: auth
+  ports:
+    - name: http
+      port: 8080
+      targetPort: http
+    - name: grpc
+      port: 9090
+      targetPort: grpc
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: auth
+  labels:
+    app.kubernetes.io/name: auth
+spec:
+  replicas: 1
+  # The new pod is ready before the old one stops, so an upgrade drops no
+  # request. Its migrations run while the old pod still serves.
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxSurge: 1
+      maxUnavailable: 0
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: auth
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: auth
+    spec:
+      enableServiceLinks: false
+      automountServiceAccountToken: false
+      # preStop's 5s, then the service's own 10s to drain HTTP and gRPC and
+      # 3s more for the token-event relay to send what those requests
+      # recorded, with room to spare.
+      terminationGracePeriodSeconds: 30
+      securityContext:
+        runAsNonRoot: true
+        seccompProfile:
+          type: RuntimeDefault
+      initContainers:
+        # Waits rather than failing, so that migrate below is not restarted
+        # with a growing back-off while Postgres starts beside it, as after
+        # a reboot - or while K3s's network-policy controller catches up with
+        # this new pod, which takes a few seconds, during which Postgres
+        # refuses its connections.
+        - name: wait-for-postgres
+          image: postgres # tag: kustomization.yaml
+          command: [sh, -c, "until pg_isready -q -h postgres -p 5432; do sleep 2; done"]
+          resources:
+            requests:
+              cpu: 10m
+              memory: 16Mi
+            limits:
+              memory: 64Mi
+          securityContext:
+            runAsUser: 70
+            runAsGroup: 70
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: [ALL]
+        # golang-migrate locks the database while it works, so two pods
+        # starting at once take turns.
+        - name: migrate
+          image: ghcr.io/jaaaacccccckkkk/nograph-auth-migrations # tag: kustomization.yaml
+          args: [-path=/migrations, -database=$(DATABASE_URL), up]
+          env:
+            - name: POSTGRES_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: nograph-secrets
+                  key: POSTGRES_PASSWORD
+            - name: DATABASE_URL
+              value: postgres://nograph:$(POSTGRES_PASSWORD)@postgres:5432/nograph_auth?sslmode=disable
+          resources:
+            requests:
+              cpu: 10m
+              memory: 32Mi
+            limits:
+              memory: 128Mi
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: [ALL]
+      containers:
+        - name: auth
+          image: ghcr.io/jaaaacccccckkkk/nograph-auth # tag: kustomization.yaml
+          envFrom:
+            - configMapRef:
+                name: nograph-config
+          env:
+            # Interpolated into the URLs below, which is why both passwords
+            # are hex: nothing in them needs escaping in a URL.
+            - name: POSTGRES_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: nograph-secrets
+                  key: POSTGRES_PASSWORD
+            - name: RABBITMQ_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: nograph-secrets
+                  key: RABBITMQ_PASSWORD
+            - name: DATABASE_URL
+              value: postgres://nograph:$(POSTGRES_PASSWORD)@postgres:5432/nograph_auth?sslmode=disable
+            # Each service its own Redis database, as in docker-compose.yml.
+            - name: REDIS_URL
+              value: redis://redis:6379/0
+            - name: AMQP_URL
+              value: amqp://nograph:$(RABBITMQ_PASSWORD)@rabbitmq:5672/
+            - name: GITHUB_CLIENT_ID
+              valueFrom:
+                secretKeyRef:
+                  name: nograph-secrets
+                  key: GITHUB_CLIENT_ID
+            - name: GITHUB_CLIENT_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: nograph-secrets
+                  key: GITHUB_CLIENT_SECRET
+            # Optional: delete it from secrets.env once the first account
+            # exists, and apply again.
+            - name: FIRST_SUPERUSER_GITHUB_EMAIL
+              valueFrom:
+                secretKeyRef:
+                  name: nograph-secrets
+                  key: FIRST_SUPERUSER_GITHUB_EMAIL
+                  optional: true
+            # The Go runtime collects harder as it nears the container's
+            # limit, rather than being killed at it.
+            - name: GOMEMLIMIT
+              valueFrom:
+                resourceFieldRef:
+                  resource: limits.memory
+          ports:
+            - name: http
+              containerPort: 8080
+            - name: grpc
+              containerPort: 9090
+          # /readyz checks Postgres and Redis; /healthz checks nothing, so an
+          # outage of either takes the pod out of service without having it
+          # restarted.
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: http
+            periodSeconds: 10
+            timeoutSeconds: 3
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            periodSeconds: 20
+            timeoutSeconds: 3
+          # Traefik and the Service stop sending new requests a moment after
+          # the pod starts terminating; until then it keeps serving them.
+          lifecycle:
+            preStop:
+              sleep:
+                seconds: 5
+          resources:
+            requests:
+              cpu: 50m
+              memory: 64Mi
+            limits:
+              memory: 256Mi
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: [ALL]

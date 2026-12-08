@@ -1,0 +1,109 @@
+# NoGraph on a single-node K3s cluster, one Pod per component, in the
+# nograph namespace. README.md beside this file covers the first deploy,
+# upgrades, certificates and backups.
+#
+#   cp deploy/k3s/secrets.env.example deploy/k3s/secrets.env   # fill it in
+#   kubectl apply -k deploy/k3s
+
+resources:
+  - namespace.yaml
+  - storageclass.yaml
+  # The postgres-init ConfigMap, generated from the init.sql that
+  # docker-compose.yml mounts as well.
+  - ../postgres
+  - postgres.yaml
+  - redis.yaml
+  - rabbitmq.yaml
+  - auth.yaml
+  - forum.yaml
+  - chat.yaml
+  - ingress.yaml
+  - networkpolicy.yaml
+  - backup.yaml
+  - traefik.yaml
+
+# Everything goes into the nograph namespace, except what names a namespace
+# itself: Traefik's configuration, which K3s reads from kube-system. (The
+# plain `namespace:` field would move that one too.)
+transformers:
+  - |-
+    apiVersion: builtin
+    kind: NamespaceTransformer
+    metadata:
+      name: nograph-namespace
+      namespace: nograph
+    unsetOnly: true
+
+labels:
+  - pairs:
+      app.kubernetes.io/part-of: nograph
+
+# Settings every service reads, or that are simply not secret. Each
+# Deployment adds what differs between them - its database, its Redis
+# database - and the secrets it needs.
+#
+# Not set, deliberately: CORS_ALLOWED_ORIGINS, because no browser front end
+# calls these APIs; SPA_REDIRECT_URL, so that auth's OAuth callback shows the
+# token as JSON for the CLI to take.
+configMapGenerator:
+  - name: nograph-config
+    literals:
+      - APP_ENV=production
+      - PORT=8080
+      - GRPC_PORT=9090
+      # https, which is also what makes auth mark its cookies Secure.
+      - PUBLIC_BASE_URL=https://auth.nograph.cc
+      # K3s's pod network, Traefik among it. Only Traefik may reach the HTTP
+      # ports (networkpolicy.yaml), so this trusts its X-Forwarded-For alone.
+      - TRUSTED_PROXIES=10.42.0.0/16
+      - AUTH_GRPC_ADDR=auth:9090
+      - FORUM_GRPC_ADDR=forum:9090
+      - CHAT_GRPC_ADDR=chat:9090
+  - name: rabbitmq-config
+    files:
+      - 30-nograph.conf=rabbitmq.conf
+
+# From secrets.env, which git ignores: copy secrets.env.example. Applying
+# fails while it is missing, rather than starting anything without secrets.
+secretGenerator:
+  # Its name carries a hash of its contents, so a change to secrets.env
+  # rolls the services onto the new values.
+  - name: nograph-secrets
+    envs:
+      - secrets.env
+  # The same values under a fixed name, for Postgres and RabbitMQ: each reads
+  # its password only when its volume is first initialised, so a change to
+  # secrets.env - dropping FIRST_SUPERUSER_GITHUB_EMAIL, say - has no reason
+  # to restart them, and with a new name it would.
+  - name: nograph-secrets-bootstrap
+    envs:
+      - secrets.env
+    options:
+      disableNameSuffixHash: true
+
+images:
+  # The six NoGraph images, tagged by deploy/build-images.sh with the commit
+  # they were built from. All six move together; README.md has the command.
+  - name: ghcr.io/jaaaacccccckkkk/nograph-auth
+    newTag: 25f4c9951d47
+  - name: ghcr.io/jaaaacccccckkkk/nograph-auth-migrations
+    newTag: 25f4c9951d47
+  - name: ghcr.io/jaaaacccccckkkk/nograph-forum
+    newTag: 25f4c9951d47
+  - name: ghcr.io/jaaaacccccckkkk/nograph-forum-migrations
+    newTag: 25f4c9951d47
+  - name: ghcr.io/jaaaacccccckkkk/nograph-chat
+    newTag: 25f4c9951d47
+  - name: ghcr.io/jaaaacccccckkkk/nograph-chat-migrations
+    newTag: 25f4c9951d47
+  # Third-party images, pinned to a release so that a restart never brings a
+  # different one. Bump them deliberately: Postgres within 17 only, RabbitMQ
+  # one minor release at a time.
+  - name: postgres
+    newTag: 17.12-alpine
+  - name: rabbitmq
+    newTag: 4.4.1-alpine
+  - name: redis
+    newTag: 7.4.12-alpine
+  - name: amazon/aws-cli
+    newTag: 2.43.4

@@ -1,0 +1,8 @@
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: nograph
+  labels:
+    # Refuse any pod that could run as root, escalate privileges, keep a
+    # capability or mount the host. Every pod here is written to pass.
+    pod-security.kubernetes.io/enforce: restricted

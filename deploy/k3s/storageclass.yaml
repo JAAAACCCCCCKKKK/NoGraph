@@ -1,0 +1,14 @@
+# K3s's own local-path storage, keeping its directory when the claim goes.
+#
+# K3s's local-path class deletes a volume's directory once its claim is
+# deleted, and deleting the nograph namespace deletes every claim in it. With
+# this class the directory stays under /var/lib/rancher/k3s/storage and the
+# volume shows as Released, so a mistaken delete loses no data. The price is
+# clearing a volume up by hand when it really is no longer wanted.
+apiVersion: storage.k8s.io/v1
+kind: StorageClass
+metadata:
+  name: local-path-retain
+provisioner: rancher.io/local-path
+reclaimPolicy: Retain
+volumeBindingMode: WaitForFirstConsumer

@@ -27,7 +27,7 @@ services:
       - postgres-data:/var/lib/postgresql/data
       # Creates the forum and chat databases alongside auth's. Runs only when
       # the volume is first initialised.
-      - ./deploy/postgres-init.sql:/docker-entrypoint-initdb.d/10-databases.sql:ro
+      - ./deploy/postgres/init.sql:/docker-entrypoint-initdb.d/10-databases.sql:ro
     healthcheck:
       # -U matters: pg_isready defaults to the host user, which does not
       # exist in this image. -d nograph_chat because that database is created

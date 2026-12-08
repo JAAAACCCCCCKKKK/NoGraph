@@ -1,0 +1,129 @@
+# RabbitMQ: auth's token events, the forum's notifications and its
+# thread.deleted events.
+#
+# It holds work, not just messages in flight: forum.auth-events and
+# chat.auth-events keep the token deletions their service has not yet
+# cleaned up after, chat.notifications and chat.thread-events what chat has
+# not yet stored or applied, and each .dead queue what was given up on. Hence
+# a volume, and a fixed node name.
+apiVersion: v1
+kind: Service
+metadata:
+  name: rabbitmq
+  labels:
+    app.kubernetes.io/name: rabbitmq
+spec:
+  # Headless: the StatefulSet's governing service, and the name clients
+  # connect to, which resolves to the pod only once it is ready.
+  clusterIP: None
+  selector:
+    app.kubernetes.io/name: rabbitmq
+  ports:
+    - name: amqp
+      port: 5672
+      targetPort: amqp
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: rabbitmq
+  labels:
+    app.kubernetes.io/name: rabbitmq
+spec:
+  serviceName: rabbitmq
+  replicas: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: rabbitmq
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: rabbitmq
+    spec:
+      # The broker keeps its data under a directory named after its node,
+      # rabbit@<hostname>, and a StatefulSet's pod is always called
+      # rabbitmq-0. A Deployment's pod would get a new name each time, and
+      # the broker would start empty beside the old node's queues.
+      enableServiceLinks: false
+      automountServiceAccountToken: false
+      # Long enough for the quorum queues to be shut down cleanly.
+      terminationGracePeriodSeconds: 60
+      securityContext:
+        runAsNonRoot: true
+        # The image's rabbitmq user.
+        runAsUser: 100
+        runAsGroup: 101
+        fsGroup: 101
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: rabbitmq
+          image: rabbitmq # tag: kustomization.yaml
+          env:
+            # Both read only when the volume is first initialised, to create
+            # the one user; the default guest user is then never created.
+            # Hence the fixed-name Secret: see kustomization.yaml.
+            - name: RABBITMQ_DEFAULT_USER
+              value: nograph
+            - name: RABBITMQ_DEFAULT_PASS
+              valueFrom:
+                secretKeyRef:
+                  name: nograph-secrets-bootstrap
+                  key: RABBITMQ_PASSWORD
+          ports:
+            - name: amqp
+              containerPort: 5672
+          startupProbe:
+            tcpSocket:
+              port: amqp
+            periodSeconds: 5
+            failureThreshold: 60
+          readinessProbe:
+            tcpSocket:
+              port: amqp
+            periodSeconds: 10
+          # Each run of the CLI starts an Erlang VM of its own, so this one
+          # runs seldom.
+          livenessProbe:
+            exec:
+              command: [rabbitmq-diagnostics, -q, ping]
+            periodSeconds: 60
+            timeoutSeconds: 30
+            failureThreshold: 3
+          resources:
+            requests:
+              cpu: 100m
+              memory: 256Mi
+            # rabbitmq.conf tells the broker this figure: change both.
+            limits:
+              memory: 512Mi
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: [ALL]
+          volumeMounts:
+            - name: data
+              mountPath: /var/lib/rabbitmq
+            # One file into conf.d, beside the image's own defaults.
+            - name: config
+              mountPath: /etc/rabbitmq/conf.d/30-nograph.conf
+              subPath: 30-nograph.conf
+              readOnly: true
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: config
+          configMap:
+            name: rabbitmq-config
+        - name: tmp
+          emptyDir: {}
+  volumeClaimTemplates:
+    - metadata:
+        name: data
+      spec:
+        accessModes: [ReadWriteOnce]
+        storageClassName: local-path-retain
+        resources:
+          requests:
+            storage: 2Gi

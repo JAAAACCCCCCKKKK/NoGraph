@@ -1,0 +1,48 @@
+# One host per service: forum and chat both serve /ws, and every service's
+# routes start at the root, so they cannot share a host split by path.
+#
+# HTTPS only, with a certificate per host from the resolver named below
+# (traefik.yaml). WebSocket upgrades pass through Traefik as they are.
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: nograph
+  annotations:
+    traefik.ingress.kubernetes.io/router.entrypoints: websecure
+    traefik.ingress.kubernetes.io/router.tls: "true"
+    # letsencrypt-staging until all three hosts have a certificate, then
+    # letsencrypt. README.md, "Certificates".
+    traefik.ingress.kubernetes.io/router.tls.certresolver: letsencrypt-staging
+spec:
+  ingressClassName: traefik
+  rules:
+    - host: auth.nograph.cc
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: auth
+                port:
+                  name: http
+    - host: forum.nograph.cc
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: forum
+                port:
+                  name: http
+    - host: chat.nograph.cc
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: chat
+                port:
+                  name: http

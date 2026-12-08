@@ -1,0 +1,163 @@
+# Nightly backup: each of the three databases dumped with pg_dump -Fc and
+# put into the S3 bucket under daily/<time>/<database>.dump, and on Sundays
+# under weekly/<time>/ as well. The bucket's lifecycle rules expire daily/
+# after 7 days and weekly/ after 28, so nothing here deletes anything - the
+# IAM user may only PutObject.
+#
+# Restoring one, into a database that exists and is empty:
+#   pg_restore -d <database> --no-owner <file>
+#
+# Run one now, as at the first deploy:
+#   kubectl -n nograph create job --from=cronjob/postgres-backup backup-$(date +%s)
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: postgres-backup
+  labels:
+    app.kubernetes.io/name: postgres-backup
+spec:
+  schedule: "0 3 * * *"
+  timeZone: Etc/UTC
+  concurrencyPolicy: Forbid
+  # A run missed because the node was down at 03:00 still happens if it
+  # comes back within the hour.
+  startingDeadlineSeconds: 3600
+  successfulJobsHistoryLimit: 3
+  failedJobsHistoryLimit: 3
+  jobTemplate:
+    spec:
+      backoffLimit: 2
+      activeDeadlineSeconds: 1800
+      template:
+        metadata:
+          labels:
+            app.kubernetes.io/name: postgres-backup
+        spec:
+          # A fresh pod for each attempt: the dump is redone along with the
+          # upload, rather than an old dump being uploaded again.
+          restartPolicy: Never
+          enableServiceLinks: false
+          automountServiceAccountToken: false
+          securityContext:
+            runAsNonRoot: true
+            seccompProfile:
+              type: RuntimeDefault
+          initContainers:
+            # The same image as the server, so pg_dump is never older than
+            # the database it reads.
+            - name: dump
+              image: postgres # tag: kustomization.yaml
+              command:
+                - sh
+                - -euc
+                - |
+                  # K3s lets a new pod's connections through only once its
+                  # network-policy controller has caught up with the pod, a
+                  # few seconds after it starts; until then Postgres refuses
+                  # them. A minute at most, then pg_dump says what is wrong.
+                  for i in $(seq 30); do pg_isready -q && break; sleep 2; done
+                  date -u +%Y%m%dT%H%M%SZ > /backup/stamp
+                  date -u +%u > /backup/weekday
+                  for db in nograph_auth nograph_forum nograph_chat; do
+                    pg_dump -Fc -d "$db" -f "/backup/$db.dump"
+                    # Reads the archive's table of contents back: a dump
+                    # cut short fails here rather than in a restore.
+                    pg_restore --list "/backup/$db.dump" > /dev/null
+                    echo "dumped $db: $(wc -c < "/backup/$db.dump") bytes"
+                  done
+              env:
+                - name: PGHOST
+                  value: postgres
+                - name: PGUSER
+                  value: nograph
+                - name: PGPASSWORD
+                  valueFrom:
+                    secretKeyRef:
+                      name: nograph-secrets
+                      key: POSTGRES_PASSWORD
+              resources:
+                requests:
+                  cpu: 50m
+                  memory: 64Mi
+                limits:
+                  memory: 256Mi
+              securityContext:
+                runAsUser: 70
+                runAsGroup: 70
+                allowPrivilegeEscalation: false
+                readOnlyRootFilesystem: true
+                capabilities:
+                  drop: [ALL]
+              volumeMounts:
+                - name: backup
+                  mountPath: /backup
+          containers:
+            - name: upload
+              image: amazon/aws-cli # tag: kustomization.yaml
+              command:
+                - bash
+                - -euo
+                - pipefail
+                - -c
+                - |
+                  stamp=$(cat /backup/stamp)
+                  prefixes=daily
+                  # Sunday: the same files go under weekly/ too. The IAM
+                  # user cannot copy within the bucket, so they are sent
+                  # twice.
+                  if [ "$(cat /backup/weekday)" = 7 ]; then prefixes="daily weekly"; fi
+                  for prefix in $prefixes; do
+                    for file in /backup/*.dump; do
+                      key="$prefix/$stamp/$(basename "$file")"
+                      # put-object, one request, needs nothing beyond
+                      # s3:PutObject.
+                      aws s3api put-object --bucket "$BACKUP_S3_BUCKET" --key "$key" --body "$file" > /dev/null
+                      echo "uploaded s3://$BACKUP_S3_BUCKET/$key"
+                    done
+                  done
+              env:
+                - name: BACKUP_S3_BUCKET
+                  valueFrom:
+                    secretKeyRef:
+                      name: nograph-secrets
+                      key: BACKUP_S3_BUCKET
+                - name: AWS_ACCESS_KEY_ID
+                  valueFrom:
+                    secretKeyRef:
+                      name: nograph-secrets
+                      key: AWS_ACCESS_KEY_ID
+                - name: AWS_SECRET_ACCESS_KEY
+                  valueFrom:
+                    secretKeyRef:
+                      name: nograph-secrets
+                      key: AWS_SECRET_ACCESS_KEY
+                - name: AWS_DEFAULT_REGION
+                  value: eu-west-2
+                # The image's user is root; this one has no home of its own.
+                - name: HOME
+                  value: /tmp
+              resources:
+                requests:
+                  cpu: 50m
+                  memory: 128Mi
+                limits:
+                  memory: 512Mi
+              securityContext:
+                runAsUser: 65534
+                runAsGroup: 65534
+                allowPrivilegeEscalation: false
+                readOnlyRootFilesystem: true
+                capabilities:
+                  drop: [ALL]
+              volumeMounts:
+                - name: backup
+                  mountPath: /backup
+                  readOnly: true
+                - name: tmp
+                  mountPath: /tmp
+          volumes:
+            - name: backup
+              emptyDir:
+                sizeLimit: 2Gi
+            - name: tmp
+              emptyDir: {}

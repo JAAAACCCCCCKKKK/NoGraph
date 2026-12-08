@@ -1,0 +1,137 @@
+# Postgres: one server holding the three services' databases, nograph_auth,
+# nograph_forum and nograph_chat.
+apiVersion: v1
+kind: Service
+metadata:
+  name: postgres
+  labels:
+    app.kubernetes.io/name: postgres
+spec:
+  # Headless: the StatefulSet's governing service, and the name clients
+  # connect to, which resolves to the pod only once it is ready.
+  clusterIP: None
+  selector:
+    app.kubernetes.io/name: postgres
+  ports:
+    - name: postgres
+      port: 5432
+      targetPort: postgres
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: postgres
+  labels:
+    app.kubernetes.io/name: postgres
+spec:
+  serviceName: postgres
+  replicas: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: postgres
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: postgres
+    spec:
+      enableServiceLinks: false
+      automountServiceAccountToken: false
+      # The image stops with SIGINT, a fast shutdown: open connections are
+      # cut, and the checkpoint written before exit needs a moment on a
+      # busy database. Killed instead, it recovers from its WAL on start.
+      terminationGracePeriodSeconds: 60
+      securityContext:
+        runAsNonRoot: true
+        # The image's postgres user. Started as root the entrypoint would
+        # switch to it itself; started as it, nothing needs root at all.
+        runAsUser: 70
+        runAsGroup: 70
+        fsGroup: 70
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: postgres
+          image: postgres # tag: kustomization.yaml
+          env:
+            - name: POSTGRES_USER
+              value: nograph
+            # Created by the image; init.sql creates the other two.
+            - name: POSTGRES_DB
+              value: nograph_auth
+            # Read only when the volume is first initialised, hence the
+            # fixed-name Secret: see kustomization.yaml.
+            - name: POSTGRES_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: nograph-secrets-bootstrap
+                  key: POSTGRES_PASSWORD
+            # A directory below the mount point: initdb insists on owning
+            # its directory outright, and the volume's root is not ours.
+            - name: PGDATA
+              value: /var/lib/postgresql/data/pgdata
+          ports:
+            - name: postgres
+              containerPort: 5432
+          # Over TCP on purpose: while the image initialises a new volume
+          # its server listens on the Unix socket only, so this passes once
+          # the init scripts have run and the real server is up.
+          startupProbe:
+            exec:
+              command: [pg_isready, -q, -h, 127.0.0.1, -p, "5432"]
+            periodSeconds: 5
+            # Up to ten minutes: a first start initialises the volume, and a
+            # start after a hard stop replays the WAL.
+            failureThreshold: 120
+          readinessProbe:
+            exec:
+              command: [pg_isready, -q, -h, 127.0.0.1, -p, "5432"]
+            periodSeconds: 10
+            timeoutSeconds: 5
+          livenessProbe:
+            exec:
+              command: [pg_isready, -q, -h, 127.0.0.1, -p, "5432"]
+            periodSeconds: 30
+            timeoutSeconds: 10
+            failureThreshold: 4
+          resources:
+            requests:
+              cpu: 100m
+              memory: 256Mi
+            limits:
+              memory: 1Gi
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: [ALL]
+          volumeMounts:
+            - name: data
+              mountPath: /var/lib/postgresql/data
+            - name: init
+              mountPath: /docker-entrypoint-initdb.d
+              readOnly: true
+            # The Unix socket and lock file, and scratch space: the rest of
+            # the filesystem is read-only.
+            - name: run
+              mountPath: /var/run/postgresql
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: init
+          configMap:
+            name: postgres-init
+        - name: run
+          emptyDir: {}
+        - name: tmp
+          emptyDir: {}
+  volumeClaimTemplates:
+    - metadata:
+        name: data
+      spec:
+        accessModes: [ReadWriteOnce]
+        storageClassName: local-path-retain
+        resources:
+          requests:
+            # local-path does not enforce a size; this is a statement of
+            # what is expected, out of a 40 GiB disk.
+            storage: 10Gi

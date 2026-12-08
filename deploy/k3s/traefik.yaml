@@ -1,0 +1,48 @@
+# Traefik, which K3s installs itself from a Helm chart, is configured by
+# giving that chart values through this object; K3s re-installs the chart
+# whenever it changes. It stays in kube-system, beside the chart.
+apiVersion: helm.cattle.io/v1
+kind: HelmChartConfig
+metadata:
+  name: traefik
+  namespace: kube-system
+spec:
+  valuesContent: |-
+    # Two Let's Encrypt resolvers; ingress.yaml picks one. Staging issues
+    # certificates no browser trusts, under rate limits generous enough to
+    # get the configuration right; production then issues the real ones.
+    # Both answer the HTTP-01 challenge on port 80, so DNS must already
+    # point at this server. No contact address: Let's Encrypt no longer
+    # sends expiry mail, and Traefik renews on its own well before expiry.
+    certificatesResolvers:
+      letsencrypt-staging:
+        acme:
+          caServer: https://acme-staging-v02.api.letsencrypt.org/directory
+          storage: /data/acme.json
+          httpChallenge:
+            entryPoint: web
+      letsencrypt:
+        acme:
+          caServer: https://acme-v02.api.letsencrypt.org/directory
+          storage: /data/acme.json
+          httpChallenge:
+            entryPoint: web
+    # Keeps acme.json - the account and its certificates - across restarts,
+    # rather than asking for every certificate again each time.
+    persistence:
+      enabled: true
+      size: 128Mi
+    ports:
+      web:
+        # Plain HTTP serves nothing but the challenge above and a redirect.
+        redirections:
+          entryPoint:
+            to: websecure
+            scheme: https
+            permanent: true
+    service:
+      spec:
+        # Delivers each connection to Traefik with the client's own address
+        # rather than the node's, which X-Forwarded-For then carries to the
+        # services: their rate limits key on it.
+        externalTrafficPolicy: Local

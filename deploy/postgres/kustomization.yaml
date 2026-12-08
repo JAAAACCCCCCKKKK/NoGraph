@@ -1,0 +1,8 @@
+# The database bootstrap as a ConfigMap, for deploy/k3s, which lists this
+# directory among its resources. It lives here rather than there because
+# kustomize reads no file outside a kustomization's own directory, and
+# docker-compose.yml mounts init.sql from here too: one copy for both.
+configMapGenerator:
+  - name: postgres-init
+    files:
+      - 10-databases.sql=init.sql
