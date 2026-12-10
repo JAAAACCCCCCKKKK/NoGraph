@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
-import _thread
+import codecs
+import queue
 import shlex
+import sys
 import threading
-from typing import Any
+from contextlib import suppress
+from typing import Any, TextIO
 
 import click
 
@@ -311,6 +314,13 @@ class RoomView:
             self.last_seen = m["id"]
         click.echo(message_line(m, self.names))
 
+    def skip_to_newest(self) -> None:
+        """Take the newest message as seen without printing it: where --history 0 starts."""
+        page = self.app.client().get("chat", f"/rooms/{self.room_id}/messages", params={"limit": 1})
+        for m in page.get("messages", []):
+            with self.lock:
+                self.last_seen = max(self.last_seen, m["id"])
+
     def catch_up(self, limit: int) -> None:
         """Print what arrived since the last message seen, at most limit of the newest."""
         page = self.app.client().get(
@@ -371,13 +381,12 @@ def attach(app: App, room: str, backlog: int) -> None:
 
     Lines you type are sent as messages. /who lists the members, /quit (or
     Ctrl+C) leaves. If the connection drops it reconnects and shows what was
-    missed.
+    missed. If the token is suspended, revoked or deleted, it stops and says so.
     """
     token = app.require_token()
     room_id = resolve_room(app, room)
     info = app.client().get("chat", f"/rooms/{room_id}")
     view = RoomView(app, room_id)
-    failure: list[BaseException] = []
     tty = is_tty()
     if tty:
         enable_terminal_sequences()
@@ -385,45 +394,91 @@ def attach(app: App, room: str, backlog: int) -> None:
     click.secho(f"── {room_label(info)} ({room_id}) ── type to send, /quit to leave", bold=True)
     if backlog:
         view.catch_up(backlog)
+    else:
+        view.skip_to_newest()
 
     def on_open(_sock: Any, _actor: str, reconnected: bool) -> None:
         if reconnected:
             note("· reconnected")
-            view.catch_up(100)
+        # On the first connection too: a message sent after the read above
+        # but before the socket opened reaches neither, and would never show.
+        view.catch_up(100)
+
+    # Typed lines and the socket ending both arrive here, so the main thread
+    # is never stuck waiting for one while the other happens.
+    events: queue.Queue[tuple[str, Any]] = queue.Queue()
 
     def listen() -> None:
         try:
             ws.run(app.cfg.url("chat"), token, on_open=on_open, on_frame=view.on_frame)
         except BaseException as e:
-            failure.append(e)
-            _thread.interrupt_main()
+            events.put(("closed", e))
 
-    threading.Thread(target=listen, daemon=True).start()
+    threading.Thread(target=listen, name="attach-socket", daemon=True).start()
+    threading.Thread(
+        target=read_lines, args=(sys.stdin, events), name="attach-stdin", daemon=True
+    ).start()
 
+    while True:
+        kind, value = next_event(events)
+        if kind == "closed":
+            raise value
+        if kind == "eof":
+            break
+        if tty:
+            # The line just typed is reprinted, formatted, when the server
+            # sends it back; erase the raw one.
+            click.echo("\x1b[1A\x1b[2K", nl=False)
+        text = value.strip()
+        if not text:
+            continue
+        if text in ("/quit", "/q", "/exit"):
+            break
+        if text == "/who":
+            view.names = names_in(app, room_id)
+            click.echo("  in the room: " + (", ".join(view.names.values()) or "(no names set)"))
+            continue
+        try:
+            app.client().post("chat", f"/rooms/{room_id}/messages", json={"body": text})
+        except CLIError as e:
+            click.secho(f"  not sent: {e}", fg="red")
+
+
+def read_lines(stream: TextIO, events: queue.Queue[tuple[str, Any]]) -> None:
+    """Put each line of stream on events as ("line", text), then ("eof", None).
+
+    It runs on a thread of its own because a main thread blocked in input()
+    cannot be woken from another thread: when the server closed the socket,
+    attach said nothing until the next Enter.
+
+    From a real file it reads the unbuffered layer. The buffered one holds a
+    lock while it waits for input, and a thread still holding that lock when
+    the program ends makes the interpreter abort at shutdown.
+    """
+    raw = getattr(getattr(stream, "buffer", None), "raw", None)
     try:
-        while True:
-            try:
-                line = input()
-            except EOFError:
-                break
-            if tty:
-                # The line just typed is reprinted, formatted, when the
-                # server sends it back; erase the raw one.
-                click.echo("\x1b[1A\x1b[2K", nl=False)
-            text = line.strip()
-            if not text:
-                continue
-            if text in ("/quit", "/q", "/exit"):
-                break
-            if text == "/who":
-                view.names = names_in(app, room_id)
-                click.echo("  in the room: " + (", ".join(view.names.values()) or "(no names set)"))
-                continue
-            try:
-                app.client().post("chat", f"/rooms/{room_id}/messages", json={"body": text})
-            except CLIError as e:
-                click.secho(f"  not sent: {e}", fg="red")
-    except KeyboardInterrupt:
-        if failure and isinstance(failure[0], CLIError):
-            raise failure[0] from None
-        raise
+        if raw is None:  # not a file: the stdin a test provides, say
+            for line in stream:
+                events.put(("line", line))
+            return
+        decoder = codecs.getincrementaldecoder(stream.encoding or "utf-8")(errors="replace")
+        pending = ""
+        while chunk := raw.read(4096):
+            *lines, pending = (pending + decoder.decode(chunk)).split("\n")
+            for line in lines:
+                events.put(("line", line))
+        pending += decoder.decode(b"", final=True)
+        if pending:
+            events.put(("line", pending))
+    except (OSError, ValueError):
+        pass  # a terminal that went away, or a closed stream: the end of input
+    finally:
+        events.put(("eof", None))
+
+
+def next_event(events: queue.Queue[tuple[str, Any]]) -> tuple[str, Any]:
+    # Waits in short steps: an untimed wait cannot be interrupted by Ctrl+C on
+    # Windows.
+    while True:
+        with suppress(queue.Empty):
+            return events.get(timeout=0.5)

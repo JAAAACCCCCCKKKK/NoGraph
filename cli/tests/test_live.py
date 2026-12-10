@@ -4,7 +4,10 @@ from __future__ import annotations
 
 import contextlib
 import json
+import os
+import queue
 import re
+import sys
 import threading
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
@@ -16,7 +19,8 @@ from websockets.sync.server import ServerConnection, serve
 from nograph_cli import ws
 from nograph_cli.api import CLIError
 from nograph_cli.app import App
-from nograph_cli.chat import RoomView
+from nograph_cli.chat import RoomView, read_lines
+from nograph_cli.main import cli
 
 from .conftest import TOKEN
 
@@ -273,6 +277,93 @@ def test_attach_sends_typed_lines_and_quits(run, fake, monkeypatch):
     assert result.exit_code == 0, result.output
     bodies = [c.body["body"] for c in fake.called("chat", "POST", f"/rooms/{ROOM}/messages")]
     assert bodies == ["hello", "world"]
+
+
+def attach_without_typing(fake, monkeypatch, url: str, *args: str) -> tuple[int | None, bool]:
+    """Run `chat attach` against the socket at url while nobody types.
+
+    Stdin is a real pipe that stays open and empty, as a terminal is while a
+    person reads; CliRunner's stdin would end at once instead. Returns the
+    exit code, and whether attach was still running when the pipe was closed
+    after 10 seconds: a command that notices only at the end of input.
+    """
+    monkeypatch.setenv("NOGRAPH_TOKEN", TOKEN)
+    monkeypatch.setenv("NOGRAPH_CHAT_URL", url)
+    r, w = os.pipe()
+    stdin = os.fdopen(r, "r", encoding="utf-8")
+    monkeypatch.setattr(sys, "stdin", stdin)
+    waited_out = threading.Event()
+
+    def end_input() -> None:
+        waited_out.set()
+        os.close(w)
+
+    watchdog = threading.Timer(10, end_input)
+    watchdog.start()
+    try:
+        code = cli.main(
+            ["chat", "attach", ROOM, *args],
+            obj=App(transport=fake.transport()),
+            standalone_mode=False,
+        )
+    finally:
+        watchdog.cancel()
+        if not waited_out.is_set():
+            os.close(w)
+        # The reader sees the end of input and stops; then its pipe can go.
+        for t in threading.enumerate():
+            if t.name == "attach-stdin":
+                t.join(5)
+        stdin.close()
+    return code, waited_out.is_set()
+
+
+def attach_routes(fake, messages: Any) -> None:
+    fake.on("chat", "GET", f"/rooms/{ROOM}", (200, {"id": ROOM, "kind": "public", "name": "Lobby"}))
+    fake.on("chat", "GET", f"/rooms/{ROOM}/members", (200, {"members": []}))
+    fake.on("chat", "GET", f"/rooms/{ROOM}/messages", messages)
+
+
+def test_attach_stops_at_once_when_the_token_is_suspended(fake, monkeypatch, capsys):
+    attach_routes(fake, (200, {"messages": [], "next_before": None}))
+    with socket_server(lambda conn, n: conn.close(4403, "suspended")) as url:
+        code, waited_out = attach_without_typing(fake, monkeypatch, url)
+    assert not waited_out, "attach noticed the closed socket only when input ended"
+    assert code == 4
+    assert "suspended or revoked" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize(("history", "shown"), [("20", ["3", "4"]), ("0", ["4"])])
+def test_attach_shows_what_was_sent_before_its_socket_opened(
+    fake, monkeypatch, capsys, history, shown
+):
+    reads: list[dict[str, str]] = []
+
+    def messages(call: Any) -> tuple[int, Any]:
+        reads.append(call.params)
+        # #4 is sent after the first read, before the socket opens: the
+        # socket never carries it, so only a read once it is open finds it.
+        newest = [message(3)] if len(reads) == 1 else [message(4), message(3)]
+        return 200, {"messages": newest, "next_before": None}
+
+    attach_routes(fake, messages)
+    with socket_server(lambda conn, n: conn.close(4401, "done")) as url:
+        code, waited_out = attach_without_typing(fake, monkeypatch, url, "--history", history)
+    assert code == 3 and not waited_out
+    assert len(reads) == 2
+    out = capsys.readouterr().out.splitlines()
+    assert [line.split("#")[-1] for line in out if "#" in line] == shown
+
+
+def test_typed_lines_are_read_from_the_unbuffered_stream():
+    r, w = os.pipe()
+    os.write(w, "héllo\r\n\nlast".encode())
+    os.close(w)
+    events: queue.Queue[tuple[str, Any]] = queue.Queue()
+    with os.fdopen(r, "r", encoding="utf-8") as stream:
+        read_lines(stream, events)
+    got = [events.get_nowait() for _ in range(events.qsize())]
+    assert got == [("line", "héllo\r"), ("line", ""), ("line", "last"), ("eof", None)]
 
 
 THREAD_ID = "0b9c0000-0000-4000-8000-000000000001"
