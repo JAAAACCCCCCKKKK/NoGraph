@@ -37,12 +37,13 @@ spec:
       size: 128Mi
     ports:
       web:
-        # Plain HTTP serves nothing but the challenge above and a redirect.
-        redirections:
-          entryPoint:
-            to: websecure
-            scheme: https
-            permanent: true
+        # Plain HTTP serves nothing but the ACME challenge and a redirect.
+        http:
+          redirections:
+            entryPoint:
+              to: websecure
+              scheme: https
+              permanent: true
     service:
       spec:
         # Delivers each connection to Traefik with the client's own address

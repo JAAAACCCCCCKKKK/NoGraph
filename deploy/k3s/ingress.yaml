@@ -3,6 +3,7 @@
 #
 # HTTPS only, with a certificate per host from the resolver named below
 # (traefik.yaml). WebSocket upgrades pass through Traefik as they are.
+# 从测试环境切到正式环境时，要删除 /data/acme.json 并重启 Traefik，否则 Traefik 会继续使用已有的测试证书
 apiVersion: networking.k8s.io/v1
 kind: Ingress
 metadata:
