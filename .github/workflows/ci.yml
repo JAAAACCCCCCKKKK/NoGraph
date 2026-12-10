@@ -159,11 +159,39 @@ jobs:
             -coverpkg=./... \
             -coverprofile=coverage.out \
             -v > test.log 2>&1; then
-            # Drop the request logger's lines; they bury the actual failure.
-            grep -vE '^[0-9]{4}/[0-9]{2}/[0-9]{2}' test.log | tail -n 150
+            # Which packages failed: the tail of the whole log alone can miss
+            # them, when one that fails early is followed by long passing ones.
+            echo "Packages:"
+            grep -E '^(ok|FAIL|\?)\s' test.log || true
+            echo
+            # Then each failing package's own output, which go test prints in
+            # one piece ending at its "FAIL <package>" line. The request
+            # logger's lines are dropped: they bury the failure. All of it is
+            # in the test-log artifact.
+            echo "Output of each failing package (its last 300 lines):"
+            grep -vE '^[0-9]{4}/[0-9]{2}/[0-9]{2}' test.log | awk '
+              { buf[n++] = $0 }
+              /^(ok|FAIL|\?)[ \t]/ {
+                if ($1 == "FAIL" && NF > 1) {
+                  print "──── " $2 " ────"
+                  for (i = (n > 300 ? n - 300 : 0); i < n; i++) print buf[i]
+                }
+                n = 0
+              }'
+            # Also any race report or panic, wherever it landed.
+            grep -nE 'WARNING: DATA RACE|^panic: |test timed out' test.log | head -n 20 || true
             exit 1
           fi
           grep -E '^(ok|FAIL)' test.log || true
+
+      - name: Upload the test log
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: test-log-${{ matrix.service }}
+          path: services/${{ matrix.service }}/test.log
+          retention-days: 14
+          if-no-files-found: ignore
 
       - name: Fail if any test was skipped
         # A skipped database test looks identical to a passing one, which would
