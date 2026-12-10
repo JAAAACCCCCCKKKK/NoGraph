@@ -74,6 +74,36 @@ func TestMissCacheKeepsWhatIsAskedFor(t *testing.T) {
 	}
 }
 
+// TestMissCacheBoundHoldsWhileOldHashesArePromoted is the bound against a
+// caller who reads as well as writes: each generation it fills current, then
+// asks about every hash it has ever sent, so that whatever is in previous is
+// promoted while current is full. Promotion once copied into current without
+// making room, and rotation then carried the excess forward, so this grew the
+// cache by a generation each time round; the concurrent test below only
+// tripped over it now and then.
+func TestMissCacheBoundHoldsWhileOldHashesArePromoted(t *testing.T) {
+	const capacity = 8
+	c := NewMissCache(capacity)
+
+	sent := 0
+	for generation := range 20 {
+		for range capacity {
+			c.Add(hashOf(sent))
+			sent++
+		}
+		for i := range sent {
+			c.Has(hashOf(i))
+		}
+		if got := c.Len(); got > 2*capacity {
+			t.Fatalf("generation %d: cache holds %d hashes, above the %d ceiling", generation, got, 2*capacity)
+		}
+	}
+	// Still a cache: the newest hash, just asked about, is known.
+	if !c.Has(hashOf(sent - 1)) {
+		t.Error("the most recently recorded hash was not retained")
+	}
+}
+
 // TestMissCacheForgets covers the one write that undoes an entry. Nothing
 // needs it for correctness — a hash that names no token cannot come to name
 // one — but issueToken calls it as each new hash goes by, so it has to work.

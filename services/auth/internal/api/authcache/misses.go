@@ -47,8 +47,10 @@ import (
 // held. So the cache holds at most 2*capacity hashes, always, whatever is
 // thrown at it — no eviction bookkeeping, no LRU list, no timer, and no way
 // for a flood of distinct digests to grow it past that. A hash found in
-// previous is promoted into current, so entries that keep being asked about
-// survive rotations and only cold ones age out.
+// previous is moved into current, through the same full-or-stale check as
+// Add, so entries that keep being asked about survive rotations and only cold
+// ones age out - and current never holds more than capacity, however the
+// writes and the promotions interleave.
 //
 // Generations also rotate on age, so a server that goes quiet lets its memory
 // go rather than holding the last flood forever.
@@ -112,7 +114,13 @@ func (m *MissCache) Has(hash string) bool {
 	}
 	if _, ok := m.previous[hash]; ok {
 		// Promote, so a hash that keeps being asked about outlives the
-		// generation it was first recorded in.
+		// generation it was first recorded in. A move, making room first as
+		// Add does: copied into a full current, promotions took it past its
+		// capacity, and the next rotation carried the excess into previous,
+		// so a caller asking about every old hash each generation grew the
+		// cache by a generation's worth each time round.
+		delete(m.previous, hash)
+		m.rotateIfNeededLocked()
 		m.current[hash] = struct{}{}
 		return true
 	}
