@@ -416,7 +416,7 @@ docker build --build-arg VERSION="$(git rev-parse --short HEAD)" -t nograph-auth
 
 The same `Dockerfile` builds the service's migrations into an image of their own with `--target migrations`: what compose runs before each service, and what Kubernetes runs as an init container. Both images run as a numeric, non-root user.
 
-To build all six images for a server, tagged with the commit they come from:
+To build all six images for a server, tagged with the last commit that changed `services/` (the only thing they are built from; `--list` prints the names without building):
 
 ```sh
 deploy/build-images.sh --platform linux/arm64             # the server's architecture; default linux/amd64
@@ -426,7 +426,7 @@ deploy/build-images.sh --save dist/                       # or write them to one
 
 It refuses to tag uncommitted changes in `services/` with the commit, unless given `--allow-dirty`.
 
-You rarely need to push them yourself: every push to `main` that passes CI gets its six images built for linux/arm64 and pushed to `ghcr.io/jaaaacccccckkkk`, by the same script, in [`.github/workflows/images.yml`](.github/workflows/images.yml).
+You rarely need to push them yourself: once CI has passed on a push to `main`, [`.github/workflows/images.yml`](.github/workflows/images.yml) runs the same script for linux/arm64 and pushes to `ghcr.io/jaaaacccccckkkk` whatever images that tag does not have there yet. A push that leaves `services/` alone builds nothing.
 
 ## Development Guide
 
@@ -496,7 +496,7 @@ go run github.com/vladopajic/go-test-coverage/v2@v2.20.0 --config=.testcoverage.
 ### Continuous Integration
 One workflow, [`.github/workflows/ci.yml`](.github/workflows/ci.yml), covers all four modules. The services run as a matrix against a real Postgres, Redis and RabbitMQ, fail if any test was skipped, and build the container image. `authclient` is additionally tested on the oldest Go it supports, linted, and scanned with `govulncheck`; the client is linted, tested and its package built.
 
-Two more workflows publish. [`images.yml`](.github/workflows/images.yml) pushes the six linux/arm64 images to GHCR once CI has passed on a push to `main`. [`release-cli.yml`](.github/workflows/release-cli.yml) uploads the client to PyPI when a repository admin pushes a `cli-v*` tag.
+Two more workflows publish. [`images.yml`](.github/workflows/images.yml) pushes the six linux/arm64 images to GHCR once CI has passed on a push to `main` that changed `services/`. [`release-cli.yml`](.github/workflows/release-cli.yml) uploads the client to PyPI when a repository admin pushes a `cli-v*` tag.
 
 ### Contributing
 1. Fork this repository

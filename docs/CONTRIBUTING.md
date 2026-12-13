@@ -204,7 +204,7 @@ commit.
 
 Nothing a pull request runs can publish. Once CI has passed on a push to
 `main`, `.github/workflows/images.yml` builds the six server images for
-linux/arm64 and pushes them to GHCR; `release-cli.yml` publishes the client
+linux/arm64 and pushes them to GHCR, if `services/` changed; `release-cli.yml` publishes the client
 only for a `cli-v*` tag.
 
 ## Making a change

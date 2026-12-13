@@ -1,8 +1,10 @@
 #!/usr/bin/env bash
 # Builds the six images a deployment runs - auth, forum and chat, and each
-# one's migrations - tagged with the commit they are built from. Each service
-# also reports that tag as its version on /, /healthz and /readyz, so what is
-# running can be traced back to the code.
+# one's migrations - tagged with the last commit that changed services/, which
+# is all they are built from. A commit that leaves services/ alone therefore
+# needs no new images: the ones already tagged still hold the same code. Each
+# service also reports that tag as its version on /, /healthz and /readyz, so
+# what is running can be traced back to the code.
 #
 #   deploy/build-images.sh [options]
 #
@@ -17,6 +19,7 @@
 #                  from no registry. On the server:
 #                    sudo k3s ctr images import <file>
 #   --allow-dirty  build uncommitted changes, tagged <commit>-dirty.
+#   --list         print the images it would build, and build nothing.
 #
 # The images built are listed at the end, one per line.
 
@@ -29,6 +32,7 @@ registry=
 push=false
 save_dir=
 allow_dirty=false
+list=false
 while [ $# -gt 0 ]; do
   case $1 in
     --platform) platform=${2:?--platform needs a value}; shift 2 ;;
@@ -36,6 +40,7 @@ while [ $# -gt 0 ]; do
     --push) push=true; shift ;;
     --save) save_dir=${2:?--save needs a directory}; shift 2 ;;
     --allow-dirty) allow_dirty=true; shift ;;
+    --list) list=true; shift ;;
     -h | --help) usage; exit 0 ;;
     *) echo "unknown option: $1" >&2; usage >&2; exit 2 ;;
   esac
@@ -52,10 +57,17 @@ fi
 
 cd "$(git -C "$(dirname "$0")" rev-parse --show-toplevel)"
 
-# The images are built from services/ alone, so only a change there makes the
-# tag a lie. Ignored files stay out of it: .dockerignore keeps them out of
-# the build as well.
-commit=$(git rev-parse --short=12 HEAD)
+# The images are built from services/ alone, so they are named after the last
+# commit that changed it: the tree there is the same at that commit as at
+# HEAD. Only an uncommitted change there makes the tag a lie. Ignored files
+# stay out of it: .dockerignore keeps them out of the build as well.
+# A shallow clone would name its oldest commit instead, so it is refused.
+if [ "$(git rev-parse --is-shallow-repository)" = true ]; then
+  echo "this clone is shallow: finding the last commit that changed services/ needs the whole history (git fetch --unshallow)" >&2
+  exit 1
+fi
+revision=$(git log -1 --format=%H -- services)
+commit=$(git rev-parse --short=12 "$revision")
 tag=$commit
 if [ -n "$(git status --porcelain -- services)" ]; then
   if ! $allow_dirty; then
@@ -74,7 +86,7 @@ for svc in auth forum chat; do
     name=${prefix}nograph-$svc
     args=(
       --platform "$platform"
-      --label "org.opencontainers.image.revision=$(git rev-parse HEAD)"
+      --label "org.opencontainers.image.revision=$revision"
       # One plain image per build, with no attestation manifest beside it:
       # that is what k3s ctr images import takes without complaint.
       --provenance=false --sbom=false
@@ -86,11 +98,20 @@ for svc in auth forum chat; do
     else
       args+=(--build-arg "VERSION=$tag")
     fi
+    if $list; then
+      images+=("$name:$tag")
+      continue
+    fi
     echo "==> $name:$tag ($platform)" >&2
     docker buildx build "${args[@]}" --tag "$name:$tag" "services/$svc"
     images+=("$name:$tag")
   done
 done
+
+if $list; then
+  printf '%s\n' "${images[@]}"
+  exit 0
+fi
 
 if $push; then
   for image in "${images[@]}"; do

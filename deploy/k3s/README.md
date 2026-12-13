@@ -69,13 +69,15 @@ volume of its own in `kube-system`.
 
 ## Upgrading
 
-Every push to `main` that passes CI gets its six images built for
-linux/arm64 and pushed to GHCR, tagged with the commit, by the `Images`
-workflow (`.github/workflows/images.yml`). Once that run has finished for the
-commit you want, from a checkout of it:
+The images are tagged with the last commit that changed `services/`, which
+is all they are built from: a commit that leaves `services/` alone needs no new
+images, and keeps the tag it had. Once CI has passed on a push to `main`, the
+`Images` workflow (`.github/workflows/images.yml`) builds and pushes the six
+linux/arm64 images for that tag, unless GHCR has them already. When its run
+for the commit you want has finished, from a checkout of that commit:
 
 ```sh
-tag=$(git rev-parse --short=12 HEAD)
+tag=$(deploy/build-images.sh --list | head -n 1); tag=${tag##*:}
 sed -i -E "s/newTag: [0-9a-f]{12}(-dirty)?$/newTag: $tag/" deploy/k3s/kustomization.yaml
 
 # chat first, forum after it

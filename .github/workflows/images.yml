@@ -2,13 +2,16 @@ name: Images
 
 # Builds the six images the K3s deployment runs - auth, forum and chat, and
 # each one's migrations - for linux/arm64, the server's architecture, and
-# pushes them to GHCR tagged with the commit they were built from. It runs
-# once CI has passed on a push to main, so every image in the registry is of a
-# commit that was tested; a pull request never gets here.
+# pushes them to GHCR. It runs once CI has passed on a push to main, so every
+# image in the registry is of a commit that was tested; a pull request never
+# gets here.
 #
 # The build is deploy/build-images.sh, the same script that builds them by
-# hand, so the two cannot drift. Go cross-compiles and the arm64 stages only
-# copy files in, so an x86 runner builds them without emulation.
+# hand, so the two cannot drift. It tags the images with the last commit that
+# changed services/, the only thing they are built from. A push that leaves
+# services/ alone therefore finds all six already in GHCR and builds nothing;
+# one that changes it builds them once. Go cross-compiles and the arm64
+# stages only copy files in, so an x86 runner builds them without emulation.
 #
 # The push uses this workflow's GITHUB_TOKEN, which can write a package only
 # where the package says so: each of the six grants this repository write
@@ -21,6 +24,12 @@ on:
     branches: [main]
 
 permissions: {}
+
+# One run at a time, none cancelled: two pushes in a row would otherwise both
+# find the same images missing and push them twice.
+concurrency:
+  group: images
+  cancel-in-progress: false
 
 jobs:
   push:
@@ -47,15 +56,48 @@ jobs:
         with:
           # The commit CI tested, not wherever main has moved since.
           ref: ${{ github.event.workflow_run.head_sha }}
+          # The whole history: the tag is the last commit that changed
+          # services/, which a shallow clone cannot tell.
+          fetch-depth: 0
           persist-credentials: false
 
+      - name: Log in to GHCR
+        env:
+          TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          ACTOR: ${{ github.actor }}
+        run: echo "$TOKEN" | docker login ghcr.io --username "$ACTOR" --password-stdin
+
+      # An image already there was built from the same services/ tree: it is
+      # neither rebuilt nor pushed again, so CI leaves a pushed tag as it is.
+      - name: Find the images GHCR does not have yet
+        id: missing
+        run: |
+          deploy/build-images.sh --platform linux/arm64 --registry "$REGISTRY" --list > "$RUNNER_TEMP/wanted.txt"
+          : > "$RUNNER_TEMP/missing.txt"
+          mapfile -t wanted < "$RUNNER_TEMP/wanted.txt"
+          for image in "${wanted[@]}"; do
+            if docker manifest inspect "$image" > /dev/null 2>&1; then
+              echo "already in GHCR: $image"
+            else
+              echo "missing: $image"
+              echo "$image" >> "$RUNNER_TEMP/missing.txt"
+            fi
+          done
+          if [ -s "$RUNNER_TEMP/missing.txt" ]; then
+            echo "build=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "build=false" >> "$GITHUB_OUTPUT"
+          fi
+
       - name: Build the images
+        if: steps.missing.outputs.build == 'true'
         run: |
           deploy/build-images.sh --platform linux/arm64 --registry "$REGISTRY" > "$RUNNER_TEMP/images.txt"
           cat "$RUNNER_TEMP/images.txt"
 
       # Nothing is pushed unless all six are what the server runs.
       - name: Check they are all linux/arm64
+        if: steps.missing.outputs.build == 'true'
         run: |
           mapfile -t images < "$RUNNER_TEMP/images.txt"
           if [ "${#images[@]}" -ne 6 ]; then
@@ -71,26 +113,34 @@ jobs:
             fi
           done
 
-      - name: Push to GHCR
-        env:
-          TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          ACTOR: ${{ github.actor }}
+      - name: Push the missing ones to GHCR
+        if: steps.missing.outputs.build == 'true'
         run: |
-          echo "$TOKEN" | docker login ghcr.io --username "$ACTOR" --password-stdin
-          mapfile -t images < "$RUNNER_TEMP/images.txt"
-          for image in "${images[@]}"; do
+          mapfile -t missing < "$RUNNER_TEMP/missing.txt"
+          for image in "${missing[@]}"; do
             docker push "$image"
           done
-          docker logout ghcr.io
+
+      - name: Log out of GHCR
+        if: always()
+        run: docker logout ghcr.io
 
       - name: Summary
+        if: success()
         run: |
-          mapfile -t images < "$RUNNER_TEMP/images.txt"
-          tag=${images[0]##*:}
+          mapfile -t wanted < "$RUNNER_TEMP/wanted.txt"
+          mapfile -t missing < "$RUNNER_TEMP/missing.txt"
+          tag=${wanted[0]##*:}
           {
-            echo "### linux/arm64 images pushed, tag \`$tag\`"
-            echo
-            printf -- '- `%s`\n' "${images[@]}"
+            if [ "${#missing[@]}" -eq 0 ]; then
+              echo "### Nothing to build: tag \`$tag\` is already in GHCR"
+              echo
+              echo "services/ has not changed since $tag, so all six images are there already."
+            else
+              echo "### linux/arm64 images pushed, tag \`$tag\`"
+              echo
+              printf -- '- `%s`\n' "${missing[@]}"
+            fi
             echo
             echo "To deploy them, follow \"Upgrading\" in deploy/k3s/README.md with this tag."
           } >> "$GITHUB_STEP_SUMMARY"

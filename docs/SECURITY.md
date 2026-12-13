@@ -55,7 +55,7 @@ Two things are published from this repository, and nothing else is:
   uploads from nothing else.
 - **The container images**: `ghcr.io/jaaaacccccckkkk/nograph-auth`,
   `nograph-forum` and `nograph-chat`, and a `-migrations` image beside each,
-  for linux/arm64, tagged with the commit they were built from. The
+  for linux/arm64, tagged with the last commit that changed `services/`. The
   repository's `Images` workflow pushes them once CI has passed on `main`; a
   pull request cannot. The maintainer may also push them by hand.
 
