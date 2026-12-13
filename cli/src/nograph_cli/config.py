@@ -1,9 +1,10 @@
 """Where the three services are, and where this client keeps its files.
 
 NoGraph is three services, each on its own address: auth (tokens), forum and
-chat. The defaults are the ports the root docker-compose.yml publishes.
-127.0.0.1 rather than localhost, as the platform README insists: auth's OAuth
-state cookie is host-scoped, and the callback is registered on 127.0.0.1.
+chat. The defaults are the public deployment at nograph.cc. A local stack
+started with the root docker-compose.yml is at http://127.0.0.1:8080, 8081 and
+8082 - 127.0.0.1 rather than localhost, as the platform README insists: auth's
+OAuth state cookie is host-scoped, and the callback is registered on 127.0.0.1.
 
 Precedence, highest first: an environment variable, the config file, the
 default. The config file is JSON in the user's config directory, which
@@ -22,9 +23,9 @@ import platformdirs
 SERVICES = ("auth", "forum", "chat")
 
 DEFAULT_URLS = {
-    "auth": "http://127.0.0.1:8080",
-    "forum": "http://127.0.0.1:8081",
-    "chat": "http://127.0.0.1:8082",
+    "auth": "https://auth.nograph.cc",
+    "forum": "https://forum.nograph.cc",
+    "chat": "https://chat.nograph.cc",
 }
 
 # The keys `nograph config set` accepts, and the environment variable that

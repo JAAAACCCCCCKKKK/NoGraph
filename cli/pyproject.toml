@@ -4,6 +4,23 @@ version = "0.1.0"
 description = "The default command-line client for NoGraph: auth, forum, chat and the notification inbox."
 readme = "README.md"
 license = "MIT"
+license-files = ["LICENSE"]
+authors = [{ name = "Jingyu Wang" }]
+keywords = ["nograph", "cli", "forum", "chat", "terminal"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Environment :: Console",
+    "Intended Audience :: End Users/Desktop",
+    "Intended Audience :: Developers",
+    "Operating System :: OS Independent",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3 :: Only",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Communications :: BBS",
+    "Topic :: Communications :: Chat",
+]
 requires-python = ">=3.11"
 dependencies = [
     "click>=8.1",
@@ -23,11 +40,16 @@ dev = [
 ]
 
 [build-system]
-requires = ["hatchling"]
+# 1.27 writes the SPDX license and license-files metadata (PEP 639).
+requires = ["hatchling>=1.27"]
 build-backend = "hatchling.build"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/nograph_cli"]
+
+# pyproject.toml, the README and the license go in on their own.
+[tool.hatch.build.targets.sdist]
+include = ["/src", "/tests"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

@@ -12,14 +12,16 @@ one shows as read in the other.
 
 ## Install
 
-Needs Python 3.11 or newer and [uv](https://docs.astral.sh/uv/).
+Needs Python 3.11 or newer. The package is `nograph-cli`; the command it
+installs is `nograph`.
 
 ```sh
-uv tool install ./cli        # from the repository root; puts `nograph` on your PATH
+uv tool install nograph-cli  # or: pipx install nograph-cli
 nograph --help
 ```
 
-Or run it in place, without installing: `uv run --directory cli nograph --help`.
+From a checkout of the repository, `uv tool install ./cli` installs the code
+in front of you, and `uv run --directory cli nograph --help` runs it in place.
 
 ## Getting started
 
@@ -40,9 +42,12 @@ To create boards, moderate, or suspend tokens, log in with them:
 `nograph login --permissions forum.moderate,chat.moderate,tokens.revoke`. A
 token gets at most what your account holds; `whoami` shows both.
 
-The services default to the ports the root `docker-compose.yml` publishes.
-Point the client elsewhere with `nograph config set auth-url https://…` (and
-`forum-url`, `chat-url`), or with `NOGRAPH_AUTH_URL` and friends.
+The client talks to the public deployment by default: `https://auth.nograph.cc`,
+`https://forum.nograph.cc` and `https://chat.nograph.cc`. Point it elsewhere
+with `nograph config set auth-url https://…` (and `forum-url`, `chat-url`), or
+with `NOGRAPH_AUTH_URL` and friends. A local stack started from the
+repository's `docker-compose.yml` is at `http://127.0.0.1:8080`, `8081` and
+`8082` - use 127.0.0.1, not localhost, or auth's OAuth callback will not match.
 
 ## Commands
 
@@ -80,8 +85,9 @@ arrived meanwhile, and `inbox watch` reloads the inbox. If the server closes
 the connection because the token was deleted, suspended or revoked, they stop
 and say so.
 
-`inbox watch` follows the inbox's version, as `services/chat/README.md`
-describes in "Keeping clients in step": a push that arrives late is not taken
+`inbox watch` follows the inbox's version, as the chat service's README
+(`services/chat/README.md` in the NoGraph repository) describes in "Keeping
+clients in step": a push that arrives late is not taken
 for news, and a missed one is noticed and caught up on.
 
 ## Scripting
@@ -127,5 +133,22 @@ uv run ruff check . && uv run ruff format --check .
 
 The tests need no running services: HTTP goes to an in-process fake, and the
 live commands talk to a WebSocket server the tests start. To try the client
-against the real platform, start it with the root `docker-compose.yml` and
-log in.
+against a local stack, start the root `docker-compose.yml`, set
+`NOGRAPH_AUTH_URL=http://127.0.0.1:8080` (and `NOGRAPH_FORUM_URL`,
+`NOGRAPH_CHAT_URL` on 8081 and 8082), and log in.
+
+### Releasing
+
+The version lives in `pyproject.toml` alone. To publish to PyPI, raise it,
+merge, and push a tag named after it:
+
+```sh
+git tag cli-v0.2.0 && git push origin cli-v0.2.0
+```
+
+The `Release CLI` workflow checks that the tag is on `main` and names the
+version, runs the lint and the tests, builds the sdist and the wheel, and
+uploads them through PyPI's trusted publishing - no token is stored anywhere.
+Only a repository admin can push a `cli-v*` tag, and PyPI accepts an upload
+only from that workflow's `pypi` environment, which admits nothing but those
+tags.

@@ -92,10 +92,13 @@ curl http://127.0.0.1:8082/readyz   # chat
 ```
 
 ### Using the CLI
-The default frontend is a command-line client in [`cli/`](cli/README.md). NoGraph itself ships interfaces only; the CLI uses the same public REST and WebSocket APIs any client would.
+The default frontend is a command-line client in [`cli/`](cli/README.md), published on PyPI as `nograph-cli`. NoGraph itself ships interfaces only; the CLI uses the same public REST and WebSocket APIs any client would. It talks to the public deployment at nograph.cc unless told otherwise, so point it at the stack you just started:
 
 ```bash
-uv tool install ./cli
+uv tool install nograph-cli    # or ./cli, for the code in this checkout
+nograph config set auth-url http://127.0.0.1:8080
+nograph config set forum-url http://127.0.0.1:8081
+nograph config set chat-url http://127.0.0.1:8082
 nograph status                 # are the three services up?
 nograph login                  # get a token in your browser, paste it back
 nograph forum threads general  # read; post, reply, chat, inbox...
@@ -391,7 +394,7 @@ Available on all three services.
 - **HTTP Only**: The compose file publishes only the HTTP ports
 - **Internal gRPC**: The gRPC ports stay on the compose network; auth's is unauthenticated, and none of them is rate limited
 
-Found a security problem? Do not open a public issue; see [services/auth/docs/SECURITY.md](services/auth/docs/SECURITY.md).
+Found a security problem? Do not open a public issue; see [docs/SECURITY.md](docs/SECURITY.md).
 
 ## Deployment Recommendations
 
@@ -437,6 +440,7 @@ One repository, four Go modules and a Python command-line client. The modules do
 ├── authclient/           # module github.com/JAAAACCCCCCKKKK/NoGraph/authclient
 ├── proto/                # Every gRPC and event contract, and the script that generates from them
 ├── deploy/               # What the compose file mounts
+├── docs/                 # Contributing guide and security policy; each module's README stays with it
 ├── docker-compose.yml    # The whole platform on one machine
 ├── go.work               # The four modules as one workspace, for editors
 └── .github/              # One CI workflow, one Dependabot policy, the templates
@@ -497,7 +501,7 @@ One workflow, [`.github/workflows/ci.yml`](.github/workflows/ci.yml), covers all
 4. Push branch (`git push origin feature/amazing-feature`)
 5. Create Pull Request
 
-See [services/auth/docs/CONTRIBUTING.md](services/auth/docs/CONTRIBUTING.md) for local setup and how the tests are split.
+See [docs/CONTRIBUTING.md](docs/CONTRIBUTING.md) for local setup and how the tests are split.
 
 ## FAQ
 
@@ -527,4 +531,4 @@ This project is licensed under the MIT License. See the [LICENSE](LICENSE) file 
 
 ## Contact
 - GitHub Issues: [Report issues or feature requests](https://github.com/JAAAACCCCCCKKKK/NoGraph/issues)
-- Security: [services/auth/docs/SECURITY.md](services/auth/docs/SECURITY.md)
+- Security: [docs/SECURITY.md](docs/SECURITY.md)

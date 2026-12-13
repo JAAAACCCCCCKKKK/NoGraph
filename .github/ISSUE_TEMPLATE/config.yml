@@ -6,12 +6,8 @@ blank_issues_enabled: false
 contact_links:
   - name: Report a security vulnerability
     url: https://github.com/JAAAACCCCCCKKKK/NoGraph/security/advisories/new
-    about: Never report a vulnerability in a public issue. This opens a private advisory instead - see services/auth/docs/SECURITY.md.
+    about: Never report a vulnerability in a public issue, and never test against nograph.cc. This opens a private advisory instead - see docs/SECURITY.md.
 
-  - name: Read the API reference
-    url: https://github.com/JAAAACCCCCCKKKK/NoGraph/blob/main/services/auth/docs/API.md
-    about: Every endpoint, request body, response shape and status code, with the reasoning attached. A running instance serves the same document at /docs.
-
-  - name: Ask an integration question
-    url: https://github.com/JAAAACCCCCCKKKK/NoGraph/discussions
-    about: "\"How do I…\" for wiring this into your own service. Discussions suit that better than the issue tracker."
+  - name: Read the API references
+    url: https://github.com/JAAAACCCCCCKKKK/NoGraph/blob/main/README.md#api-documentation
+    about: auth, forum, chat, WebSocket, gRPC and events in one overview, with a link to each service's full reference. A running auth also serves its own at /docs.
