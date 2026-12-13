@@ -6,7 +6,7 @@ import json
 
 import pytest
 
-from nograph_cli import credentials
+from nograph_cli import config, credentials
 from nograph_cli import main as main_module
 from nograph_cli.api import CLIError
 from nograph_cli.main import parse_token
@@ -21,7 +21,7 @@ ME = {
     "token_permissions": [],
     "account_permissions": [],
 }
-AUTH = "http://127.0.0.1:8080"
+AUTH = config.DEFAULT_URLS["auth"]
 ROOM_A = "5d0c0000-0000-4000-8000-00000000000a"
 ROOM_B = "5d0c1111-0000-4000-8000-00000000000b"
 BOB = "9f1c0000-0000-4000-8000-000000000b0b"

@@ -18,11 +18,11 @@ from nograph_cli.output import clean, truncate, width
 # ---- config -----------------------------------------------------------------
 
 
-def test_defaults_are_the_compose_ports():
+def test_defaults_are_the_public_deployment():
     cfg = config.load()
-    assert cfg.url("auth") == "http://127.0.0.1:8080"
-    assert cfg.url("forum") == "http://127.0.0.1:8081"
-    assert cfg.url("chat") == "http://127.0.0.1:8082"
+    assert cfg.url("auth") == "https://auth.nograph.cc"
+    assert cfg.url("forum") == "https://forum.nograph.cc"
+    assert cfg.url("chat") == "https://chat.nograph.cc"
     assert cfg.source("chat-url") == "default"
 
 
@@ -47,7 +47,7 @@ def test_config_set_and_unset(run):
     assert run("config", "set", "chat-url", "https://chat.example").exit_code == 0
     assert config.load().url("chat") == "https://chat.example"
     assert run("config", "unset", "chat-url").exit_code == 0
-    assert config.load().url("chat") == "http://127.0.0.1:8082"
+    assert config.load().url("chat") == "https://chat.nograph.cc"
 
 
 # ---- credentials ------------------------------------------------------------

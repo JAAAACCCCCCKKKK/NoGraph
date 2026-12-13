@@ -491,6 +491,13 @@ jobs:
       - name: Test
         run: uv run pytest
 
+      # What release-cli.yml uploads to PyPI, built and checked on every
+      # change, so a packaging mistake is not first met at release time.
+      - name: Build and check the package
+        run: |
+          uv build
+          uvx twine check --strict dist/*
+
   # ---- repository ----------------------------------------------------------
 
   secrets:

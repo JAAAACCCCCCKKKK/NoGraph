@@ -92,10 +92,13 @@ curl http://127.0.0.1:8082/readyz   # chat
 ```
 
 ### Using the CLI
-The default frontend is a command-line client in [`cli/`](cli/README.md). NoGraph itself ships interfaces only; the CLI uses the same public REST and WebSocket APIs any client would.
+The default frontend is a command-line client in [`cli/`](cli/README.md), published on PyPI as `nograph-cli`. NoGraph itself ships interfaces only; the CLI uses the same public REST and WebSocket APIs any client would. It talks to the public deployment at nograph.cc unless told otherwise, so point it at the stack you just started:
 
 ```bash
-uv tool install ./cli
+uv tool install nograph-cli    # or ./cli, for the code in this checkout
+nograph config set auth-url http://127.0.0.1:8080
+nograph config set forum-url http://127.0.0.1:8081
+nograph config set chat-url http://127.0.0.1:8082
 nograph status                 # are the three services up?
 nograph login                  # get a token in your browser, paste it back
 nograph forum threads general  # read; post, reply, chat, inbox...
