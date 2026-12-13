@@ -21,17 +21,11 @@ resources:
   - networkpolicy.yaml
   - backup.yaml
 
-# Everything goes into the nograph namespace, except what names a namespace
-# itself: Traefik's configuration, which K3s reads from kube-system. (The
-# plain `namespace:` field would move that one too.)
-transformers:
-  - |-
-    apiVersion: builtin
-    kind: NamespaceTransformer
-    metadata:
-      name: nograph-namespace
-      namespace: nograph
-    unsetOnly: true
+# Everything goes into the nograph namespace. Traefik's configuration is not
+# part of this: server/traefik-config.yaml belongs in kube-system, and is
+# copied to the node's /var/lib/rancher/k3s/server/manifests/, which K3s
+# applies by itself.
+namespace: nograph
 
 labels:
   - pairs:
