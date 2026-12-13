@@ -252,10 +252,11 @@ jobs:
 
       - uses: docker/setup-buildx-action@v3
 
-      # Build only. Publishing needs a registry and credentials, which is a
-      # deployment decision rather than something CI should assume; this job
-      # exists to fail when the Dockerfile stops working, which is otherwise
-      # only discovered at deploy time.
+      # Build only, for the runner's own architecture, so that it can be
+      # smoke-tested: this job exists to fail when the Dockerfile stops
+      # working, on a pull request rather than at deploy time. Publishing is
+      # images.yml's job, which builds for the server once this workflow has
+      # passed on main.
       - name: Build image
         uses: docker/build-push-action@v6
         with:

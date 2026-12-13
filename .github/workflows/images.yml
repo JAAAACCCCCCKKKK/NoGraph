@@ -1,0 +1,96 @@
+name: Images
+
+# Builds the six images the K3s deployment runs - auth, forum and chat, and
+# each one's migrations - for linux/arm64, the server's architecture, and
+# pushes them to GHCR tagged with the commit they were built from. It runs
+# once CI has passed on a push to main, so every image in the registry is of a
+# commit that was tested; a pull request never gets here.
+#
+# The build is deploy/build-images.sh, the same script that builds them by
+# hand, so the two cannot drift. Go cross-compiles and the arm64 stages only
+# copy files in, so an x86 runner builds them without emulation.
+#
+# The push uses this workflow's GITHUB_TOKEN, which can write a package only
+# where the package says so: each of the six grants this repository write
+# access under Package settings -> Manage Actions access.
+
+on:
+  workflow_run:
+    workflows: [CI]
+    types: [completed]
+    branches: [main]
+
+permissions: {}
+
+jobs:
+  push:
+    name: Build and push (linux/arm64)
+    # The branch filter above matches a pull request whose branch is called
+    # main as well, a fork's included: only a push to this repository's main
+    # that passed CI may publish.
+    if: >-
+      github.event.workflow_run.conclusion == 'success' &&
+      github.event.workflow_run.event == 'push' &&
+      github.event.workflow_run.head_repository.full_name == github.repository
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      packages: write
+    env:
+      # GHCR takes lower case only; the same prefix as deploy/k3s/kustomization.yaml.
+      REGISTRY: ghcr.io/jaaaacccccckkkk
+    steps:
+      # Pinned to a commit rather than a tag that could be moved: this job
+      # can write packages. Dependabot raises it.
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          # The commit CI tested, not wherever main has moved since.
+          ref: ${{ github.event.workflow_run.head_sha }}
+          persist-credentials: false
+
+      - name: Build the images
+        run: |
+          deploy/build-images.sh --platform linux/arm64 --registry "$REGISTRY" > "$RUNNER_TEMP/images.txt"
+          cat "$RUNNER_TEMP/images.txt"
+
+      # Nothing is pushed unless all six are what the server runs.
+      - name: Check they are all linux/arm64
+        run: |
+          mapfile -t images < "$RUNNER_TEMP/images.txt"
+          if [ "${#images[@]}" -ne 6 ]; then
+            echo "::error::expected 6 images, the build listed ${#images[@]}"
+            exit 1
+          fi
+          for image in "${images[@]}"; do
+            platform=$(docker image inspect --format '{{.Os}}/{{.Architecture}}' "$image")
+            echo "$image: $platform"
+            if [ "$platform" != linux/arm64 ]; then
+              echo "::error::$image is $platform, not linux/arm64"
+              exit 1
+            fi
+          done
+
+      - name: Push to GHCR
+        env:
+          TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          ACTOR: ${{ github.actor }}
+        run: |
+          echo "$TOKEN" | docker login ghcr.io --username "$ACTOR" --password-stdin
+          mapfile -t images < "$RUNNER_TEMP/images.txt"
+          for image in "${images[@]}"; do
+            docker push "$image"
+          done
+          docker logout ghcr.io
+
+      - name: Summary
+        run: |
+          mapfile -t images < "$RUNNER_TEMP/images.txt"
+          tag=${images[0]##*:}
+          {
+            echo "### linux/arm64 images pushed, tag \`$tag\`"
+            echo
+            printf -- '- `%s`\n' "${images[@]}"
+            echo
+            echo "To deploy them, follow \"Upgrading\" in deploy/k3s/README.md with this tag."
+          } >> "$GITHUB_STEP_SUMMARY"

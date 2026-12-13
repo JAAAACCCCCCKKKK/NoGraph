@@ -55,8 +55,9 @@ Two things are published from this repository, and nothing else is:
   uploads from nothing else.
 - **The container images**: `ghcr.io/jaaaacccccckkkk/nograph-auth`,
   `nograph-forum` and `nograph-chat`, and a `-migrations` image beside each,
-  tagged with the commit they were built from. Only the maintainer pushes
-  them.
+  for linux/arm64, tagged with the commit they were built from. The
+  repository's `Images` workflow pushes them once CI has passed on `main`; a
+  pull request cannot. The maintainer may also push them by hand.
 
 A package or image under any other name or owner — `nograph` on PyPI, an image
 on another registry, a fork's build — is not from this project. If you find

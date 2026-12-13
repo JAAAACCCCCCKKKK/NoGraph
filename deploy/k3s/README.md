@@ -69,8 +69,12 @@ volume of its own in `kube-system`.
 
 ## Upgrading
 
+Every push to `main` that passes CI gets its six images built for
+linux/arm64 and pushed to GHCR, tagged with the commit, by the `Images`
+workflow (`.github/workflows/images.yml`). Once that run has finished for the
+commit you want, from a checkout of it:
+
 ```sh
-deploy/build-images.sh --platform linux/arm64 --registry ghcr.io/jaaaacccccckkkk --push
 tag=$(git rev-parse --short=12 HEAD)
 sed -i -E "s/newTag: [0-9a-f]{12}(-dirty)?$/newTag: $tag/" deploy/k3s/kustomization.yaml
 
@@ -79,6 +83,13 @@ kubectl apply -k deploy/k3s -l 'app.kubernetes.io/name!=forum'
 kubectl -n nograph rollout status deployment/chat
 kubectl apply -k deploy/k3s
 for d in auth forum; do kubectl -n nograph rollout status deployment/$d; done
+```
+
+A commit that is not on `main` has no images until you push them yourself,
+after `docker login ghcr.io` with a token that can write packages:
+
+```sh
+deploy/build-images.sh --platform linux/arm64 --registry ghcr.io/jaaaacccccckkkk --push
 ```
 
 **Chat before forum**, always. Forum relays its outbox in order, publishing

@@ -426,6 +426,8 @@ deploy/build-images.sh --save dist/                       # or write them to one
 
 It refuses to tag uncommitted changes in `services/` with the commit, unless given `--allow-dirty`.
 
+You rarely need to push them yourself: every push to `main` that passes CI gets its six images built for linux/arm64 and pushed to `ghcr.io/jaaaacccccckkkk`, by the same script, in [`.github/workflows/images.yml`](.github/workflows/images.yml).
+
 ## Development Guide
 
 ### Project Structure
@@ -443,7 +445,7 @@ One repository, four Go modules and a Python command-line client. The modules do
 ├── docs/                 # Contributing guide and security policy; each module's README stays with it
 ├── docker-compose.yml    # The whole platform on one machine
 ├── go.work               # The four modules as one workspace, for editors
-└── .github/              # One CI workflow, one Dependabot policy, the templates
+└── .github/              # CI, the PyPI and image publishing workflows, Dependabot, the templates
 ```
 
 `go.work` lets an editor and `go` commands run from the root see all four modules. It also makes the go command pick one version of each dependency across them, which is not what a Dockerfile building a single service gets, so CI sets `GOWORK=off`. Do the same when a result has to match what ships.
@@ -492,7 +494,9 @@ go run github.com/vladopajic/go-test-coverage/v2@v2.20.0 --config=.testcoverage.
 | `services/chat` | 93.0% |
 
 ### Continuous Integration
-One workflow, [`.github/workflows/ci.yml`](.github/workflows/ci.yml), covers all four modules. The services run as a matrix against a real Postgres, Redis and RabbitMQ, fail if any test was skipped, and build the container image. `authclient` is additionally tested on the oldest Go it supports, linted, and scanned with `govulncheck`.
+One workflow, [`.github/workflows/ci.yml`](.github/workflows/ci.yml), covers all four modules. The services run as a matrix against a real Postgres, Redis and RabbitMQ, fail if any test was skipped, and build the container image. `authclient` is additionally tested on the oldest Go it supports, linted, and scanned with `govulncheck`; the client is linted, tested and its package built.
+
+Two more workflows publish. [`images.yml`](.github/workflows/images.yml) pushes the six linux/arm64 images to GHCR once CI has passed on a push to `main`. [`release-cli.yml`](.github/workflows/release-cli.yml) uploads the client to PyPI when a repository admin pushes a `cli-v*` tag.
 
 ### Contributing
 1. Fork this repository
