@@ -210,7 +210,7 @@ jobs:
         # and why. The same floor applies to every NoGraph module.
         # An action step does not honour working-directory, hence the paths;
         # source-dir is what lets the exclusions match module-relative paths.
-        uses: vladopajic/go-test-coverage@v2
+        uses: vladopajic/go-test-coverage@v2201
         with:
           config: services/${{ matrix.service }}/.testcoverage.yml
           profile: services/${{ matrix.service }}/coverage.out
@@ -380,7 +380,7 @@ jobs:
       # ships its own binary, so it is unaffected by GOTOOLCHAIN=local and by
       # which leg of the matrix it runs on.
       - name: Enforce coverage floor
-        uses: vladopajic/go-test-coverage@v2
+        uses: vladopajic/go-test-coverage@v2201
         with:
           config: authclient/.testcoverage.yml
           profile: authclient/coverage.out
