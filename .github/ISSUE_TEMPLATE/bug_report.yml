@@ -1,5 +1,5 @@
 name: Bug report
-description: Something behaves differently from what docs/API.md promises
+description: Something in NoGraph behaves differently from what its documentation promises
 title: "bug: "
 labels: ["bug"]
 body:
@@ -8,7 +8,7 @@ body:
       value: |
         Thanks for the report.
 
-        **Two things before you type.**
+        **Three things before you type.**
 
         🔑 **Never paste a real credential.** Anything starting `ngp_`, `ngh_` or
         `ngr_` is live. The non-secret `prefix` from `GET /auth/tokens` identifies
@@ -19,11 +19,31 @@ body:
         [private reporting](https://github.com/JAAAACCCCCCKKKK/NoGraph/security/advisories/new)
         instead. A public issue tells everyone before there is a fix.
 
-  - type: input
-    id: endpoint
+        🧪 **Do not test against nograph.cc.** If you ran into this there in
+        ordinary use, say what you saw; reproduce it on your own instance -
+        `docker compose up` from the repository root - rather than probing the
+        public one.
+
+  - type: dropdown
+    id: part
     attributes:
-      label: Endpoint
-      description: Method and path, as documented in docs/API.md.
+      label: Which part
+      options:
+        - auth
+        - forum
+        - chat
+        - authclient
+        - The nograph command-line client
+        - Deployment (compose, the K3s manifests, the images)
+        - Not sure
+    validations:
+      required: true
+
+  - type: input
+    id: where
+    attributes:
+      label: Request, frame or command
+      description: The endpoint (method and path), WebSocket frame, gRPC method or `nograph` command, as its reference names it.
       placeholder: POST /auth/tokens/{tokenID}/rename
     validations:
       required: true
@@ -31,7 +51,8 @@ body:
   - type: input
     id: got
     attributes:
-      label: Status you got
+      label: What you got
+      description: The status code, the frame, or the client's exit code and message.
       placeholder: "403"
     validations:
       required: true
@@ -39,8 +60,8 @@ body:
   - type: input
     id: expected
     attributes:
-      label: Status you expected
-      description: If docs/API.md says otherwise, quote the line — that is usually the whole bug.
+      label: What you expected
+      description: If the reference says otherwise, quote the line — that is usually the whole bug. auth's reference is services/auth/docs/API.md; every other part's is its README.
       placeholder: "200, per the rename section"
     validations:
       required: true
@@ -50,8 +71,8 @@ body:
     attributes:
       label: How to reproduce
       description: |
-        The smallest sequence of requests that shows it. curl is ideal.
-        Redact tokens to their prefix.
+        The smallest sequence that shows it: curl requests, WebSocket frames
+        or `nograph` commands. Redact tokens to their prefix.
       value: |
         1. `curl ...`
         2. `curl ...`
@@ -88,8 +109,8 @@ body:
     id: version
     attributes:
       label: Version
-      description: The `version` field from `GET /` or `GET /healthz`, or the commit you built.
-      placeholder: 1a2b3c4
+      description: The `version` field from the service's `GET /` or `GET /healthz`, or the commit you built. For the client, what `nograph --version` prints.
+      placeholder: 1a2b3c4d5e6f
     validations:
       required: true
 
@@ -97,16 +118,16 @@ body:
     id: environment
     attributes:
       label: How you are running it
-      description: Compose, a container image, `go run`, or someone else's instance. Include Postgres and Redis versions if you have them — Redis below 5.0 breaks the rate limiter specifically.
-      placeholder: docker compose, Postgres 17, Redis 7
+      description: Compose, the container images, `go run`, nograph.cc, or someone else's instance; for the client, your operating system and Python. Include Postgres, Redis and RabbitMQ versions if you have them — Redis below 5.0 breaks the rate limiter specifically.
+      placeholder: docker compose, Postgres 17, Redis 7, RabbitMQ 4
     validations:
       required: false
 
   - type: textarea
     id: logs
     attributes:
-      label: Relevant server logs
-      description: If you have access to them. Redact anything that looks like a credential.
+      label: Relevant logs
+      description: Server logs if you have access to them, or the client's output. Redact anything that looks like a credential.
       render: text
     validations:
       required: false

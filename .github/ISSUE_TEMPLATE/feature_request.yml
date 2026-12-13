@@ -1,29 +1,51 @@
 name: Feature request
-description: Propose a new endpoint, option, or behaviour
+description: Propose a new endpoint, frame, command, option, or behaviour
 title: "feat: "
 labels: ["enhancement"]
 body:
   - type: markdown
     attributes:
       value: |
-        Proposals are welcome. This service is deliberately small — it issues
-        credentials, manages their lifecycle, and resolves them for other
-        services — so the most useful thing you can do here is explain the
-        problem before the solution.
+        Proposals are welcome. NoGraph is deliberately small — auth issues
+        credentials and resolves them for the other services, and forum and
+        chat are built on it — so the most useful thing you can do here is
+        explain the problem before the solution.
 
         Worth knowing: several obvious-looking features are absent **on
-        purpose**, not by oversight. There is no `POST /auth/tokens`, no login,
-        no logout, no session, and no token expiry. The reasoning for each is in
-        [docs/API.md](https://github.com/JAAAACCCCCCKKKK/NoGraph/blob/main/services/auth/docs/API.md).
+        purpose**, not by oversight.
+
+        - **No user interface.** NoGraph ships interfaces — REST, WebSocket and
+          gRPC — and leaves screens to clients: the `nograph` command-line
+          client, or your own. Something a client cannot do through those
+          interfaces belongs here.
+        - **In auth, no `POST /auth/tokens`, no login, no logout, no session,
+          and no token expiry.** The reasoning for each is in
+          [services/auth/docs/API.md](https://github.com/JAAAACCCCCCKKKK/NoGraph/blob/main/services/auth/docs/API.md).
+
         If your proposal is one of those, say why the trade-off should change —
         that is a fair argument to make, and a much stronger issue.
+
+  - type: dropdown
+    id: part
+    attributes:
+      label: Which part
+      options:
+        - auth
+        - forum
+        - chat
+        - authclient
+        - The nograph command-line client
+        - Deployment
+        - Several, or the platform as a whole
+    validations:
+      required: true
 
   - type: textarea
     id: problem
     attributes:
       label: The problem
       description: What are you unable to do today? Describe the situation, not the feature.
-      placeholder: My service needs to … but the only way to do it is …
+      placeholder: My client needs to … but the only way to do it is …
     validations:
       required: true
 
@@ -31,10 +53,10 @@ body:
     id: proposal
     attributes:
       label: What you would like
-      description: If it is an endpoint, sketch the method, path, request and response.
+      description: If it is an endpoint, a WebSocket frame, a gRPC method or a `nograph` command, sketch it with what goes in and what comes back.
       value: |
         ```
-        POST /auth/...
+        POST /...
         ```
 
         Request:
@@ -52,8 +74,9 @@ body:
     attributes:
       label: Who is this for
       options:
-        - A user managing their own tokens
-        - Another service integrating with this one
+        - A person using a client
+        - Someone writing their own client
+        - Another service integrating with the platform
         - A moderator or administrator
         - Whoever operates the deployment
     validations:
@@ -63,7 +86,7 @@ body:
     id: alternatives
     attributes:
       label: What you tried instead
-      description: Existing endpoints you attempted, and where they fell short. If a workaround exists and is merely awkward, say so — that is still useful.
+      description: Existing endpoints or commands you attempted, and where they fell short. If a workaround exists and is merely awkward, say so — that is still useful.
     validations:
       required: false
 
@@ -75,8 +98,11 @@ body:
       options:
         - label: This does not let a token gain a permission its account was not granted in the database.
         - label: This does not let holding one token produce another.
-        - label: This does not make a revoked or suspended token usable again.
-        - label: This does not require storing personal data on the `users` table.
+        - label: This does not let a revoked or suspended token — or a socket opened with one — keep working.
+        - label: This does not put a token in a URL or pass one from service to service.
+        - label: This does not reveal anything a caller may not see; hidden things still answer 404.
+        - label: This does not require storing personal data on auth's `users` table.
+        - label: A client could use this from the documented interfaces alone.
 
   - type: textarea
     id: notes

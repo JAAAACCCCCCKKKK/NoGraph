@@ -1,22 +1,28 @@
 name: Documentation problem
-description: docs/API.md, the README, or a code comment is wrong, unclear, or out of date
+description: A reference, a README, a guide or a code comment is wrong, unclear, or out of date
 title: "docs: "
 labels: ["documentation"]
 body:
   - type: markdown
     attributes:
       value: |
-        `docs/API.md` is the contract for this service's HTTP surface — a
-        running instance serves the exact same file at `/docs`. When it
-        disagrees with the code, that is a real defect, and it is often the
-        *code* that turns out to be wrong.
+        NoGraph's references are its contracts — people write their own
+        clients against them:
+
+        - **auth**: `services/auth/docs/API.md`, which a running instance also
+          serves at `/docs`
+        - **forum** and **chat**: their READMEs
+        - **authclient** and the **`nograph` client**: their READMEs
+
+        When a reference disagrees with the code, that is a real defect, and
+        it is often the *code* that turns out to be wrong.
 
   - type: input
     id: where
     attributes:
       label: Where
       description: File and section, or the URL you were reading.
-      placeholder: docs/API.md → POST /auth/verify
+      placeholder: services/chat/README.md → Keeping clients in step
     validations:
       required: true
 
@@ -25,7 +31,7 @@ body:
     attributes:
       label: What kind of problem
       options:
-        - It contradicts what the service actually does
+        - It contradicts what the code actually does
         - It is ambiguous — I could read it two ways
         - It is missing something I needed
         - It is stale — describes something that changed
@@ -46,7 +52,7 @@ body:
     id: actual
     attributes:
       label: What is actually true
-      description: If you found this by hitting the endpoint, the request and response settle it. Redact credentials to their prefix.
+      description: If you found this by sending a request, the request and the response settle it. Send it to your own instance, not nograph.cc, and redact credentials to their prefix.
     validations:
       required: true
 

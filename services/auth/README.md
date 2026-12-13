@@ -449,12 +449,12 @@ ID — `oauth_identities` holds both providers side by side.
 ## Contributing
 
 Bug reports, integration questions and patches are all welcome. Start with
-**[docs/CONTRIBUTING.md](docs/CONTRIBUTING.md)** — it covers the local setup, how the
+**[CONTRIBUTING.md](../../docs/CONTRIBUTING.md)** — it covers the local setup, how the
 tests are split, and the few rules that keep this codebase reviewable.
 
 Found a security problem? Please **do not** open a public issue; see
-[docs/SECURITY.md](docs/SECURITY.md).
+[SECURITY.md](../../docs/SECURITY.md).
 
 ## License
 
-[MIT](LICENSE).
+[MIT](../../LICENSE).

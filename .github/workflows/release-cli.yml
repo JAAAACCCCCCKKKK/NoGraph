@@ -3,8 +3,16 @@ name: Release CLI
 # Publishes cli/ to PyPI as nograph-cli when a tag named cli-v<version> is
 # pushed, <version> being what cli/pyproject.toml says. Upload is by PyPI's
 # trusted publishing: PyPI accepts this workflow's OIDC identity, so no token
-# is stored in the repository. PyPI must list this repository and this file,
-# release-cli.yml, as a trusted publisher of nograph-cli.
+# is stored in the repository.
+#
+# Who can publish is decided outside this file, by three settings that hold
+# even against an edited copy of it:
+#   - PyPI trusts only this repository, this file and the environment `pypi`.
+#   - The `pypi` environment admits only tags matching cli-v*.
+#   - The "CLI release tags" ruleset lets only a repository admin create,
+#     move or delete a cli-v* tag.
+# The checks below catch mistakes, not attackers: whoever can push a tag can
+# also push a commit that removes them.
 
 on:
   push:
@@ -22,6 +30,17 @@ jobs:
         working-directory: cli
     steps:
       - uses: actions/checkout@v4
+        with:
+          # The whole history, so the tagged commit can be found on main.
+          fetch-depth: 0
+
+      # Releases come from main, where every change has passed CI.
+      - name: Check the tagged commit is on main
+        run: |
+          if ! git merge-base --is-ancestor HEAD origin/main; then
+            echo "::error::$GITHUB_REF_NAME points at $(git rev-parse HEAD), which is not on main: merge first, then tag"
+            exit 1
+          fi
 
       - uses: actions/setup-python@v5
         with:
@@ -80,14 +99,21 @@ jobs:
     name: Publish to PyPI
     needs: build
     runs-on: ubuntu-latest
+    # PyPI accepts an upload only from a job in this environment, and the
+    # environment admits only cli-v* tags.
+    environment:
+      name: pypi
+      url: https://pypi.org/p/nograph-cli
     permissions:
       # Trusted publishing: the job proves its identity to PyPI with an OIDC
       # token. Nothing else in this workflow may ask for one.
       id-token: write
+    # Every step here could mint that token, so each action is pinned to a
+    # commit rather than a tag that could be moved; Dependabot raises them.
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           name: dist
           path: dist/
 
-      - uses: pypa/gh-action-pypi-publish@release/v1
+      - uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3

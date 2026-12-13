@@ -146,6 +146,9 @@ merge, and push a tag named after it:
 git tag cli-v0.2.0 && git push origin cli-v0.2.0
 ```
 
-The `Release CLI` workflow checks the tag against the version, runs the lint
-and the tests, builds the sdist and the wheel, and uploads them through PyPI's
-trusted publishing - no token is stored anywhere.
+The `Release CLI` workflow checks that the tag is on `main` and names the
+version, runs the lint and the tests, builds the sdist and the wheel, and
+uploads them through PyPI's trusted publishing - no token is stored anywhere.
+Only a repository admin can push a `cli-v*` tag, and PyPI accepts an upload
+only from that workflow's `pypi` environment, which admits nothing but those
+tags.
