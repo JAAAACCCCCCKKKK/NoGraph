@@ -76,8 +76,9 @@ secretGenerator:
 
 images:
   # The six NoGraph images, tagged by deploy/build-images.sh with the last
-  # commit that changed services/. All six move together; README.md has the
-  # command.
+  # commit that changed services/. What main says here is what the Deploy
+  # workflow deploys. All six move forward together; going back, the
+  # migrations stay where they are. README.md, "Upgrading", has the commands.
   - name: ghcr.io/jaaaacccccckkkk/nograph-auth
     newTag: 25f4c9951d47
   - name: ghcr.io/jaaaacccccckkkk/nograph-auth-migrations

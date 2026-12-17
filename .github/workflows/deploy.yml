@@ -1,0 +1,181 @@
+name: Deploy
+
+# Deploys main to the K3s server: whatever deploy/k3s/kustomization.yaml says
+# there, its newTag lines above all. Merging a change to them is the review;
+# running this is the release. Nothing starts it but the repository's owner
+# pressing "Run workflow". The work is deploy/k3s/deploy.sh, which can be run
+# by hand as well: chat before forum, a check from outside, and a rollback if
+# anything fails.
+#
+# Who can deploy, and what, is decided outside this file, by settings that
+# hold even against an edited copy of it on another branch:
+#   - The `production` environment admits main only, and it alone holds the
+#     cluster's token and secrets.env.
+#   - Tailscale lets a runner in only with this repository's identity for that
+#     environment and this file on main, and then only to the server's
+#     Kubernetes API.
+#   - The token is an account that can only apply this deployment
+#     (deploy/k3s/server/deployer.yaml).
+#   - main's ruleset takes a change only with the owner's review
+#     (.github/CODEOWNERS), so nobody else can change this file there.
+# deploy/k3s/README.md, "Continuous deployment", has the setup.
+
+on:
+  workflow_dispatch:
+    inputs:
+      all_changes:
+        description: >-
+          All changes: apply changes to manifests, configuration or secrets as
+          well. Without it, a run that finds any shows them and stops.
+        type: boolean
+        default: false
+
+permissions: {}
+
+# One at a time, and never cut off half way.
+concurrency:
+  group: deploy
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    name: Deploy to production
+    # triggering_actor rather than actor: when somebody else re-runs a run the
+    # owner started, actor is still the owner.
+    if: >-
+      github.ref == 'refs/heads/main' &&
+      github.triggering_actor == github.repository_owner
+    runs-on: ubuntu-latest
+    # Three rollouts of up to five minutes each, and as many back.
+    timeout-minutes: 60
+    environment: production
+    permissions:
+      contents: read
+      id-token: write # Tailscale takes the runner's OIDC identity
+    steps:
+      # Re-running an old run would deploy main as it was then.
+      - name: Check this is still the head of main
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          head=$(gh api "repos/$GITHUB_REPOSITORY/commits/main" --jq .sha)
+          if [ "$head" != "$GITHUB_SHA" ]; then
+            echo "::error::this run is for $GITHUB_SHA, but main is at $head: start a new run"
+            exit 1
+          fi
+
+      # The actions here are pinned to commits: this job holds the keys to
+      # production. Dependabot raises them.
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          # The whole history, so the images' commit can be found on main.
+          fetch-depth: 0
+          persist-credentials: false
+
+      # The Images workflow only publishes commits of main, but images can be
+      # pushed by hand from any.
+      - name: Check the images were built from main
+        run: |
+          tags=$(sed -nE '/nograph-(auth|forum|chat)/{n;s/^ *newTag: *//p}' deploy/k3s/kustomization.yaml | sort -u)
+          if [ -z "$tags" ]; then
+            echo "::error::found no NoGraph image tag in deploy/k3s/kustomization.yaml"
+            exit 1
+          fi
+          for tag in $tags; do
+            if ! git merge-base --is-ancestor "$tag^{commit}" HEAD; then
+              echo "::error::$tag, in deploy/k3s/kustomization.yaml, is not a commit on main"
+              exit 1
+            fi
+            git log -1 --format='%h %s' "$tag"
+          done
+
+      # The server's version, rather than whatever the runner comes with.
+      # kubectl works with a server one minor version older or newer: raise
+      # it, and its checksum, when K3s is upgraded.
+      - name: Install kubectl
+        env:
+          VERSION: v1.37.4
+          SHA256: dbb78632a3ce9f64c5dbe98bf4200d3063ef67f806745cdf95caf0e1497f4ca8
+        run: |
+          curl -fsSLo "$RUNNER_TEMP/kubectl" "https://dl.k8s.io/release/$VERSION/bin/linux/amd64/kubectl"
+          echo "$SHA256  $RUNNER_TEMP/kubectl" | sha256sum --check
+          sudo install -m 755 "$RUNNER_TEMP/kubectl" /usr/local/bin/kubectl
+
+      - name: Write secrets.env
+        env:
+          SECRETS_ENV: ${{ secrets.SECRETS_ENV }}
+        run: |
+          if [ -z "$SECRETS_ENV" ]; then
+            echo "::error::the production environment has no SECRETS_ENV secret"
+            exit 1
+          fi
+          umask 077
+          printf '%s\n' "$SECRETS_ENV" > deploy/k3s/secrets.env
+          # GitHub hides the secret's lines from the log, KEY=value as they
+          # are; hide each value by itself too, and as Kubernetes encodes it.
+          while IFS= read -r line; do
+            line=${line%$'\r'}
+            case $line in '' | '#'*) continue ;; esac
+            value=${line#*=}
+            if [ -n "$value" ]; then
+              echo "::add-mask::$value"
+              echo "::add-mask::$(printf %s "$value" | base64 -w0)"
+            fi
+          done < deploy/k3s/secrets.env
+
+      # Joins the tailnet as a throwaway device, which is gone when the job
+      # ends. The client ID and audience name the identity and are not secret:
+      # the proof is the token GitHub issues to this job.
+      - name: Connect to the server's tailnet
+        uses: tailscale/github-action@064b10558093f38325e838ddea35486bdc6b1d5c # v4.4.0
+        with:
+          oauth-client-id: ${{ vars.TS_CLIENT_ID }}
+          audience: ${{ vars.TS_AUDIENCE }}
+          tags: tag:nograph-deploy
+          ping: ${{ vars.K3S_HOST }}
+
+      # K3s's certificate does not name the server's Tailscale address, but it
+      # always names `kubernetes`: checking that, against the cluster's own
+      # CA, proves as much.
+      - name: Write the kubeconfig
+        env:
+          HOST: ${{ vars.K3S_HOST }}
+          CA: ${{ vars.K3S_CA }}
+          TOKEN: ${{ secrets.K3S_TOKEN }}
+        run: |
+          umask 077
+          cat > "$RUNNER_TEMP/kubeconfig" << EOF
+          apiVersion: v1
+          kind: Config
+          clusters:
+            - name: nograph
+              cluster:
+                server: https://$HOST:6443
+                tls-server-name: kubernetes
+                certificate-authority-data: $CA
+          users:
+            - name: deployer
+              user:
+                token: $TOKEN
+          contexts:
+            - name: nograph
+              context:
+                cluster: nograph
+                user: deployer
+                namespace: nograph
+          current-context: nograph
+          EOF
+          echo "KUBECONFIG=$RUNNER_TEMP/kubeconfig" >> "$GITHUB_ENV"
+          kubectl --kubeconfig "$RUNNER_TEMP/kubeconfig" version
+
+      - name: Deploy
+        env:
+          ALL_CHANGES: ${{ inputs.all_changes }}
+        run: |
+          args=()
+          if [ "$ALL_CHANGES" = true ]; then args+=(--all-changes); fi
+          deploy/k3s/deploy.sh "${args[@]}"
+
+      - name: Delete the credentials
+        if: always()
+        run: rm -f "$RUNNER_TEMP/kubeconfig" deploy/k3s/secrets.env

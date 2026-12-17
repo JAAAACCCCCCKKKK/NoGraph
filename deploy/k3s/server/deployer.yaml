@@ -1,0 +1,107 @@
+# The account the Deploy workflow (.github/workflows/deploy.yml) uses, and all
+# it may do: read and apply what deploy/k3s puts in the nograph namespace.
+#
+# Not part of `kubectl apply -k deploy/k3s`, so that no deployment can change
+# its own permissions. Apply it once as the cluster's admin, and again after
+# changing it:
+#   kubectl apply -f deploy/k3s/server/deployer.yaml
+#
+# It may not delete anything, and may only look at the two cluster-wide
+# objects deploy/k3s has. The namespace above all: its label is what refuses
+# privileged pods, and whoever could take that off could take over the node.
+# When namespace.yaml or storageclass.yaml changes, apply it by hand.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: nograph-deploy
+  labels:
+    pod-security.kubernetes.io/enforce: restricted
+---
+# In a namespace of its own, out of its own reach.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: deployer
+  namespace: nograph-deploy
+automountServiceAccountToken: false
+---
+# Its token, which does not expire: it is the K3S_TOKEN secret of the
+# `production` environment. Deleting this object revokes it; README.md,
+# "Continuous deployment", has the commands.
+apiVersion: v1
+kind: Secret
+metadata:
+  name: deployer-token
+  namespace: nograph-deploy
+  annotations:
+    kubernetes.io/service-account.name: deployer
+type: kubernetes.io/service-account-token
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: deployer
+  namespace: nograph
+rules:
+  # What deploy/k3s is made of. kubectl apply reads each object, then creates
+  # or patches it.
+  - apiGroups: [""]
+    resources: [configmaps, secrets, services]
+    verbs: [get, create, patch]
+  - apiGroups: [apps]
+    resources: [deployments, statefulsets]
+    verbs: [get, list, watch, create, patch]
+  - apiGroups: [batch]
+    resources: [cronjobs]
+    verbs: [get, create, patch]
+  - apiGroups: [networking.k8s.io]
+    resources: [ingresses, networkpolicies]
+    verbs: [get, create, patch]
+  # To find the version to go back to, and to say why a deployment failed.
+  - apiGroups: [apps]
+    resources: [replicasets]
+    verbs: [get, list]
+  - apiGroups: [""]
+    resources: [pods, pods/log, events]
+    verbs: [get, list]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: deployer
+  namespace: nograph
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: deployer
+subjects:
+  - kind: ServiceAccount
+    name: deployer
+    namespace: nograph-deploy
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: nograph-deployer
+rules:
+  - apiGroups: [""]
+    resources: [namespaces]
+    resourceNames: [nograph]
+    verbs: [get]
+  - apiGroups: [storage.k8s.io]
+    resources: [storageclasses]
+    resourceNames: [local-path-retain]
+    verbs: [get]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: nograph-deployer
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: nograph-deployer
+subjects:
+  - kind: ServiceAccount
+    name: deployer
+    namespace: nograph-deploy

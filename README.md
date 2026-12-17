@@ -445,7 +445,7 @@ One repository, four Go modules and a Python command-line client. The modules do
 ├── docs/                 # Contributing guide and security policy; each module's README stays with it
 ├── docker-compose.yml    # The whole platform on one machine
 ├── go.work               # The four modules as one workspace, for editors
-└── .github/              # CI, the PyPI and image publishing workflows, Dependabot, the templates
+└── .github/              # CI, the publishing and deployment workflows, Dependabot, the templates
 ```
 
 `go.work` lets an editor and `go` commands run from the root see all four modules. It also makes the go command pick one version of each dependency across them, which is not what a Dockerfile building a single service gets, so CI sets `GOWORK=off`. Do the same when a result has to match what ships.
@@ -497,6 +497,8 @@ go run github.com/vladopajic/go-test-coverage/v2@v2.20.0 --config=.testcoverage.
 One workflow, [`.github/workflows/ci.yml`](.github/workflows/ci.yml), covers all four modules. The services run as a matrix against a real Postgres, Redis and RabbitMQ, fail if any test was skipped, and build the container image. `authclient` is additionally tested on the oldest Go it supports, linted, and scanned with `govulncheck`; the client is linted, tested and its package built.
 
 Two more workflows publish. [`images.yml`](.github/workflows/images.yml) pushes the six linux/arm64 images to GHCR once CI has passed on a push to `main` that changed `services/`. [`release-cli.yml`](.github/workflows/release-cli.yml) uploads the client to PyPI when a repository admin pushes a `cli-v*` tag.
+
+[`deploy.yml`](.github/workflows/deploy.yml) deploys what `main` says to the K3s server behind nograph.cc, and goes back to the old version if that fails. Only the repository's owner can run it, by hand; [`deploy/k3s/README.md`](deploy/k3s/README.md#upgrading) has the details.
 
 ### Contributing
 1. Fork this repository

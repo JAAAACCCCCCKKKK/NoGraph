@@ -202,10 +202,11 @@ on two Go versions, linted and scanned. The client is linted, tested on Python
 3.11 and 3.13, and its package built. A secret scan runs over every pushed
 commit.
 
-Nothing a pull request runs can publish. Once CI has passed on a push to
-`main`, `.github/workflows/images.yml` builds the six server images for
-linux/arm64 and pushes them to GHCR, if `services/` changed; `release-cli.yml` publishes the client
-only for a `cli-v*` tag.
+Nothing a pull request runs can publish or deploy. Once CI has passed on a
+push to `main`, `.github/workflows/images.yml` builds the six server images
+for linux/arm64 and pushes them to GHCR, if `services/` changed;
+`release-cli.yml` publishes the client only for a `cli-v*` tag; and
+`deploy.yml` deploys `main` to nograph.cc only when the maintainer runs it.
 
 ## Making a change
 
