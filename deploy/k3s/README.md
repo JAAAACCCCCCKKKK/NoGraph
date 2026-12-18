@@ -341,14 +341,32 @@ dashboard is larger.
 
 ### Setting it up
 
-Once. First, Tailscale, in its admin console: under DNS, turn on MagicDNS and
-HTTPS certificates (the server's tailnet name then appears in public
-certificate transparency logs); under Access controls, let your own devices
-reach the server on 8443, and nothing else:
+First, in TailScale's admin console:
 
-```json
-{"src": ["autogroup:member"], "dst": ["tag:nograph-server"], "ip": ["tcp:8443"]}
-```
+- Under DNS, turn on MagicDNS and HTTPS certificates. The server's tailnet
+  name then appears in public certificate transparency logs.
+- Under Access controls, change the one policy the tailnet has, the one from
+  step 3 of [continuous deployment](#continuous-deployment). Add a grant that
+  lets your own devices reach the server on 8443, and nothing else. Also add
+  8443 to the ports its test denies the Deploy workflow. The two sections
+  become:
+
+  ```json
+  "grants": [
+    {"src": ["tag:nograph-deploy"], "dst": ["tag:nograph-server"], "ip": ["tcp:6443"]},
+    {"src": ["autogroup:member"], "dst": ["tag:nograph-server"], "ip": ["tcp:8443"]}
+  ],
+  "tests": [
+    {"src": "tag:nograph-deploy", "proto": "tcp", "accept": ["tag:nograph-server:6443"], "deny": ["tag:nograph-server:22", "tag:nograph-server:443", "tag:nograph-server:8443"]}
+  ]
+  ```
+
+Next, install Tailscale on the device whose browser will show Grafana, and
+sign in as a member of the tailnet. Leave its DNS
+setting on, because only Tailscale's DNS resolves `*.ts.net` names. Don't tag
+the device: a tagged device is not a member, so the grant would not cover
+it. Once the grant is saved, `tailscale status` on the device lists the
+server.
 
 Then, with kubectl pointing at the cluster as its admin:
 
