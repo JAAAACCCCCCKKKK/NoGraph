@@ -940,7 +940,7 @@
     {
       "type": "row",
       "id": 16,
-      "title": "Pods",
+      "title": "Services, as they report themselves",
       "collapsed": false,
       "gridPos": {
         "h": 1,
@@ -953,6 +953,941 @@
     {
       "type": "timeseries",
       "id": 17,
+      "title": "Requests per second, by route",
+      "description": "Requests each service answered, by route template, a 429 from the rate limiter included. A path no route matches is /*, the catch-all under the root, or unmatched. The kubelet's probes of /healthz and /readyz are left out.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 0,
+        "y": 23
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "sum by (service, route) (rate(nograph_http_requests_total{route!~\"/(healthz|readyz)\"}[$__rate_interval]))",
+          "legendFormat": "{{service}} {{route}}"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "reqps",
+          "min": 0,
+          "custom": {
+            "drawStyle": "line",
+            "lineWidth": 1,
+            "fillOpacity": 10,
+            "showPoints": "never",
+            "spanNulls": false,
+            "axisSoftMin": 0,
+            "stacking": {
+              "mode": "none",
+              "group": "A"
+            }
+          },
+          "color": {
+            "mode": "palette-classic"
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      }
+    },
+    {
+      "type": "timeseries",
+      "id": 18,
+      "title": "Slowest routes, 95th percentile",
+      "description": "How long 95% of each route's requests took, measured inside the service. WebSockets are left out: their request lasts as long as the socket.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 12,
+        "y": 23
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "histogram_quantile(0.95, sum by (service, route, le) (rate(nograph_http_request_duration_seconds_bucket{route!~\"/(healthz|readyz)\"}[$__rate_interval])))",
+          "legendFormat": "{{service}} {{route}}"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s",
+          "min": 0,
+          "custom": {
+            "drawStyle": "line",
+            "lineWidth": 1,
+            "fillOpacity": 10,
+            "showPoints": "never",
+            "spanNulls": false,
+            "axisSoftMin": 0,
+            "stacking": {
+              "mode": "none",
+              "group": "A"
+            }
+          },
+          "color": {
+            "mode": "palette-classic"
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      }
+    },
+    {
+      "type": "timeseries",
+      "id": 19,
+      "title": "Server errors, by route",
+      "description": "5xx answers per second, by route and status. Empty is right.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 8,
+        "x": 0,
+        "y": 31
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "sum by (service, route, code) (rate(nograph_http_requests_total{code=~\"5..\"}[$__rate_interval])) > 0",
+          "legendFormat": "{{service}} {{route}} {{code}}"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "reqps",
+          "min": 0,
+          "custom": {
+            "drawStyle": "line",
+            "lineWidth": 1,
+            "fillOpacity": 10,
+            "showPoints": "never",
+            "spanNulls": false,
+            "axisSoftMin": 0,
+            "stacking": {
+              "mode": "none",
+              "group": "A"
+            }
+          },
+          "color": {
+            "mode": "palette-classic"
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      }
+    },
+    {
+      "type": "timeseries",
+      "id": 20,
+      "title": "gRPC calls per second",
+      "description": "Calls the services answered from one another, by method and status code: auth's VerifyToken for forum and chat, and forum's and chat's for each other.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 8,
+        "x": 8,
+        "y": 31
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "sum by (rpc, code) (label_replace(rate(nograph_grpc_server_handled_total{method!~\"/grpc[.]health[.].+\"}[$__rate_interval]), \"rpc\", \"$1\", \"method\", \"/nograph[.][a-z]+[.]v1[.](.+)\"))",
+          "legendFormat": "{{rpc}} {{code}}"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "reqps",
+          "min": 0,
+          "custom": {
+            "drawStyle": "line",
+            "lineWidth": 1,
+            "fillOpacity": 10,
+            "showPoints": "never",
+            "spanNulls": false,
+            "axisSoftMin": 0,
+            "stacking": {
+              "mode": "none",
+              "group": "A"
+            }
+          },
+          "color": {
+            "mode": "palette-classic"
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      }
+    },
+    {
+      "type": "timeseries",
+      "id": 21,
+      "title": "gRPC latency, 95th percentile",
+      "description": "How long 95% of each method's calls took, in the service answering them.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 8,
+        "x": 16,
+        "y": 31
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "histogram_quantile(0.95, sum by (rpc, le) (label_replace(rate(nograph_grpc_server_handling_seconds_bucket{method!~\"/grpc[.]health[.].+\"}[$__rate_interval]), \"rpc\", \"$1\", \"method\", \"/nograph[.][a-z]+[.]v1[.](.+)\")))",
+          "legendFormat": "{{rpc}}"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s",
+          "min": 0,
+          "custom": {
+            "drawStyle": "line",
+            "lineWidth": 1,
+            "fillOpacity": 10,
+            "showPoints": "never",
+            "spanNulls": false,
+            "axisSoftMin": 0,
+            "stacking": {
+              "mode": "none",
+              "group": "A"
+            }
+          },
+          "color": {
+            "mode": "palette-classic"
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      }
+    },
+    {
+      "type": "timeseries",
+      "id": 22,
+      "title": "Open sockets",
+      "description": "Authenticated WebSockets open on forum and chat, all replicas together.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 8,
+        "x": 0,
+        "y": 39
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "sum by (service) (nograph_websocket_connections)",
+          "legendFormat": "{{service}}"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "none",
+          "min": 0,
+          "custom": {
+            "drawStyle": "line",
+            "lineWidth": 1,
+            "fillOpacity": 10,
+            "showPoints": "never",
+            "spanNulls": false,
+            "axisSoftMin": 0,
+            "stacking": {
+              "mode": "none",
+              "group": "A"
+            }
+          },
+          "color": {
+            "mode": "palette-classic"
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      }
+    },
+    {
+      "type": "timeseries",
+      "id": 23,
+      "title": "Sockets closed, by code",
+      "description": "Per interval, by the close code the service gave. 1000 the client left or the server stopped; 1001 the connection failed; 1008 a client too slow to keep up; 1011 the session could not open; 1013 auth unreachable for too long; 4401 the token is gone; 4403 it is suspended or revoked.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 8,
+        "x": 8,
+        "y": 39
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "sum by (service, code) (increase(nograph_websocket_disconnects_total[$__rate_interval])) > 0",
+          "legendFormat": "{{service}} {{code}}"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "none",
+          "min": 0,
+          "custom": {
+            "drawStyle": "bars",
+            "lineWidth": 1,
+            "fillOpacity": 60,
+            "showPoints": "never",
+            "spanNulls": false,
+            "axisSoftMin": 0,
+            "stacking": {
+              "mode": "none",
+              "group": "A"
+            }
+          },
+          "color": {
+            "mode": "palette-classic"
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      }
+    },
+    {
+      "type": "timeseries",
+      "id": 24,
+      "title": "Rate limiting",
+      "description": "Requests refused with 429, by service and budget; and requests let through unmetered because Redis could not be asked, which should be none.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 8,
+        "x": 16,
+        "y": 39
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "sum by (service, scope) (rate(nograph_ratelimit_rejections_total[$__rate_interval])) > 0",
+          "legendFormat": "{{service}} {{scope}} refused"
+        },
+        {
+          "refId": "B",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "sum by (service, scope) (rate(nograph_ratelimit_errors_total[$__rate_interval])) > 0",
+          "legendFormat": "{{service}} {{scope}} unmetered"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "reqps",
+          "min": 0,
+          "custom": {
+            "drawStyle": "line",
+            "lineWidth": 1,
+            "fillOpacity": 10,
+            "showPoints": "never",
+            "spanNulls": false,
+            "axisSoftMin": 0,
+            "stacking": {
+              "mode": "none",
+              "group": "A"
+            }
+          },
+          "color": {
+            "mode": "palette-classic"
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      }
+    },
+    {
+      "type": "timeseries",
+      "id": 25,
+      "title": "Outbox waiting",
+      "description": "Events recorded and not yet confirmed by the broker, in auth's and forum's outboxes. Every replica reads the same table. Near 0 is right: a count that keeps growing means the broker is not taking them.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 6,
+        "x": 0,
+        "y": 47
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "max by (service) (nograph_outbox_events)",
+          "legendFormat": "{{service}}"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "none",
+          "min": 0,
+          "custom": {
+            "drawStyle": "line",
+            "lineWidth": 1,
+            "fillOpacity": 10,
+            "showPoints": "never",
+            "spanNulls": false,
+            "axisSoftMin": 0,
+            "stacking": {
+              "mode": "none",
+              "group": "A"
+            }
+          },
+          "color": {
+            "mode": "palette-classic"
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      }
+    },
+    {
+      "type": "timeseries",
+      "id": 26,
+      "title": "Oldest waiting event",
+      "description": "How long the oldest event in each outbox has been waiting.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 6,
+        "x": 6,
+        "y": 47
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "max by (service) (nograph_outbox_oldest_event_age_seconds)",
+          "legendFormat": "{{service}}"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s",
+          "min": 0,
+          "custom": {
+            "drawStyle": "line",
+            "lineWidth": 1,
+            "fillOpacity": 10,
+            "showPoints": "never",
+            "spanNulls": false,
+            "axisSoftMin": 0,
+            "stacking": {
+              "mode": "none",
+              "group": "A"
+            }
+          },
+          "color": {
+            "mode": "palette-classic"
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      }
+    },
+    {
+      "type": "timeseries",
+      "id": 27,
+      "title": "Consumers subscribed",
+      "description": "1 while a consumer is subscribed to its queue, 0 while it is reconnecting. token-events is each replica's own queue of auth's token events; the others are shared by the replicas.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 6,
+        "x": 12,
+        "y": 47
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "min by (service, consumer) (nograph_amqp_consumer_up)",
+          "legendFormat": "{{service}} {{consumer}}"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "none",
+          "min": 0,
+          "custom": {
+            "drawStyle": "line",
+            "lineWidth": 1,
+            "fillOpacity": 10,
+            "showPoints": "never",
+            "spanNulls": false,
+            "axisSoftMin": 0,
+            "stacking": {
+              "mode": "none",
+              "group": "A"
+            }
+          },
+          "color": {
+            "mode": "palette-classic"
+          },
+          "max": 1
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      }
+    },
+    {
+      "type": "timeseries",
+      "id": 28,
+      "title": "Messages consumed",
+      "description": "What became of each message: acked, retried (handed back for later) or dead_lettered (given up on); for token events, handled or dropped as malformed.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 6,
+        "x": 18,
+        "y": 47
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "sum by (consumer, outcome) (rate(nograph_amqp_messages_total[$__rate_interval])) > 0",
+          "legendFormat": "{{consumer}} {{outcome}}"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ops",
+          "min": 0,
+          "custom": {
+            "drawStyle": "line",
+            "lineWidth": 1,
+            "fillOpacity": 10,
+            "showPoints": "never",
+            "spanNulls": false,
+            "axisSoftMin": 0,
+            "stacking": {
+              "mode": "none",
+              "group": "A"
+            }
+          },
+          "color": {
+            "mode": "palette-classic"
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      }
+    },
+    {
+      "type": "timeseries",
+      "id": 29,
+      "title": "Token cache hit ratio",
+      "description": "Share of auth's token lookups a cache answered; the rest went to the database. redis is the shared cache of each token's owner, permissions and state; negative is each replica's memory of hashes that name no token.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 6,
+        "x": 0,
+        "y": 55
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "sum by (cache) (rate(nograph_token_cache_lookups_total{result=\"hit\"}[$__rate_interval])) / sum by (cache) (rate(nograph_token_cache_lookups_total[$__rate_interval]))",
+          "legendFormat": "{{cache}}"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "percentunit",
+          "min": 0,
+          "custom": {
+            "drawStyle": "line",
+            "lineWidth": 1,
+            "fillOpacity": 10,
+            "showPoints": "never",
+            "spanNulls": false,
+            "axisSoftMin": 0,
+            "stacking": {
+              "mode": "none",
+              "group": "A"
+            }
+          },
+          "color": {
+            "mode": "palette-classic"
+          },
+          "max": 1
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      }
+    },
+    {
+      "type": "timeseries",
+      "id": 30,
+      "title": "Token cache lookups",
+      "description": "Per second, by cache and result. An error is Redis unreachable or an entry that could not be trusted; either way the database answered.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 6,
+        "x": 6,
+        "y": 55
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "sum by (cache, result) (rate(nograph_token_cache_lookups_total[$__rate_interval])) > 0",
+          "legendFormat": "{{cache}} {{result}}"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ops",
+          "min": 0,
+          "custom": {
+            "drawStyle": "line",
+            "lineWidth": 1,
+            "fillOpacity": 10,
+            "showPoints": "never",
+            "spanNulls": false,
+            "axisSoftMin": 0,
+            "stacking": {
+              "mode": "none",
+              "group": "A"
+            }
+          },
+          "color": {
+            "mode": "palette-classic"
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      }
+    },
+    {
+      "type": "table",
+      "id": 31,
+      "title": "Versions",
+      "description": "The build each replica runs, as stamped into it, and the Go release that compiled it.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 12,
+        "y": 55
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "nograph_build_info",
+          "legendFormat": "__auto",
+          "instant": true,
+          "range": false,
+          "format": "table"
+        }
+      ],
+      "transformations": [
+        {
+          "id": "organize",
+          "options": {
+            "excludeByName": {
+              "Time": true
+            },
+            "includeByName": {
+              "service": true,
+              "pod": true,
+              "version": true,
+              "go_version": true,
+              "Value": true
+            },
+            "indexByName": {
+              "service": 0,
+              "pod": 1,
+              "version": 2,
+              "go_version": 3,
+              "Value": 4
+            },
+            "renameByName": {}
+          }
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "mappings": [],
+          "custom": {
+            "align": "auto"
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "showHeader": true,
+        "cellHeight": "sm",
+        "footer": {
+          "show": false
+        }
+      }
+    },
+    {
+      "type": "row",
+      "id": 32,
+      "title": "Pods",
+      "collapsed": false,
+      "gridPos": {
+        "h": 1,
+        "w": 24,
+        "x": 0,
+        "y": 63
+      },
+      "panels": []
+    },
+    {
+      "type": "timeseries",
+      "id": 33,
       "title": "Memory, share of limit",
       "description": "Each container's working set against its memory limit. At 100% it is killed (OOMKilled). Containers without a limit are not shown.",
       "datasource": {
@@ -963,7 +1898,7 @@
         "h": 8,
         "w": 12,
         "x": 0,
-        "y": 23
+        "y": 64
       },
       "targets": [
         {
@@ -1029,7 +1964,7 @@
     },
     {
       "type": "timeseries",
-      "id": 18,
+      "id": 34,
       "title": "Memory",
       "description": "Each container's working set, the figure its limit is checked against.",
       "datasource": {
@@ -1040,7 +1975,7 @@
         "h": 8,
         "w": 12,
         "x": 12,
-        "y": 23
+        "y": 64
       },
       "targets": [
         {
@@ -1089,7 +2024,7 @@
     },
     {
       "type": "timeseries",
-      "id": 19,
+      "id": 35,
       "title": "CPU, cores",
       "description": "CPU time used per pod, in cores. The node has 2; a t4g.medium earns CPU credits for 20% of each, which only CloudWatch shows.",
       "datasource": {
@@ -1100,7 +2035,7 @@
         "h": 8,
         "w": 12,
         "x": 0,
-        "y": 31
+        "y": 72
       },
       "targets": [
         {
@@ -1149,7 +2084,7 @@
     },
     {
       "type": "timeseries",
-      "id": 20,
+      "id": 36,
       "title": "Restarts",
       "description": "Container restarts, per interval.",
       "datasource": {
@@ -1160,7 +2095,7 @@
         "h": 8,
         "w": 6,
         "x": 12,
-        "y": 31
+        "y": 72
       },
       "targets": [
         {
@@ -1209,7 +2144,7 @@
     },
     {
       "type": "table",
-      "id": 21,
+      "id": 37,
       "title": "Last killed for memory",
       "description": "Containers whose last exit was an OOM kill. Empty is right.",
       "datasource": {
@@ -1220,7 +2155,7 @@
         "h": 8,
         "w": 6,
         "x": 18,
-        "y": 31
+        "y": 72
       },
       "targets": [
         {
@@ -1278,20 +2213,20 @@
     },
     {
       "type": "row",
-      "id": 22,
+      "id": 38,
       "title": "RabbitMQ",
       "collapsed": false,
       "gridPos": {
         "h": 1,
         "w": 24,
         "x": 0,
-        "y": 39
+        "y": 80
       },
       "panels": []
     },
     {
       "type": "timeseries",
-      "id": 23,
+      "id": 39,
       "title": "Messages waiting",
       "description": "Messages in each queue, ready or delivered and not yet acknowledged. The amq.gen- queues are forum's and chat's, one per running instance, to close sockets on token events.",
       "datasource": {
@@ -1302,7 +2237,7 @@
         "h": 8,
         "w": 9,
         "x": 0,
-        "y": 40
+        "y": 81
       },
       "targets": [
         {
@@ -1351,7 +2286,7 @@
     },
     {
       "type": "timeseries",
-      "id": 24,
+      "id": 40,
       "title": "Dead-letter queues",
       "description": "Messages a consumer gave up on. Above 0 needs looking at.",
       "datasource": {
@@ -1362,7 +2297,7 @@
         "h": 8,
         "w": 5,
         "x": 9,
-        "y": 40
+        "y": 81
       },
       "targets": [
         {
@@ -1411,7 +2346,7 @@
     },
     {
       "type": "timeseries",
-      "id": 25,
+      "id": 41,
       "title": "Consumers",
       "description": "Consumers on each queue. A durable queue at 0 means its service is not taking its messages.",
       "datasource": {
@@ -1422,7 +2357,7 @@
         "h": 8,
         "w": 5,
         "x": 14,
-        "y": 40
+        "y": 81
       },
       "targets": [
         {
@@ -1471,7 +2406,7 @@
     },
     {
       "type": "timeseries",
-      "id": 26,
+      "id": 42,
       "title": "Broker memory",
       "description": "The broker's memory against its high watermark, past which it blocks publishers.",
       "datasource": {
@@ -1482,7 +2417,7 @@
         "h": 8,
         "w": 5,
         "x": 19,
-        "y": 40
+        "y": 81
       },
       "targets": [
         {
@@ -1540,20 +2475,20 @@
     },
     {
       "type": "row",
-      "id": 27,
+      "id": 43,
       "title": "Redis",
       "collapsed": false,
       "gridPos": {
         "h": 1,
         "w": 24,
         "x": 0,
-        "y": 48
+        "y": 89
       },
       "panels": []
     },
     {
       "type": "timeseries",
-      "id": 28,
+      "id": 44,
       "title": "Memory",
       "description": "Past maxmemory, Redis evicts the least recently used keys.",
       "datasource": {
@@ -1564,7 +2499,7 @@
         "h": 8,
         "w": 6,
         "x": 0,
-        "y": 49
+        "y": 90
       },
       "targets": [
         {
@@ -1622,7 +2557,7 @@
     },
     {
       "type": "timeseries",
-      "id": 29,
+      "id": 45,
       "title": "Keys evicted and expired",
       "description": "Evicted keys were pushed out by maxmemory - rate-limit buckets and cached tokens among them, rebuilt as used. Steady eviction means Redis is too small.",
       "datasource": {
@@ -1633,7 +2568,7 @@
         "h": 8,
         "w": 6,
         "x": 6,
-        "y": 49
+        "y": 90
       },
       "targets": [
         {
@@ -1691,7 +2626,7 @@
     },
     {
       "type": "timeseries",
-      "id": 30,
+      "id": 46,
       "title": "Keys per database",
       "description": "db0 auth, db1 forum, db2 chat.",
       "datasource": {
@@ -1702,7 +2637,7 @@
         "h": 8,
         "w": 6,
         "x": 12,
-        "y": 49
+        "y": 90
       },
       "targets": [
         {
@@ -1751,7 +2686,7 @@
     },
     {
       "type": "timeseries",
-      "id": 31,
+      "id": 47,
       "title": "Clients",
       "description": "Open connections to Redis.",
       "datasource": {
@@ -1762,7 +2697,7 @@
         "h": 8,
         "w": 6,
         "x": 18,
-        "y": 49
+        "y": 90
       },
       "targets": [
         {
@@ -1811,20 +2746,20 @@
     },
     {
       "type": "row",
-      "id": 32,
+      "id": 48,
       "title": "Postgres",
       "collapsed": false,
       "gridPos": {
         "h": 1,
         "w": 24,
         "x": 0,
-        "y": 57
+        "y": 98
       },
       "panels": []
     },
     {
       "type": "timeseries",
-      "id": 33,
+      "id": 49,
       "title": "Connections",
       "description": "Open connections per database.",
       "datasource": {
@@ -1835,7 +2770,7 @@
         "h": 8,
         "w": 8,
         "x": 0,
-        "y": 58
+        "y": 99
       },
       "targets": [
         {
@@ -1884,7 +2819,7 @@
     },
     {
       "type": "timeseries",
-      "id": 34,
+      "id": 50,
       "title": "Transactions per second",
       "description": "Committed, and rolled back, per database.",
       "datasource": {
@@ -1895,7 +2830,7 @@
         "h": 8,
         "w": 8,
         "x": 8,
-        "y": 58
+        "y": 99
       },
       "targets": [
         {
@@ -1953,7 +2888,7 @@
     },
     {
       "type": "timeseries",
-      "id": 35,
+      "id": 51,
       "title": "Database size",
       "description": "On disk, per database.",
       "datasource": {
@@ -1964,7 +2899,7 @@
         "h": 8,
         "w": 8,
         "x": 16,
-        "y": 58
+        "y": 99
       },
       "targets": [
         {
@@ -2013,20 +2948,20 @@
     },
     {
       "type": "row",
-      "id": 36,
+      "id": 52,
       "title": "Node",
       "collapsed": false,
       "gridPos": {
         "h": 1,
         "w": 24,
         "x": 0,
-        "y": 66
+        "y": 107
       },
       "panels": []
     },
     {
       "type": "timeseries",
-      "id": 37,
+      "id": 53,
       "title": "CPU",
       "description": "Share of the node's CPU in use.",
       "datasource": {
@@ -2037,7 +2972,7 @@
         "h": 8,
         "w": 8,
         "x": 0,
-        "y": 67
+        "y": 108
       },
       "targets": [
         {
@@ -2087,7 +3022,7 @@
     },
     {
       "type": "timeseries",
-      "id": 38,
+      "id": 54,
       "title": "Memory",
       "description": "Used (total less available) against the total. There is no swap.",
       "datasource": {
@@ -2098,7 +3033,7 @@
         "h": 8,
         "w": 8,
         "x": 8,
-        "y": 67
+        "y": 108
       },
       "targets": [
         {
@@ -2156,7 +3091,7 @@
     },
     {
       "type": "timeseries",
-      "id": 39,
+      "id": 55,
       "title": "Disk",
       "description": "Used share of each real filesystem.",
       "datasource": {
@@ -2167,7 +3102,7 @@
         "h": 8,
         "w": 8,
         "x": 16,
-        "y": 67
+        "y": 108
       },
       "targets": [
         {
@@ -2233,20 +3168,20 @@
     },
     {
       "type": "row",
-      "id": 40,
+      "id": 56,
       "title": "Monitoring",
       "collapsed": false,
       "gridPos": {
         "h": 1,
         "w": 24,
         "x": 0,
-        "y": 75
+        "y": 116
       },
       "panels": []
     },
     {
       "type": "timeseries",
-      "id": 41,
+      "id": 57,
       "title": "Prometheus storage",
       "description": "What Prometheus keeps on its volume, against its 4 GiB cap: past it, the oldest data goes.",
       "datasource": {
@@ -2257,7 +3192,7 @@
         "h": 8,
         "w": 8,
         "x": 0,
-        "y": 76
+        "y": 117
       },
       "targets": [
         {
@@ -2315,7 +3250,7 @@
     },
     {
       "type": "timeseries",
-      "id": 42,
+      "id": 58,
       "title": "Series",
       "description": "Series in memory. Prometheus's memory grows with this.",
       "datasource": {
@@ -2326,7 +3261,7 @@
         "h": 8,
         "w": 8,
         "x": 8,
-        "y": 76
+        "y": 117
       },
       "targets": [
         {
@@ -2375,7 +3310,7 @@
     },
     {
       "type": "table",
-      "id": 43,
+      "id": 59,
       "title": "Targets",
       "description": "Every scrape target and whether the last scrape reached it.",
       "datasource": {
@@ -2386,7 +3321,7 @@
         "h": 8,
         "w": 8,
         "x": 16,
-        "y": 76
+        "y": 117
       },
       "targets": [
         {

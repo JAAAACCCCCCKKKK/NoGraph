@@ -3,6 +3,8 @@ package authcache
 import (
 	"sync"
 	"time"
+
+	"github.com/JAAAACCCCCCKKKK/nograph-auth/internal/metrics"
 )
 
 // MissCache remembers hashes that name no token at all, so the second caller
@@ -71,6 +73,11 @@ type MissCache struct {
 	rotated  time.Time
 }
 
+var (
+	negativeHits   = metrics.TokenCacheLookups.WithLabelValues("negative", "hit")
+	negativeMisses = metrics.TokenCacheLookups.WithLabelValues("negative", "miss")
+)
+
 const (
 	// defaultMissCapacity bounds one generation, so the cache holds at most
 	// twice this many hashes. At 64 bytes of hex per key that is a few
@@ -100,11 +107,19 @@ func NewMissCache(capacity int) *MissCache {
 
 // Has reports whether this hash is known to name no token. False means "ask
 // the database" — never "a token exists" — so a nil cache, a rotated-out
-// entry and a hash never seen before are all the same answer.
-func (m *MissCache) Has(hash string) bool {
+// entry and a hash never seen before are all the same answer. Each answer is
+// counted (see metrics.TokenCacheLookups), except a nil cache's.
+func (m *MissCache) Has(hash string) (known bool) {
 	if m == nil {
 		return false
 	}
+	defer func() {
+		if known {
+			negativeHits.Inc()
+		} else {
+			negativeMisses.Inc()
+		}
+	}()
 
 	m.mu.Lock()
 	defer m.mu.Unlock()

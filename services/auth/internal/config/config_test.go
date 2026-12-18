@@ -25,7 +25,7 @@ var optional = []string{
 	"FIRST_SUPERUSER_GITHUB_EMAIL", "FIRST_SUPERUSER_GOOGLE_EMAIL", "SPA_REDIRECT_URL",
 	"CORS_ALLOWED_ORIGINS", "RATE_LIMIT_RPS", "RATE_LIMIT_BURST",
 	"VERIFY_RATE_LIMIT_RPS", "VERIFY_RATE_LIMIT_BURST", "AUTH_CACHE_TTL_SECONDS",
-	"AMQP_URL", "TRUSTED_PROXIES",
+	"AMQP_URL", "TRUSTED_PROXIES", "METRICS_PORT",
 }
 
 func setRequired(t *testing.T) {
@@ -68,7 +68,8 @@ func TestLoadAppliesDefaults(t *testing.T) {
 	// Google is off, the bootstrap is off, CORS is off, and the callback
 	// returns JSON - none of them defaulted to something.
 	if cfg.GoogleClientID != "" || cfg.FirstSuperuserGitHubEmail != "" || cfg.FirstSuperuserGoogleEmail != "" ||
-		cfg.SPARedirectURL != "" || cfg.CORSAllowedOrigins != nil || cfg.TrustedProxies != nil || cfg.AMQPURL != "" {
+		cfg.SPARedirectURL != "" || cfg.CORSAllowedOrigins != nil || cfg.TrustedProxies != nil || cfg.AMQPURL != "" ||
+		cfg.MetricsPort != "" {
 		t.Errorf("optional settings were not empty: %+v", cfg)
 	}
 }
@@ -92,6 +93,7 @@ func TestLoadReadsEveryVariable(t *testing.T) {
 		"AUTH_CACHE_TTL_SECONDS":       "15",
 		"AMQP_URL":                     " amqp://user:pass@broker:5672/ ",
 		"TRUSTED_PROXIES":              " 10.42.0.0/16, ,192.0.2.7 ",
+		"METRICS_PORT":                 " 19191 ",
 	} {
 		t.Setenv(key, value)
 	}
@@ -110,6 +112,7 @@ func TestLoadReadsEveryVariable(t *testing.T) {
 		GoogleClientSecret: "g-secret",
 		Port:               "18080",
 		GRPCPort:           "19090",
+		MetricsPort:        "19191",
 		// A trailing slash would double up when a path is appended, and the
 		// OAuth callback URL has to match the registered one exactly.
 		PublicBaseURL:             "https://auth.example.com",

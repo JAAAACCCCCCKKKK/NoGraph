@@ -45,7 +45,9 @@ import (
 	"strings"
 	"time"
 
+	"github.com/JAAAACCCCCCKKKK/nograph-auth/internal/metrics"
 	"github.com/google/uuid"
+	"github.com/prometheus/client_golang/prometheus"
 	"github.com/redis/go-redis/v9"
 )
 
@@ -164,22 +166,44 @@ func (c *Cache) enabled() bool {
 // whether because nothing is cached, the entry expired, Redis is
 // unreachable, or the cached data was unparsable - every one of those must
 // fall back to the database rather than be trusted, so none is distinguished
-// from the others here.
+// from the others for the caller. The metrics tell them apart (see
+// metrics.TokenCacheLookups); a disabled cache is not counted, having no
+// lookups to count.
 func (c *Cache) Get(ctx context.Context, tokenHash string) (entry Entry, ok bool) {
 	if !c.enabled() {
 		return Entry{}, false
 	}
+	entry, result := c.get(ctx, tokenHash)
+	lookups[result].Inc()
+	return entry, result == resultHit
+}
 
+// The results of a lookup in the Redis cache, as metrics label them: an entry
+// that could be trusted, none at all, or one that could not be read.
+const (
+	resultHit   = "hit"
+	resultMiss  = "miss"
+	resultError = "error"
+)
+
+var lookups = map[string]prometheus.Counter{
+	resultHit:   metrics.TokenCacheLookups.WithLabelValues("redis", resultHit),
+	resultMiss:  metrics.TokenCacheLookups.WithLabelValues("redis", resultMiss),
+	resultError: metrics.TokenCacheLookups.WithLabelValues("redis", resultError),
+}
+
+// get is Get's lookup, saying which result it came to.
+func (c *Cache) get(ctx context.Context, tokenHash string) (entry Entry, result string) {
 	ctx, cancel := context.WithTimeout(ctx, redisTimeout)
 	defer cancel()
 
 	members, err := c.Client.ZRange(ctx, keyPrefix+tokenHash, 0, -1).Result()
 	if err != nil {
 		log.Printf("authcache: redis unavailable, treating as cache miss: %v", err)
-		return Entry{}, false
+		return Entry{}, resultError
 	}
 	if len(members) == 0 {
-		return Entry{}, false
+		return Entry{}, resultMiss
 	}
 
 	entry = Entry{Permissions: make(map[string]bool)}
@@ -200,14 +224,14 @@ func (c *Cache) Get(ctx context.Context, tokenHash string) (entry Entry, ok bool
 			id, err := uuid.Parse(strings.TrimPrefix(m, userPrefix))
 			if err != nil {
 				log.Printf("authcache: malformed user member %q, treating as cache miss", m)
-				return Entry{}, false
+				return Entry{}, resultError
 			}
 			entry.UserID = id
 		case strings.HasPrefix(m, tokenPrefix):
 			id, err := uuid.Parse(strings.TrimPrefix(m, tokenPrefix))
 			if err != nil {
 				log.Printf("authcache: malformed token member %q, treating as cache miss", m)
-				return Entry{}, false
+				return Entry{}, resultError
 			}
 			entry.TokenID = id
 		default:
@@ -218,7 +242,7 @@ func (c *Cache) Get(ctx context.Context, tokenHash string) (entry Entry, ok bool
 	// partially failed) must not be trusted as either valid or invalid.
 	if !sawValid {
 		log.Printf("authcache: cache entry for a token is missing its valid flag, treating as cache miss")
-		return Entry{}, false
+		return Entry{}, resultError
 	}
 	// The usability flag is required only on a live entry. Invalidate's
 	// tombstones hold nothing but the FALSE sentinel by design, and demanding
@@ -227,9 +251,9 @@ func (c *Cache) Get(ctx context.Context, tokenHash string) (entry Entry, ok bool
 	// revoked token without touching the database.
 	if entry.Valid && !sawUsable {
 		log.Printf("authcache: live cache entry is missing its usable flag, treating as cache miss")
-		return Entry{}, false
+		return Entry{}, resultError
 	}
-	return entry, true
+	return entry, resultHit
 }
 
 // setScript performs Set's fill atomically, refusing to write if the key

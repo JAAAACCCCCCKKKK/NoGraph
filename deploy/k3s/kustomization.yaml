@@ -44,6 +44,9 @@ configMapGenerator:
       - APP_ENV=production
       - PORT=8080
       - GRPC_PORT=9090
+      # /metrics, for Prometheus alone (networkpolicy.yaml). On the pods
+      # only, not their Services: Prometheus finds each pod by itself.
+      - METRICS_PORT=9091
       # https, which is also what makes auth mark its cookies Secure.
       - PUBLIC_BASE_URL=https://auth.nograph.cc
       # K3s's pod network, Traefik among it. Only Traefik may reach the HTTP

@@ -8,12 +8,14 @@ import (
 	"time"
 
 	"github.com/JAAAACCCCCCKKKK/nograph-chat/internal/inbox"
+	"github.com/JAAAACCCCCCKKKK/nograph-chat/internal/metrics"
 	chatv1 "github.com/JAAAACCCCCCKKKK/nograph-chat/internal/pb/nograph/chat/v1"
 	"github.com/JAAAACCCCCCKKKK/nograph-chat/internal/presence"
 	"github.com/JAAAACCCCCCKKKK/nograph-chat/internal/realtime"
 	"github.com/JAAAACCCCCCKKKK/nograph-chat/internal/testdb"
 	"github.com/alicebob/miniredis/v2"
 	"github.com/google/uuid"
+	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/redis/go-redis/v9"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
@@ -130,6 +132,16 @@ func TestDialPresentsTheSecret(t *testing.T) {
 		return status.Code(err)
 	}
 
+	getPresence := chatv1.ChatService_GetPresence_FullMethodName
+	served := func(code codes.Code) float64 {
+		return testutil.ToFloat64(metrics.GRPCServerHandled.WithLabelValues(getPresence, code.String()))
+	}
+	made := func(code codes.Code) float64 {
+		return testutil.ToFloat64(metrics.GRPCClientHandled.WithLabelValues(getPresence, code.String()))
+	}
+	servedBefore := map[codes.Code]float64{codes.InvalidArgument: served(codes.InvalidArgument), codes.Unauthenticated: served(codes.Unauthenticated)}
+	madeBefore := map[codes.Code]float64{codes.InvalidArgument: made(codes.InvalidArgument), codes.Unauthenticated: made(codes.Unauthenticated)}
+
 	if got := call("s3cret"); got != codes.InvalidArgument {
 		t.Errorf("with the secret: code = %s, want INVALID_ARGUMENT", got)
 	}
@@ -138,6 +150,17 @@ func TestDialPresentsTheSecret(t *testing.T) {
 	}
 	if got := call(""); got != codes.Unauthenticated {
 		t.Errorf("with no secret: code = %s, want UNAUTHENTICATED", got)
+	}
+
+	// Both ends count every call, refused ones included, under the code it
+	// ended with.
+	for code, want := range map[codes.Code]float64{codes.InvalidArgument: 1, codes.Unauthenticated: 2} {
+		if got := served(code) - servedBefore[code]; got != want {
+			t.Errorf("server counted %v calls ending %s, want %v", got, code, want)
+		}
+		if got := made(code) - madeBefore[code]; got != want {
+			t.Errorf("client counted %v calls ending %s, want %v", got, code, want)
+		}
 	}
 }
 
@@ -166,9 +189,16 @@ func TestPanicInAHandlerIsContained(t *testing.T) {
 	client := chatv1.NewChatServiceClient(serve(t, nil, nil, "", ""))
 	ctx := context.Background()
 
+	internal := metrics.GRPCServerHandled.WithLabelValues(chatv1.ChatService_GetPresence_FullMethodName, codes.Internal.String())
+	before := testutil.ToFloat64(internal)
+
 	_, err := client.GetPresence(ctx, &chatv1.GetPresenceRequest{ActorIds: []string{uuid.NewString()}})
 	if got := status.Code(err); got != codes.Internal {
 		t.Fatalf("code = %s, want INTERNAL", got)
+	}
+	// Counted with the status the caller was given, though it panicked.
+	if got := testutil.ToFloat64(internal) - before; got != 1 {
+		t.Errorf("a panicking call was counted %v times as INTERNAL, want 1", got)
 	}
 	if msg := status.Convert(err).Message(); msg != "internal error" {
 		t.Errorf("message = %q; a panic must not describe itself to the caller", msg)

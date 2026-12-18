@@ -6,6 +6,7 @@ import (
 	"strconv"
 	"time"
 
+	"github.com/JAAAACCCCCCKKKK/nograph-chat/internal/metrics"
 	"github.com/redis/go-redis/v9"
 )
 
@@ -94,6 +95,7 @@ func (s *redisStore) allow(key string) (bool, time.Duration) {
 		s.cfg.RequestsPerSecond, s.cfg.Burst, ttlSeconds).Slice()
 	if err != nil {
 		log.Printf("ratelimit: redis unavailable, failing open: %v", err)
+		metrics.RateLimitErrors.WithLabelValues(s.cfg.scopeLabel()).Inc()
 		return true, 0
 	}
 
@@ -101,6 +103,7 @@ func (s *redisStore) allow(key string) (bool, time.Duration) {
 	retrySeconds, err := strconv.ParseFloat(res[1].(string), 64)
 	if err != nil {
 		log.Printf("ratelimit: unexpected redis script result, failing open: %v", err)
+		metrics.RateLimitErrors.WithLabelValues(s.cfg.scopeLabel()).Inc()
 		return true, 0
 	}
 	return allowed, time.Duration(retrySeconds * float64(time.Second))

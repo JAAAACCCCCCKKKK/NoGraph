@@ -13,6 +13,7 @@ import (
 	"github.com/JAAAACCCCCCKKKK/nograph-chat/internal/api/realip"
 	"github.com/JAAAACCCCCCKKKK/nograph-chat/internal/authn"
 	"github.com/JAAAACCCCCCKKKK/nograph-chat/internal/config"
+	"github.com/JAAAACCCCCCKKKK/nograph-chat/internal/metrics"
 	forumv1 "github.com/JAAAACCCCCCKKKK/nograph-chat/internal/pb/nograph/forum/v1"
 	"github.com/JAAAACCCCCCKKKK/nograph-chat/internal/realtime"
 	"github.com/go-chi/chi/v5"
@@ -45,6 +46,10 @@ func NewRouter(s *Server) (http.Handler, *chat.Handler) {
 	r := chi.NewRouter()
 
 	r.Use(middleware.RequestID)
+	// Every request is counted, whatever answers it: ahead of everything that
+	// can, so that a preflight, a 429 or a recovered panic is counted with
+	// the status it got.
+	r.Use(metrics.HTTP)
 	// The client's address, for the rate limiter and the request log. A
 	// forwarding header counts only from a proxy in TRUSTED_PROXIES.
 	r.Use(realip.Middleware(s.Cfg.TrustedProxies))

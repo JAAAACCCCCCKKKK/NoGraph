@@ -15,6 +15,7 @@ import (
 	"log"
 	"sync"
 
+	"github.com/JAAAACCCCCCKKKK/nograph-chat/internal/metrics"
 	"github.com/google/uuid"
 	"github.com/redis/go-redis/v9"
 )
@@ -202,8 +203,8 @@ func (h *Hub) unsubscribeLocked(c *Conn, topic string) {
 	}
 }
 
-// track records a newly authenticated connection under its actor. Called
-// once, before the connection is served; Remove undoes it.
+// track records a newly authenticated connection under its actor, and counts
+// it as open. Called once, before the connection is served; Remove undoes it.
 func (h *Hub) track(c *Conn) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
@@ -212,7 +213,10 @@ func (h *Hub) track(c *Conn) {
 	if h.actors[id] == nil {
 		h.actors[id] = make(map[*Conn]struct{})
 	}
-	h.actors[id][c] = struct{}{}
+	if _, ok := h.actors[id][c]; !ok {
+		h.actors[id][c] = struct{}{}
+		metrics.WebSocketConnections.Inc()
+	}
 }
 
 // Remove drops the connection from every topic and from its actor's
@@ -224,9 +228,14 @@ func (h *Hub) Remove(c *Conn) {
 		h.unsubscribeLocked(c, topic)
 	}
 
+	// Counted as closed only if track counted it as open, so the gauge
+	// cannot drift whatever order the two are called in.
 	id := c.Identity.ID
 	if conns := h.actors[id]; conns != nil {
-		delete(conns, c)
+		if _, ok := conns[c]; ok {
+			delete(conns, c)
+			metrics.WebSocketConnections.Dec()
+		}
 		if len(conns) == 0 {
 			delete(h.actors, id)
 		}

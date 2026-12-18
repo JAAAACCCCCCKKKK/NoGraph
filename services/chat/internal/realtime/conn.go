@@ -7,10 +7,12 @@ import (
 	"log"
 	"math/rand/v2"
 	"net/http"
+	"strconv"
 	"sync"
 	"time"
 
 	"github.com/JAAAACCCCCCKKKK/nograph-chat/internal/authn"
+	"github.com/JAAAACCCCCCKKKK/nograph-chat/internal/metrics"
 	"github.com/coder/websocket"
 	"github.com/google/uuid"
 	"golang.org/x/time/rate"
@@ -235,6 +237,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		if err := s.OnOpen(ctx, c); err != nil {
 			log.Printf("realtime: opening session for %s: %v", identity.ID, err)
 			_ = ws.Close(websocket.StatusInternalError, "could not open session")
+			metrics.WebSocketDisconnects.WithLabelValues(strconv.Itoa(int(websocket.StatusInternalError))).Inc()
 			return
 		}
 	}
@@ -263,6 +266,10 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	<-writerDone
 	cancel()
 	<-keepaliveDone
+
+	// Read only now: Close has returned, so whichever call set the code has
+	// finished setting it.
+	metrics.WebSocketDisconnects.WithLabelValues(strconv.Itoa(int(c.closeCode))).Inc()
 }
 
 // handshake waits for the first frame to carry the token.

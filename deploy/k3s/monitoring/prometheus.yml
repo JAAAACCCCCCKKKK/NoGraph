@@ -32,6 +32,37 @@ scrape_configs:
         regex: container_(cpu_usage_seconds_total|memory_working_set_bytes|memory_rss|network_receive_bytes_total|network_transmit_bytes_total|oom_events_total)
         action: keep
 
+  # auth, forum and chat, on what only they know: requests by route, gRPC
+  # calls, sockets, the outbox, the consumers, rate limiting and auth's token
+  # caches. Each replica on its own, found by its pod: the port named metrics
+  # (METRICS_PORT), which the Services leave out. Labelled with the service
+  # and the pod, so a dashboard can add replicas up or tell them apart.
+  - job_name: nograph
+    kubernetes_sd_configs:
+      - role: pod
+        namespaces:
+          names: [nograph]
+    relabel_configs:
+      - source_labels: [__meta_kubernetes_pod_label_app_kubernetes_io_name]
+        regex: auth|forum|chat
+        action: keep
+      - source_labels: [__meta_kubernetes_pod_container_port_name]
+        regex: metrics
+        action: keep
+      # A pod that has not started, or has finished, has nothing to say: one
+      # that has finished keeps its address in the API for a while.
+      - source_labels: [__meta_kubernetes_pod_phase]
+        regex: Running
+        action: keep
+      - source_labels: [__meta_kubernetes_pod_label_app_kubernetes_io_name]
+        target_label: service
+      - source_labels: [__meta_kubernetes_pod_name]
+        target_label: pod
+      - source_labels: [__meta_kubernetes_pod_name]
+        target_label: instance
+      - target_label: namespace
+        replacement: nograph
+
   # Kubernetes' view of its objects: pods and their restarts, deployments,
   # the backup CronJob and its Jobs.
   - job_name: kube-state-metrics

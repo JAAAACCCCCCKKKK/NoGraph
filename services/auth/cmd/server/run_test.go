@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"os"
@@ -70,10 +71,11 @@ func configure(t *testing.T) (db *gorm.DB, httpPort, grpcPort string) {
 		"GITHUB_CLIENT_SECRET": "boot-test-secret",
 		"GOOGLE_CLIENT_ID":     "",
 		"GOOGLE_CLIENT_SECRET": "",
-		// Off unless a test turns it on, whatever the developer's shell says.
-		"AMQP_URL":  "",
-		"PORT":      httpPort,
-		"GRPC_PORT": grpcPort,
+		// Off unless a test turns them on, whatever the developer's shell says.
+		"AMQP_URL":     "",
+		"METRICS_PORT": "",
+		"PORT":         httpPort,
+		"GRPC_PORT":    grpcPort,
 		// The Redis is shared between runs, and so are its rate-limit
 		// buckets for 127.0.0.1. Wide enough that a rerun cannot trip them.
 		"RATE_LIMIT_RPS":   "1000",
@@ -376,6 +378,66 @@ func TestServiceAnnouncesARevocation(t *testing.T) {
 }
 
 // A misconfigured service must refuse to start, and say why.
+// get fetches url and returns its status and body.
+func get(t *testing.T, url string) (int, string) {
+	t.Helper()
+	resp, err := http.Get(url)
+	if err != nil {
+		t.Fatalf("GET %s: %v", url, err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		t.Fatalf("reading %s: %v", url, err)
+	}
+	return resp.StatusCode, string(body)
+}
+
+// Metrics are served on a port of their own, which the cluster lets only
+// Prometheus reach, and never on the public one. Run twice, as a restart in
+// one process would: what run registers it has to let go of again.
+func TestServiceServesMetricsOnItsOwnPort(t *testing.T) {
+	for attempt := 1; attempt <= 2; attempt++ {
+		_, httpPort, _ := configure(t)
+		metricsPort := freePort(t)
+		t.Setenv("METRICS_PORT", metricsPort)
+		// Any broker URL turns the outbox on, and with it the backlog
+		// metrics. Nothing listens on port 1, and nothing needs to.
+		t.Setenv("AMQP_URL", "amqp://guest:guest@127.0.0.1:1/")
+		stop := start(t)
+
+		base := "http://127.0.0.1:" + httpPort
+		waitReady(t, base)
+		if code, _ := get(t, base+"/healthz"); code != http.StatusOK {
+			t.Fatalf("attempt %d: GET /healthz = %d", attempt, code)
+		}
+
+		code, body := get(t, "http://127.0.0.1:"+metricsPort+"/metrics")
+		if code != http.StatusOK {
+			t.Fatalf("attempt %d: GET /metrics = %d", attempt, code)
+		}
+		for _, want := range []string{
+			"nograph_build_info{",
+			`nograph_http_requests_total{code="200",method="GET",route="/healthz"}`,
+			"nograph_outbox_events ",
+		} {
+			if !strings.Contains(body, want) {
+				t.Errorf("attempt %d: /metrics does not mention %s", attempt, want)
+			}
+		}
+		if code, _ := get(t, base+"/metrics"); code == http.StatusOK {
+			t.Errorf("attempt %d: the public port serves /metrics", attempt)
+		}
+
+		if err := stop(); err != nil {
+			t.Fatalf("attempt %d: run returned %v, want nil", attempt, err)
+		}
+		if _, err := http.Get("http://127.0.0.1:" + metricsPort + "/metrics"); err == nil {
+			t.Errorf("attempt %d: the metrics listener is still accepting after shutdown", attempt)
+		}
+	}
+}
+
 func TestRunRefusesToStartMisconfigured(t *testing.T) {
 	cases := []struct {
 		name string
@@ -409,6 +471,16 @@ func TestRunRefusesToStartMisconfigured(t *testing.T) {
 				t.Cleanup(func() { _ = lis.Close() })
 			},
 			"listening for grpc"},
+		{"metrics port already taken",
+			func(t *testing.T, _ string) {
+				lis, err := net.Listen("tcp", ":0")
+				if err != nil {
+					t.Fatalf("occupying a port: %v", err)
+				}
+				t.Cleanup(func() { _ = lis.Close() })
+				t.Setenv("METRICS_PORT", fmt.Sprint(lis.Addr().(*net.TCPAddr).Port))
+			},
+			"listening for metrics"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

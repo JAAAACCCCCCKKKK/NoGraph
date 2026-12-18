@@ -7,9 +7,11 @@ import (
 	"time"
 
 	"github.com/JAAAACCCCCCKKKK/nograph-chat/internal/authn"
+	"github.com/JAAAACCCCCCKKKK/nograph-chat/internal/metrics"
 	"github.com/alicebob/miniredis/v2"
 	"github.com/go-chi/chi/v5"
 	"github.com/google/uuid"
+	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/redis/go-redis/v9"
 )
 
@@ -38,6 +40,8 @@ func limitedRouter(t *testing.T, cfg Config) http.Handler {
 
 func TestLimitAllowsUpToBurstThenRejects(t *testing.T) {
 	handler := limitedRouter(t, Config{RequestsPerSecond: 1, Burst: 3})
+	rejections := metrics.RateLimitRejections.WithLabelValues("default")
+	before := testutil.ToFloat64(rejections)
 
 	for i := 0; i < 3; i++ {
 		req := httptest.NewRequest(http.MethodGet, "/ping", nil)
@@ -57,6 +61,9 @@ func TestLimitAllowsUpToBurstThenRejects(t *testing.T) {
 	}
 	if rec.Header().Get("Retry-After") == "" {
 		t.Error("expected a Retry-After header")
+	}
+	if got := testutil.ToFloat64(rejections) - before; got != 1 {
+		t.Errorf("one refusal counted %v times, want 1", got)
 	}
 }
 
@@ -104,6 +111,10 @@ func TestScopeSeparatesBudgets(t *testing.T) {
 		return rec.Code
 	}
 
+	tightRejections := metrics.RateLimitRejections.WithLabelValues("tight")
+	roomyRejections := metrics.RateLimitRejections.WithLabelValues("roomy")
+	tightBefore, roomyBefore := testutil.ToFloat64(tightRejections), testutil.ToFloat64(roomyRejections)
+
 	// Spend the tight budget completely.
 	if code := ping(tight); code != http.StatusOK {
 		t.Fatalf("first tight request: expected 200, got %d", code)
@@ -118,6 +129,14 @@ func TestScopeSeparatesBudgets(t *testing.T) {
 		if code := ping(roomy); code != http.StatusOK {
 			t.Fatalf("roomy request %d: expected 200, got %d — the buckets merged", i, code)
 		}
+	}
+
+	// Each budget's refusals are counted under its own scope.
+	if got := testutil.ToFloat64(tightRejections) - tightBefore; got != 1 {
+		t.Errorf("tight refusals counted %v, want 1", got)
+	}
+	if got := testutil.ToFloat64(roomyRejections) - roomyBefore; got != 0 {
+		t.Errorf("roomy refusals counted %v, want 0", got)
 	}
 }
 
@@ -188,7 +207,9 @@ func TestLimitPanicsWithoutRedis(t *testing.T) {
 func TestLimitFailsOpenWhenRedisIsDown(t *testing.T) {
 	client := redis.NewClient(&redis.Options{Addr: "127.0.0.1:1", MaxRetries: -1})
 	t.Cleanup(func() { _ = client.Close() })
-	handler := limitedRouter(t, Config{RequestsPerSecond: 0.0001, Burst: 1, Redis: client})
+	handler := limitedRouter(t, Config{Scope: "down", RequestsPerSecond: 0.0001, Burst: 1, Redis: client})
+	errs := metrics.RateLimitErrors.WithLabelValues("down")
+	before := testutil.ToFloat64(errs)
 
 	for i := range 3 {
 		rec := httptest.NewRecorder()
@@ -196,6 +217,10 @@ func TestLimitFailsOpenWhenRedisIsDown(t *testing.T) {
 		if rec.Code != http.StatusOK {
 			t.Fatalf("request %d = %d with Redis down, want 200", i, rec.Code)
 		}
+	}
+	// Admitted, but not unnoticed: a limiter that is not limiting is counted.
+	if got := testutil.ToFloat64(errs) - before; got != 3 {
+		t.Errorf("unmetered requests counted %v, want 3", got)
 	}
 }
 

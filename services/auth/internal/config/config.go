@@ -33,6 +33,11 @@ type Config struct {
 	// Optional; defaults to 9090.
 	GRPCPort string
 
+	// MetricsPort is where Prometheus reads /metrics (see internal/metrics).
+	// Optional: empty, the default, serves no metrics. Like GRPCPort it must
+	// not be published, and it must differ from both other ports.
+	MetricsPort string
+
 	// PublicBaseURL is the externally reachable origin of this service. The
 	// GitHub OAuth callback URL is derived from it, so it must match the
 	// "Authorization callback URL" registered on the GitHub OAuth app.
@@ -144,6 +149,7 @@ func Load() (*Config, error) {
 		GoogleClientSecret: os.Getenv("GOOGLE_CLIENT_SECRET"),
 		Port:               getenvDefault("PORT", "8080"),
 		GRPCPort:           getenvDefault("GRPC_PORT", "9090"),
+		MetricsPort:        strings.TrimSpace(os.Getenv("METRICS_PORT")),
 		// 127.0.0.1 rather than localhost, deliberately and consistently:
 		// cookies are host-scoped, so mixing the two hosts silently drops the
 		// state and session cookies mid-flow.

@@ -1,5 +1,6 @@
 # chat: rooms, messages, presence and the notification inbox. HTTP and its
-# WebSocket on 8080 through Traefik; gRPC on 9090 for forum only.
+# WebSocket on 8080 through Traefik; gRPC on 9090 for forum only; metrics on
+# 9091 for Prometheus only.
 apiVersion: v1
 kind: Service
 metadata:
@@ -141,6 +142,9 @@ spec:
               containerPort: 8080
             - name: grpc
               containerPort: 9090
+            # METRICS_PORT, for Prometheus alone; not on the Service.
+            - name: metrics
+              containerPort: 9091
           # /readyz checks Postgres and Redis; /healthz checks nothing, so an
           # outage of either takes the pod out of service without having it
           # restarted.

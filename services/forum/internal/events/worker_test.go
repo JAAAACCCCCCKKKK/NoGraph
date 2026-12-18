@@ -4,12 +4,15 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/JAAAACCCCCCKKKK/nograph-forum/internal/metrics"
 	eventsv1 "github.com/JAAAACCCCCCKKKK/nograph-forum/internal/pb/nograph/events/v1"
 	"github.com/google/uuid"
+	"github.com/prometheus/client_golang/prometheus/testutil"
 	amqp "github.com/rabbitmq/amqp091-go"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/timestamppb"
@@ -267,22 +270,23 @@ func TestProcessSettlesEachOutcome(t *testing.T) {
 		headers amqp.Table
 		result  error
 		want    string
+		outcome string
 	}{
 		{"done", deletedEvent(t, uuid.NewString()), nil, nil,
-			"acked 1, nacked 0 (requeue [])"},
+			"acked 1, nacked 0 (requeue [])", "acked"},
 		{"failed, so handed back after a pause", deletedEvent(t, uuid.NewString()), nil, boom,
-			"acked 0, nacked 1 (requeue [true])"},
+			"acked 0, nacked 1 (requeue [true])", "retried"},
 		{"failed again short of the limit, so handed back",
 			deletedEvent(t, uuid.NewString()), amqp.Table{"x-acquired-count": int64(deliveryLimit - 2)}, boom,
-			"acked 0, nacked 1 (requeue [true])"},
+			"acked 0, nacked 1 (requeue [true])", "retried"},
 		{"failed at the limit, so dead-lettered",
 			deletedEvent(t, uuid.NewString()), amqp.Table{"x-acquired-count": int64(deliveryLimit - 1)}, boom,
-			"acked 0, nacked 1 (requeue [false])"},
+			"acked 0, nacked 1 (requeue [false])", "dead_lettered"},
 		{"done at the limit, so acknowledged",
 			deletedEvent(t, uuid.NewString()), amqp.Table{"x-acquired-count": int64(deliveryLimit - 1)}, nil,
-			"acked 1, nacked 0 (requeue [])"},
+			"acked 1, nacked 0 (requeue [])", "acked"},
 		{"never going to work, so dead-lettered", deletedEvent(t, uuid.NewString()), nil, fmt.Errorf("%w: no", ErrUnprocessable),
-			"acked 0, nacked 1 (requeue [false])"},
+			"acked 0, nacked 1 (requeue [false])", "dead_lettered"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -295,13 +299,33 @@ func TestProcessSettlesEachOutcome(t *testing.T) {
 			// it stays a pause and not a minute.
 			w.retryDelay, w.retryCeiling = time.Millisecond, 10*time.Millisecond
 
+			before := outcomes("q")
 			s := &settlement{}
 			w.process(context.Background(), amqp.Delivery{Acknowledger: s, DeliveryTag: 1, Body: tc.body, Headers: tc.headers})
 			if got := s.String(); got != tc.want {
 				t.Errorf("%s, want %s", got, tc.want)
 			}
+			after := outcomes("q")
+			for outcome := range after {
+				want := 0.0
+				if outcome == tc.outcome {
+					want = 1
+				}
+				if got := after[outcome] - before[outcome]; got != want {
+					t.Errorf("%s counted %v times, want %v", outcome, got, want)
+				}
+			}
 		})
 	}
+}
+
+// outcomes reads how many messages from queue each outcome has counted.
+func outcomes(queue string) map[string]float64 {
+	got := map[string]float64{}
+	for _, outcome := range []string{"acked", "retried", "dead_lettered"} {
+		got[outcome] = testutil.ToFloat64(metrics.AMQPMessages.WithLabelValues(queue, outcome))
+	}
+	return got
 }
 
 // Shutting down mid-event must neither acknowledge it, which would lose it,
@@ -334,6 +358,7 @@ func TestProcessLeavesAnEventUnsettledOnShutdown(t *testing.T) {
 			}
 			defer cancel()
 
+			before := outcomes("q")
 			s := &settlement{}
 			done := make(chan struct{})
 			go func() {
@@ -348,6 +373,9 @@ func TestProcessLeavesAnEventUnsettledOnShutdown(t *testing.T) {
 			if got, want := s.String(), "acked 0, nacked 0 (requeue [])"; got != want {
 				t.Errorf("%s, want %s", got, want)
 			}
+			if after := outcomes("q"); !maps.Equal(after, before) {
+				t.Errorf("an unsettled message was counted: %v, then %v", before, after)
+			}
 		})
 	}
 }
@@ -361,6 +389,7 @@ func TestWorkerRunKeepsRetryingAnUnreachableBrokerUntilStopped(t *testing.T) {
 		t.Fatalf("NewWorker: %v", err)
 	}
 	w.backoff = 5 * time.Millisecond
+	metrics.AMQPConsumerUp.WithLabelValues("q").Set(1) // whatever an earlier test left
 
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan struct{})
@@ -372,6 +401,9 @@ func TestWorkerRunKeepsRetryingAnUnreachableBrokerUntilStopped(t *testing.T) {
 	case <-done:
 		t.Fatal("Run gave up on an unreachable broker")
 	case <-time.After(300 * time.Millisecond):
+	}
+	if got := testutil.ToFloat64(metrics.AMQPConsumerUp.WithLabelValues("q")); got != 0 {
+		t.Errorf("a worker that never subscribed reports up = %v, want 0", got)
 	}
 	cancel()
 	select {
@@ -419,6 +451,51 @@ func workingOn(t *testing.T, url string, sub Subscription, handle WorkHandler) <
 		}
 	})
 	return subscribed
+}
+
+// A worker is reported up while it is consuming, and down once it has stopped.
+func TestWorkerReportsWhetherItIsConsuming(t *testing.T) {
+	url := brokerURL(t)
+	queue := testQueue(t, url)
+	up := metrics.AMQPConsumerUp.WithLabelValues(queue)
+
+	w, err := NewWorker(url, DeletedTokens(queue), func(context.Context, []byte) error { return nil })
+	if err != nil {
+		t.Fatalf("NewWorker: %v", err)
+	}
+	w.backoff = 10 * time.Millisecond
+	subscribed := make(chan *amqp.Connection, 8)
+	w.subscribed = func(conn *amqp.Connection) { subscribed <- conn }
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		w.Run(ctx)
+	}()
+	defer cancel()
+
+	conn := awaitSubscription(t, subscribed)
+	if got := testutil.ToFloat64(up); got != 1 {
+		t.Errorf("a consuming worker reports up = %v, want 1", got)
+	}
+
+	// Lost and found again, as across a broker restart.
+	_ = conn.Close()
+	awaitSubscription(t, subscribed)
+	if got := testutil.ToFloat64(up); got != 1 {
+		t.Errorf("a worker consuming again reports up = %v, want 1", got)
+	}
+
+	cancel()
+	select {
+	case <-done:
+	case <-time.After(10 * time.Second):
+		t.Fatal("Run did not return after its context was cancelled")
+	}
+	if got := testutil.ToFloat64(up); got != 0 {
+		t.Errorf("a stopped worker reports up = %v, want 0", got)
+	}
 }
 
 // testQueue names a queue for one test, and deletes it and its dead-letter

@@ -10,6 +10,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/JAAAACCCCCCKKKK/nograph-forum/internal/metrics"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
@@ -31,13 +32,17 @@ const healthMethodPrefix = "/grpc.health.v1.Health/"
 // NewServer builds a gRPC server with the standard interceptors and health
 // service. Register the service implementation on the result.
 //
+// Metrics come first, so that a call that panicked is recorded with the status
+// recoverUnary answered it with, and a call refused for want of the secret is
+// recorded too.
+//
 // secret is the shared secret peers must present. Empty disables the check,
 // which is acceptable only where the port is reachable by nothing but the
 // other NoGraph services.
 func NewServer(secret string, serviceNames ...string) *grpc.Server {
 	srv := grpc.NewServer(
 		grpc.MaxRecvMsgSize(maxRecvBytes),
-		grpc.ChainUnaryInterceptor(recoverUnary, logUnary, requireSecret(secret)),
+		grpc.ChainUnaryInterceptor(metrics.UnaryServer, recoverUnary, logUnary, requireSecret(secret)),
 	)
 
 	hs := health.NewServer()
@@ -113,9 +118,12 @@ func (secretCredentials) RequireTransportSecurity() bool { return false }
 //
 // secret, when non-empty, is sent with every call. Leave it empty for the
 // auth service, whose VerifyToken takes no credential.
+//
+// Every call is recorded in metrics, retries each as a call of its own.
 func Dial(addr, secret string) (*grpc.ClientConn, error) {
 	opts := []grpc.DialOption{
 		grpc.WithTransportCredentials(insecure.NewCredentials()),
+		grpc.WithChainUnaryInterceptor(metrics.UnaryClient),
 		// Without keepalives a peer that vanished without closing its
 		// connection is only noticed when a call times out against it.
 		grpc.WithKeepaliveParams(keepalive.ClientParameters{

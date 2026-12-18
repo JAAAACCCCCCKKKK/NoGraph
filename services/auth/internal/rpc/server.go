@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/JAAAACCCCCCKKKK/nograph-auth/internal/api/auth"
+	"github.com/JAAAACCCCCCKKKK/nograph-auth/internal/metrics"
 	authv1 "github.com/JAAAACCCCCCKKKK/nograph-auth/internal/pb/nograph/auth/v1"
 	"github.com/google/uuid"
 	"google.golang.org/grpc"
@@ -46,7 +47,9 @@ type Verifier interface {
 func NewServer(v Verifier) *grpc.Server {
 	srv := grpc.NewServer(
 		grpc.MaxRecvMsgSize(maxRecvBytes),
-		grpc.ChainUnaryInterceptor(recoverUnary, logUnary),
+		// Metrics first, so a call that panicked is counted with the status
+		// recoverUnary answered it with.
+		grpc.ChainUnaryInterceptor(metrics.UnaryServer, recoverUnary, logUnary),
 	)
 	authv1.RegisterAuthServiceServer(srv, &authServer{verifier: v})
 

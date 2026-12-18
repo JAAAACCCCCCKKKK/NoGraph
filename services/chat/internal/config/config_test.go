@@ -22,7 +22,7 @@ var required = map[string]string{
 var optional = []string{
 	"PORT", "GRPC_PORT", "FORUM_GRPC_ADDR", "INTERNAL_GRPC_SECRET", "CORS_ALLOWED_ORIGINS",
 	"RATE_LIMIT_RPS", "RATE_LIMIT_BURST", "AUTH_VERIFY_TIMEOUT_MS", "AUTH_VERIFY_RETRIES",
-	"WS_REVERIFY_SECONDS", "AMQP_URL", "TRUSTED_PROXIES",
+	"WS_REVERIFY_SECONDS", "AMQP_URL", "TRUSTED_PROXIES", "METRICS_PORT",
 }
 
 func setRequired(t *testing.T) {
@@ -57,7 +57,7 @@ func TestLoadAppliesDefaults(t *testing.T) {
 	}
 	// Optional peers and secrets are off, not defaulted to something.
 	if cfg.ForumGRPCAddr != "" || cfg.InternalGRPCSecret != "" || cfg.CORSAllowedOrigins != nil || cfg.TrustedProxies != nil ||
-		cfg.AMQPURL != "" {
+		cfg.AMQPURL != "" || cfg.MetricsPort != "" {
 		t.Errorf("optional settings were not empty: %+v", cfg)
 	}
 }
@@ -77,6 +77,7 @@ func TestLoadReadsEveryVariable(t *testing.T) {
 		"WS_REVERIFY_SECONDS":    "5",
 		"AMQP_URL":               " amqp://user:pass@broker:5672/ ",
 		"TRUSTED_PROXIES":        " 10.42.0.0/16, ,192.0.2.7 ",
+		"METRICS_PORT":           " 19191 ",
 	} {
 		t.Setenv(key, value)
 	}
@@ -105,6 +106,7 @@ func TestLoadReadsEveryVariable(t *testing.T) {
 		AMQPURL:            "amqp://user:pass@broker:5672/",
 		// One address is a prefix of its own.
 		TrustedProxies: []netip.Prefix{netip.MustParsePrefix("10.42.0.0/16"), netip.MustParsePrefix("192.0.2.7/32")},
+		MetricsPort:    "19191",
 	}
 	if !reflect.DeepEqual(cfg, want) {
 		t.Errorf("config =\n %+v\nwant\n %+v", cfg, want)

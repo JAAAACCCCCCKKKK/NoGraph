@@ -158,8 +158,33 @@ spec:
           protocol: TCP
 ---
 # Monitoring (deploy/k3s/monitoring), which this namespace knows only by
-# these three openings. Prometheus reads the broker's own metrics, which
-# the image's rabbitmq_prometheus plugin serves on 15692 without a password.
+# these four openings. Prometheus reads the services' own metrics, which
+# nothing else may: which routes are called, how often and how slowly.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: metrics-from-prometheus
+spec:
+  podSelector:
+    matchExpressions:
+      - key: app.kubernetes.io/name
+        operator: In
+        values: [auth, forum, chat]
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: monitoring
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: prometheus
+      ports:
+        - port: 9091
+          protocol: TCP
+---
+# It reads the broker's own metrics as well, which the image's
+# rabbitmq_prometheus plugin serves on 15692 without a password.
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:

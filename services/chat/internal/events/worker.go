@@ -7,6 +7,7 @@ import (
 	"log"
 	"time"
 
+	"github.com/JAAAACCCCCCKKKK/nograph-chat/internal/metrics"
 	eventsv1 "github.com/JAAAACCCCCCKKKK/nograph-chat/internal/pb/nograph/events/v1"
 	"github.com/google/uuid"
 	amqp "github.com/rabbitmq/amqp091-go"
@@ -229,7 +230,7 @@ func NewWorker(url string, sub Subscription, handle WorkHandler) (*Worker, error
 // Run consumes until ctx is cancelled, reconnecting whenever the broker goes
 // away. Messages published meanwhile wait in the queue.
 func (w *Worker) Run(ctx context.Context) {
-	keepConsuming(ctx, w.sub.Queue, w.backoff, w.consume)
+	keepConsuming(ctx, w.sub.Queue, w.sub.Queue, w.backoff, w.consume)
 }
 
 // consume holds one subscription for as long as it lasts. It reports whether
@@ -276,6 +277,7 @@ func (w *Worker) consume(ctx context.Context) (established bool, err error) {
 	}
 
 	log.Printf("events: consuming %s", queue)
+	metrics.AMQPConsumerUp.WithLabelValues(queue).Set(1)
 	if w.subscribed != nil {
 		w.subscribed(conn)
 	}
@@ -304,6 +306,7 @@ func (w *Worker) process(ctx context.Context, delivery amqp.Delivery) {
 	switch {
 	case err == nil:
 		_ = delivery.Ack(false)
+		w.count("acked")
 
 	case ctx.Err() != nil:
 		// Shutting down. Left unacknowledged, the message goes back to the
@@ -312,12 +315,14 @@ func (w *Worker) process(ctx context.Context, delivery amqp.Delivery) {
 	case errors.Is(err, ErrUnprocessable):
 		log.Printf("events: dead-lettering a message from %s: %v", w.sub.Queue, err)
 		_ = delivery.Nack(false, false)
+		w.count("dead_lettered")
 
 	default:
 		earlier := priorDeliveries(delivery)
 		if earlier+1 >= deliveryLimit {
 			log.Printf("events: dead-lettering a message from %s after %d deliveries: %v", w.sub.Queue, earlier+1, err)
 			_ = delivery.Nack(false, false)
+			w.count("dead_lettered")
 			return
 		}
 		wait := w.retryAfter(earlier)
@@ -328,7 +333,13 @@ func (w *Worker) process(ctx context.Context, delivery amqp.Delivery) {
 		case <-time.After(wait):
 		}
 		_ = delivery.Nack(false, true)
+		w.count("retried")
 	}
+}
+
+// count records what became of one message from this worker's queue.
+func (w *Worker) count(outcome string) {
+	metrics.AMQPMessages.WithLabelValues(w.sub.Queue, outcome).Inc()
 }
 
 // retryAfter is the pause before handing back a message that has already

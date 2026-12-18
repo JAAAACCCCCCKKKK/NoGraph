@@ -35,6 +35,7 @@ import (
 	"time"
 
 	"github.com/JAAAACCCCCCKKKK/nograph-chat/internal/authn"
+	"github.com/JAAAACCCCCCKKKK/nograph-chat/internal/metrics"
 	eventsv1 "github.com/JAAAACCCCCCKKKK/nograph-chat/internal/pb/nograph/events/v1"
 	"github.com/google/uuid"
 	amqp "github.com/rabbitmq/amqp091-go"
@@ -47,6 +48,10 @@ const (
 	// proto/nograph/events/v1.
 	Exchange   = "nograph.auth"
 	bindingKey = "token.*"
+
+	// listenerConsumer names the Listener in metrics. Its queue is named by
+	// the broker afresh on every connection, so it cannot be named by that.
+	listenerConsumer = "token-events"
 
 	// dialTimeout bounds connecting to the broker.
 	dialTimeout = 5 * time.Second
@@ -160,7 +165,7 @@ func NewListener(url string, handle Handler) (*Listener, error) {
 // broker goes away. Events published while it was disconnected are missed;
 // OnSubscribed, and failing that the socket re-verify, covers them.
 func (l *Listener) Run(ctx context.Context) {
-	keepConsuming(ctx, "token events", l.backoff, l.consume)
+	keepConsuming(ctx, "token events", listenerConsumer, l.backoff, l.consume)
 }
 
 // consume holds one subscription for as long as it lasts. It reports whether
@@ -191,6 +196,7 @@ func (l *Listener) consume(ctx context.Context) (established bool, err error) {
 	}
 
 	log.Println("events: listening for token events")
+	metrics.AMQPConsumerUp.WithLabelValues(listenerConsumer).Set(1)
 	if l.OnSubscribed != nil {
 		l.OnSubscribed()
 	}
@@ -217,19 +223,29 @@ func (l *Listener) deliver(body []byte) {
 	var event eventsv1.TokenEvent
 	if err := proto.Unmarshal(body, &event); err != nil {
 		log.Printf("events: dropping a malformed token event: %v", err)
+		metrics.AMQPMessages.WithLabelValues(listenerConsumer, "dropped").Inc()
 		return
 	}
 	l.handle(&event)
+	metrics.AMQPMessages.WithLabelValues(listenerConsumer, "handled").Inc()
 }
 
 // keepConsuming runs consume until ctx is cancelled, starting it again after
 // each time it ends. The pause in between doubles from backoff up to
 // maxBackoff while consume keeps failing to establish itself, and starts over
 // once it has.
-func keepConsuming(ctx context.Context, what string, backoff time.Duration, consume func(context.Context) (bool, error)) {
+//
+// consumer is the name the subscription has in metrics. consume reports it up
+// once subscribed; it is reported down from the start, and again each time
+// consume ends, so a consumer that never manages to subscribe shows as down
+// rather than not at all.
+func keepConsuming(ctx context.Context, what, consumer string, backoff time.Duration, consume func(context.Context) (bool, error)) {
+	up := metrics.AMQPConsumerUp.WithLabelValues(consumer)
+	up.Set(0)
 	wait := backoff
 	for ctx.Err() == nil {
 		established, err := consume(ctx)
+		up.Set(0)
 		if ctx.Err() != nil {
 			return
 		}

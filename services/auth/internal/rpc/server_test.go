@@ -7,8 +7,10 @@ import (
 	"testing"
 
 	"github.com/JAAAACCCCCCKKKK/nograph-auth/internal/api/auth"
+	"github.com/JAAAACCCCCCKKKK/nograph-auth/internal/metrics"
 	authv1 "github.com/JAAAACCCCCCKKKK/nograph-auth/internal/pb/nograph/auth/v1"
 	"github.com/google/uuid"
+	"github.com/prometheus/client_golang/prometheus/testutil"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
@@ -111,10 +113,17 @@ func TestVerifyTokenStatusCodes(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
+			// Counted with the status the caller got, a panic's included.
+			counter := metrics.GRPCServerHandled.WithLabelValues(authv1.AuthService_VerifyToken_FullMethodName, tc.want.String())
+			before := testutil.ToFloat64(counter)
+
 			client := authv1.NewAuthServiceClient(dial(t, tc.stub))
 			_, err := client.VerifyToken(context.Background(), &authv1.VerifyTokenRequest{Hash: "abc"})
 			if got := status.Code(err); got != tc.want {
 				t.Fatalf("code = %s, want %s (err: %v)", got, tc.want, err)
+			}
+			if got := testutil.ToFloat64(counter) - before; got != 1 {
+				t.Errorf("counted %v times as %s, want 1", got, tc.want)
 			}
 			// An internal cause names hosts and ports; none of it may reach
 			// the caller.

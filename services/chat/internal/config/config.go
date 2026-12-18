@@ -31,6 +31,11 @@ type Config struct {
 	// network.
 	GRPCPort string
 
+	// MetricsPort is where Prometheus reads /metrics (see internal/metrics).
+	// Optional: empty, the default, serves no metrics. Like GRPCPort it must
+	// not be published, and it must differ from both other ports.
+	MetricsPort string
+
 	// AuthGRPCAddr is the auth service's gRPC address, host:port. Required:
 	// every authenticated request is verified against it.
 	AuthGRPCAddr string
@@ -96,6 +101,7 @@ func Load() (*Config, error) {
 		RedisURL:      os.Getenv("REDIS_URL"),
 		Port:          getenvDefault("PORT", "8082"),
 		GRPCPort:      getenvDefault("GRPC_PORT", "9092"),
+		MetricsPort:   strings.TrimSpace(os.Getenv("METRICS_PORT")),
 		AuthGRPCAddr:  os.Getenv("AUTH_GRPC_ADDR"),
 		ForumGRPCAddr: os.Getenv("FORUM_GRPC_ADDR"),
 

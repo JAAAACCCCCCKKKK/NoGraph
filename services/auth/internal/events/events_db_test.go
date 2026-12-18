@@ -7,9 +7,11 @@ import (
 	"testing"
 	"time"
 
+	"github.com/JAAAACCCCCCKKKK/nograph-auth/internal/metrics"
 	eventsv1 "github.com/JAAAACCCCCCKKKK/nograph-auth/internal/pb/nograph/events/v1"
 	"github.com/JAAAACCCCCCKKKK/nograph-auth/internal/testdb"
 	"github.com/google/uuid"
+	"github.com/prometheus/client_golang/prometheus/testutil"
 	"google.golang.org/protobuf/proto"
 	"gorm.io/gorm"
 )
@@ -233,6 +235,8 @@ func TestRelayKeepsWhatTheBrokerDidNotConfirm(t *testing.T) {
 	for range 3 {
 		record(t, db, o, TokenSuspended, uuid.New())
 	}
+	publishedBefore := testutil.ToFloat64(metrics.OutboxPublished)
+	failuresBefore := testutil.ToFloat64(metrics.OutboxPublishFailures)
 
 	n, err := o.relayBatch(context.Background())
 	if n != 1 || !errors.Is(err, down) {
@@ -255,6 +259,13 @@ func TestRelayKeepsWhatTheBrokerDidNotConfirm(t *testing.T) {
 	}
 	if len(seen) != 3 {
 		t.Errorf("%d distinct event(s) were published, want all 3", len(seen))
+	}
+
+	if got := testutil.ToFloat64(metrics.OutboxPublished) - publishedBefore; got != 3 {
+		t.Errorf("published counted %v, want 3", got)
+	}
+	if got := testutil.ToFloat64(metrics.OutboxPublishFailures) - failuresBefore; got != 1 {
+		t.Errorf("failures counted %v, want 1", got)
 	}
 }
 

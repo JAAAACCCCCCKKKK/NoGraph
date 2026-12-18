@@ -26,6 +26,7 @@ import (
 	"log"
 	"time"
 
+	"github.com/JAAAACCCCCCKKKK/nograph-forum/internal/metrics"
 	eventsv1 "github.com/JAAAACCCCCCKKKK/nograph-forum/internal/pb/nograph/events/v1"
 	"github.com/google/uuid"
 	"google.golang.org/protobuf/proto"
@@ -279,8 +280,10 @@ func (o *Outbox) relayBatch(ctx context.Context) (int, error) {
 			publishErr = o.publisher.Publish(publishCtx, event.ID.String(), event.RoutingKey, event.Payload)
 			cancel()
 			if publishErr != nil {
+				metrics.OutboxPublishFailures.Inc()
 				break
 			}
+			metrics.OutboxPublished.Inc()
 			sent = append(sent, event.ID)
 		}
 

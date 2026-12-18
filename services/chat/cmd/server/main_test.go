@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"os"
@@ -55,8 +56,9 @@ func configure(t *testing.T) (httpPort, grpcPort string) {
 		"INTERNAL_GRPC_SECRET":   "boot-test-secret",
 		"AUTH_VERIFY_TIMEOUT_MS": "200",
 		"AUTH_VERIFY_RETRIES":    "0",
-		// Off unless a test turns it on, whatever the developer's shell says.
-		"AMQP_URL": "",
+		// Off unless a test turns them on, whatever the developer's shell says.
+		"AMQP_URL":     "",
+		"METRICS_PORT": "",
 	} {
 		t.Setenv(key, value)
 	}
@@ -198,6 +200,60 @@ func TestServiceBootsWithAnUnreachableBroker(t *testing.T) {
 	}
 }
 
+// get fetches url and returns its status and body.
+func get(t *testing.T, url string) (int, string) {
+	t.Helper()
+	resp, err := http.Get(url)
+	if err != nil {
+		t.Fatalf("GET %s: %v", url, err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		t.Fatalf("reading %s: %v", url, err)
+	}
+	return resp.StatusCode, string(body)
+}
+
+// Metrics are served on a port of their own, which the cluster lets only
+// Prometheus reach, and never on the public one.
+func TestServiceServesMetricsOnItsOwnPort(t *testing.T) {
+	httpPort, _ := configure(t)
+	metricsPort := freePort(t)
+	t.Setenv("METRICS_PORT", metricsPort)
+	stop := start(t)
+
+	base := "http://127.0.0.1:" + httpPort
+	waitReady(t, base)
+	if code, _ := get(t, base+"/"); code != http.StatusOK {
+		t.Fatalf("GET / = %d", code)
+	}
+
+	code, body := get(t, "http://127.0.0.1:"+metricsPort+"/metrics")
+	if code != http.StatusOK {
+		t.Fatalf("GET /metrics = %d", code)
+	}
+	for _, want := range []string{
+		"nograph_build_info{",
+		`nograph_http_requests_total{code="200",method="GET",route="/"}`,
+		"nograph_websocket_connections ",
+	} {
+		if !strings.Contains(body, want) {
+			t.Errorf("/metrics does not mention %s", want)
+		}
+	}
+	if code, _ := get(t, base+"/metrics"); code == http.StatusOK {
+		t.Error("the public port serves /metrics")
+	}
+
+	if err := stop(); err != nil {
+		t.Fatalf("run returned %v, want nil", err)
+	}
+	if _, err := http.Get("http://127.0.0.1:" + metricsPort + "/metrics"); err == nil {
+		t.Error("the metrics listener is still accepting after shutdown")
+	}
+}
+
 // A misconfigured service must refuse to start, and say why.
 func TestRunRefusesToStartMisconfigured(t *testing.T) {
 	cases := []struct {
@@ -232,6 +288,16 @@ func TestRunRefusesToStartMisconfigured(t *testing.T) {
 				t.Cleanup(func() { _ = lis.Close() })
 			},
 			"listening for grpc"},
+		{"metrics port already taken",
+			func(t *testing.T, _ string) {
+				lis, err := net.Listen("tcp", ":0")
+				if err != nil {
+					t.Fatalf("occupying a port: %v", err)
+				}
+				t.Cleanup(func() { _ = lis.Close() })
+				t.Setenv("METRICS_PORT", fmt.Sprint(lis.Addr().(*net.TCPAddr).Port))
+			},
+			"listening for metrics"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

@@ -13,11 +13,13 @@ import (
 	"time"
 
 	"github.com/JAAAACCCCCCKKKK/nograph-chat/internal/api"
+	"github.com/JAAAACCCCCCKKKK/nograph-chat/internal/api/health"
 	"github.com/JAAAACCCCCCKKKK/nograph-chat/internal/authn"
 	"github.com/JAAAACCCCCCKKKK/nograph-chat/internal/config"
 	"github.com/JAAAACCCCCCKKKK/nograph-chat/internal/db"
 	"github.com/JAAAACCCCCCKKKK/nograph-chat/internal/events"
 	"github.com/JAAAACCCCCCKKKK/nograph-chat/internal/inbox"
+	"github.com/JAAAACCCCCCKKKK/nograph-chat/internal/metrics"
 	authv1 "github.com/JAAAACCCCCCKKKK/nograph-chat/internal/pb/nograph/auth/v1"
 	forumv1 "github.com/JAAAACCCCCCKKKK/nograph-chat/internal/pb/nograph/forum/v1"
 	"github.com/JAAAACCCCCCKKKK/nograph-chat/internal/realtime"
@@ -67,6 +69,8 @@ func run(parent context.Context) error {
 
 	ctx, stop := signal.NotifyContext(parent, os.Interrupt, syscall.SIGTERM)
 	defer stop()
+
+	metrics.SetBuildInfo(health.Version)
 
 	gormDB, err := db.New(ctx, cfg.DatabaseURL)
 	if err != nil {
@@ -187,13 +191,38 @@ func run(parent context.Context) error {
 	}
 	grpcServer := rpc.NewChatServer(chatH.Inbox, chatH.Presence, cfg.InternalGRPCSecret)
 
+	// Bound now too, for the same reason. Without a port there is no metrics
+	// listener at all, rather than one on a default that might be published.
+	var (
+		metricsServer   *http.Server
+		metricsListener net.Listener
+	)
+	if cfg.MetricsPort != "" {
+		metricsListener, err = net.Listen("tcp", ":"+cfg.MetricsPort)
+		if err != nil {
+			_ = grpcListener.Close()
+			return fmt.Errorf("listening for metrics on :%s: %w", cfg.MetricsPort, err)
+		}
+		metricsServer = metrics.NewServer()
+	} else {
+		log.Println("METRICS_PORT is not set: no metrics are served")
+	}
+
 	if len(cfg.TrustedProxies) == 0 {
 		log.Println("TRUSTED_PROXIES is not set: forwarding headers are ignored and clients are told apart by the address they connect from; behind a reverse proxy, that is the proxy's")
 	} else {
 		log.Printf("believing X-Forwarded-For from %v", cfg.TrustedProxies)
 	}
 
-	serverErr := make(chan error, 2)
+	serverErr := make(chan error, 3)
+	if metricsServer != nil {
+		go func() {
+			log.Printf("metrics listening on :%s", cfg.MetricsPort)
+			if err := metricsServer.Serve(metricsListener); err != nil && !errors.Is(err, http.ErrServerClosed) {
+				serverErr <- fmt.Errorf("metrics server: %w", err)
+			}
+		}()
+	}
 	go func() {
 		log.Printf("grpc listening on :%s", cfg.GRPCPort)
 		if err := grpcServer.Serve(grpcListener); err != nil {
@@ -210,6 +239,9 @@ func run(parent context.Context) error {
 	select {
 	case err := <-serverErr:
 		grpcServer.Stop()
+		if metricsServer != nil {
+			_ = metricsServer.Close()
+		}
 		return err
 	case <-ctx.Done():
 		log.Println("shutdown signal received")
@@ -234,6 +266,13 @@ func run(parent context.Context) error {
 	case <-drained:
 	case <-shutdownCtx.Done():
 		grpcServer.Stop()
+	}
+
+	// Last, so the drain itself can still be watched.
+	if metricsServer != nil {
+		if mErr := metricsServer.Shutdown(shutdownCtx); mErr != nil {
+			log.Printf("stopping the metrics listener: %v", mErr)
+		}
 	}
 	return err
 }

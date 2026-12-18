@@ -8,10 +8,12 @@ import (
 	"testing"
 	"time"
 
+	"github.com/JAAAACCCCCCKKKK/nograph-forum/internal/metrics"
 	"github.com/JAAAACCCCCCKKKK/nograph-forum/internal/models"
 	forumv1 "github.com/JAAAACCCCCCKKKK/nograph-forum/internal/pb/nograph/forum/v1"
 	"github.com/JAAAACCCCCCKKKK/nograph-forum/internal/testdb"
 	"github.com/google/uuid"
+	"github.com/prometheus/client_golang/prometheus/testutil"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
@@ -186,6 +188,16 @@ func TestDialPresentsTheSecret(t *testing.T) {
 		return status.Code(err)
 	}
 
+	getThread := forumv1.ForumService_GetThread_FullMethodName
+	served := func(code codes.Code) float64 {
+		return testutil.ToFloat64(metrics.GRPCServerHandled.WithLabelValues(getThread, code.String()))
+	}
+	made := func(code codes.Code) float64 {
+		return testutil.ToFloat64(metrics.GRPCClientHandled.WithLabelValues(getThread, code.String()))
+	}
+	servedBefore := map[codes.Code]float64{codes.InvalidArgument: served(codes.InvalidArgument), codes.Unauthenticated: served(codes.Unauthenticated)}
+	madeBefore := map[codes.Code]float64{codes.InvalidArgument: made(codes.InvalidArgument), codes.Unauthenticated: made(codes.Unauthenticated)}
+
 	// INVALID_ARGUMENT means the call got past the secret and was judged on
 	// its argument.
 	if got := call("s3cret"); got != codes.InvalidArgument {
@@ -196,6 +208,17 @@ func TestDialPresentsTheSecret(t *testing.T) {
 	}
 	if got := call(""); got != codes.Unauthenticated {
 		t.Errorf("with no secret: code = %s, want UNAUTHENTICATED", got)
+	}
+
+	// Both ends count every call, refused ones included, under the code it
+	// ended with.
+	for code, want := range map[codes.Code]float64{codes.InvalidArgument: 1, codes.Unauthenticated: 2} {
+		if got := served(code) - servedBefore[code]; got != want {
+			t.Errorf("server counted %v calls ending %s, want %v", got, code, want)
+		}
+		if got := made(code) - madeBefore[code]; got != want {
+			t.Errorf("client counted %v calls ending %s, want %v", got, code, want)
+		}
 	}
 }
 
@@ -224,9 +247,16 @@ func TestPanicInAHandlerIsContained(t *testing.T) {
 	client := forumv1.NewForumServiceClient(serve(t, nil, "", ""))
 	ctx := context.Background()
 
+	internal := metrics.GRPCServerHandled.WithLabelValues(forumv1.ForumService_GetThread_FullMethodName, codes.Internal.String())
+	before := testutil.ToFloat64(internal)
+
 	_, err := client.GetThread(ctx, &forumv1.GetThreadRequest{Id: uuid.NewString()})
 	if got := status.Code(err); got != codes.Internal {
 		t.Fatalf("code = %s, want INTERNAL", got)
+	}
+	// Counted with the status the caller was given, though it panicked.
+	if got := testutil.ToFloat64(internal) - before; got != 1 {
+		t.Errorf("a panicking call was counted %v times as INTERNAL, want 1", got)
 	}
 	if msg := status.Convert(err).Message(); msg != "internal error" {
 		t.Errorf("message = %q; a panic must not describe itself to the caller", msg)

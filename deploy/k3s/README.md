@@ -327,9 +327,10 @@ not from outside the cluster at all.
 It collects from: the kubelet's cAdvisor (each container's CPU, memory and
 network), kube-state-metrics, node-exporter, Traefik (requests, status codes
 and open connections per service; certificate expiry), RabbitMQ's own
-endpoint on 15692 (totals, and each queue), postgres-exporter and
-redis-exporter. The `networkpolicy.yaml` beside this README has three
-policies for it, the only openings into `nograph` from outside it.
+endpoint on 15692 (totals, and each queue), postgres-exporter,
+redis-exporter, and auth, forum and chat themselves (below). The
+`networkpolicy.yaml` beside this README has four policies for it, the only
+openings into `nograph` from outside it.
 
 It is not part of `kubectl apply -k deploy/k3s`: the Deploy workflow never
 applies it and its account has no rights here, because Prometheus and
@@ -338,6 +339,32 @@ kubelet's metrics, but not `nodes/proxy`, which would let it run commands in
 any pod. Always apply it with `--server-side`: a plain `kubectl apply` keeps a
 copy of each object in an annotation of at most 256 KiB, and the node
 dashboard is larger.
+
+### What the services report
+
+Each replica of auth, forum and chat serves `/metrics` on `METRICS_PORT`,
+9091 in `nograph-config`. The port is on the pods only, named `metrics`, and
+not on their Services: Prometheus lists the pods in `nograph` (a Role there
+lets it) and scrapes each one, job `nograph`, labelled `service` and `pod`.
+`metrics-from-prometheus` in `networkpolicy.yaml` lets Prometheus alone
+connect. Which routes are called, how often and how slowly is nobody's
+business outside the cluster.
+
+| Metric | Labels | From |
+| --- | --- | --- |
+| `nograph_build_info` | `version`, `go_version` | all three |
+| `nograph_http_requests_total`, `nograph_http_request_duration_seconds` | `method`, `route` (chi's route template, never the path), `code` | all three |
+| `nograph_grpc_server_handled_total`, `nograph_grpc_server_handling_seconds` | `method`, `code` | all three |
+| `nograph_grpc_client_handled_total`, `nograph_grpc_client_handling_seconds` | `method`, `code` | forum, chat |
+| `nograph_ratelimit_rejections_total`, `nograph_ratelimit_errors_total` | `scope` | all three |
+| `nograph_websocket_connections`, `nograph_websocket_disconnects_total` | `code` (the close code) | forum, chat |
+| `nograph_amqp_consumer_up`, `nograph_amqp_messages_total` | `consumer` (the queue), `outcome` | forum, chat |
+| `nograph_outbox_published_total`, `nograph_outbox_publish_failures_total`, `nograph_outbox_events`, `nograph_outbox_oldest_event_age_seconds` | | auth, forum |
+| `nograph_token_cache_lookups_total` | `cache` (`redis`, `negative`), `result` | auth |
+
+Each metric's help text says what it counts; the code is in each service's
+`internal/metrics`. Go's own `go_*` and `process_*` come with them. The
+overview's "Services, as they report themselves" row shows them.
 
 ### Setting it up
 
@@ -385,9 +412,9 @@ printf "CREATE ROLE monitoring LOGIN PASSWORD '%s';\nGRANT pg_monitor TO monitor
   kubectl -n nograph exec -i postgres-0 -- psql -U nograph -d postgres -v ON_ERROR_STOP=1
 unset PW
 
-# 4. The three policies in nograph: kubectl diff -k deploy/k3s shows them as
-#    all that is new. From main, by the Deploy workflow with "all changes"
-#    ticked, or by hand:
+# 4. The four policies in nograph, and METRICS_PORT: kubectl diff -k deploy/k3s
+#    shows them as all that is new. From main, by the Deploy workflow with
+#    "all changes" ticked, or by hand:
 kubectl apply -k deploy/k3s
 
 # 5. Monitoring itself.
@@ -471,8 +498,14 @@ printf '%s\n' "<new password>" |
   So does `kubectl port-forward`, which connects inside the pod.
 - **Its volumes outlive it** (`local-path-retain`), like the others. To take
   it all away: `sudo tailscale serve --https=8443 off` on the server,
-  `kubectl delete -k deploy/k3s/monitoring`, the three policies out of
-  `networkpolicy.yaml`, and `DROP ROLE monitoring` in Postgres.
+  `kubectl delete -k deploy/k3s/monitoring`, the four policies out of
+  `networkpolicy.yaml`, and `DROP ROLE monitoring` in Postgres. The services
+  can keep `METRICS_PORT`: nothing else can reach it.
+- **The kubelet's probes are requests too.** `/healthz` and `/readyz` are
+  counted like any other route; the overview leaves them out.
+- **A path no route matches** is counted as `/*`, the catch-all the health
+  handler's sub-router puts under the root, or else as `unmatched`. Either
+  way the label stays one value, whatever paths are tried.
 
 ## Worth knowing
 

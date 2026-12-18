@@ -16,10 +16,13 @@ import (
 	"github.com/JAAAACCCCCCKKKK/nograph-auth/internal/api"
 	"github.com/JAAAACCCCCCKKKK/nograph-auth/internal/api/auth"
 	"github.com/JAAAACCCCCCKKKK/nograph-auth/internal/api/authz"
+	"github.com/JAAAACCCCCCKKKK/nograph-auth/internal/api/health"
 	"github.com/JAAAACCCCCCKKKK/nograph-auth/internal/config"
 	"github.com/JAAAACCCCCCKKKK/nograph-auth/internal/db"
 	"github.com/JAAAACCCCCCKKKK/nograph-auth/internal/events"
+	"github.com/JAAAACCCCCCKKKK/nograph-auth/internal/metrics"
 	"github.com/JAAAACCCCCCKKKK/nograph-auth/internal/rpc"
+	"github.com/prometheus/client_golang/prometheus"
 	"github.com/redis/go-redis/v9"
 )
 
@@ -40,6 +43,8 @@ func run(parent context.Context) error {
 
 	ctx, stop := signal.NotifyContext(parent, os.Interrupt, syscall.SIGTERM)
 	defer stop()
+
+	metrics.SetBuildInfo(health.Version)
 
 	gormDB, err := db.New(ctx, cfg.DatabaseURL)
 	if err != nil {
@@ -92,6 +97,14 @@ func run(parent context.Context) error {
 		outbox := events.NewOutbox(gormDB, publisher)
 		authH.Events = outbox
 
+		// For as long as the database is open: deferred after it, so it is
+		// taken away before the database is closed.
+		backlog := events.NewBacklogCollector(gormDB)
+		if err := prometheus.Register(backlog); err != nil {
+			return fmt.Errorf("registering the outbox backlog metrics: %w", err)
+		}
+		defer prometheus.Unregister(backlog)
+
 		// A context of its own rather than ctx: the relay has to outlive the
 		// shutdown signal, so that events recorded by requests still
 		// draining are sent before the process exits. It is stopped by the
@@ -132,6 +145,23 @@ func run(parent context.Context) error {
 	}
 	grpcServer := rpc.NewServer(authH)
 
+	// Bound now too, for the same reason. Without a port there is no metrics
+	// listener at all, rather than one on a default that might be published.
+	var (
+		metricsServer   *http.Server
+		metricsListener net.Listener
+	)
+	if cfg.MetricsPort != "" {
+		metricsListener, err = net.Listen("tcp", ":"+cfg.MetricsPort)
+		if err != nil {
+			_ = grpcListener.Close()
+			return fmt.Errorf("listening for metrics on :%s: %w", cfg.MetricsPort, err)
+		}
+		metricsServer = metrics.NewServer()
+	} else {
+		log.Println("METRICS_PORT is not set: no metrics are served")
+	}
+
 	if len(cfg.TrustedProxies) == 0 {
 		log.Println("TRUSTED_PROXIES is not set: forwarding headers are ignored and clients are told apart by the address they connect from; behind a reverse proxy, that is the proxy's")
 	} else {
@@ -139,7 +169,15 @@ func run(parent context.Context) error {
 	}
 
 	// Start both servers in goroutines so we can wait for shutdown signals.
-	serverErr := make(chan error, 2)
+	serverErr := make(chan error, 3)
+	if metricsServer != nil {
+		go func() {
+			log.Printf("metrics listening on :%s", cfg.MetricsPort)
+			if err := metricsServer.Serve(metricsListener); err != nil && !errors.Is(err, http.ErrServerClosed) {
+				serverErr <- fmt.Errorf("metrics server: %w", err)
+			}
+		}()
+	}
 	go func() {
 		log.Printf("grpc listening on :%s", cfg.GRPCPort)
 		if err := grpcServer.Serve(grpcListener); err != nil {
@@ -156,6 +194,9 @@ func run(parent context.Context) error {
 	select {
 	case err := <-serverErr:
 		grpcServer.Stop()
+		if metricsServer != nil {
+			_ = metricsServer.Close()
+		}
 		return err
 	case <-ctx.Done():
 		log.Println("shutdown signal received")
@@ -181,6 +222,13 @@ func run(parent context.Context) error {
 	// After both have drained, so the requests they served have their use
 	// recorded too.
 	toucher.Flush()
+
+	// Last, so the drain itself can still be watched.
+	if metricsServer != nil {
+		if mErr := metricsServer.Shutdown(shutdownCtx); mErr != nil {
+			log.Printf("stopping the metrics listener: %v", mErr)
+		}
+	}
 	return err
 }
 

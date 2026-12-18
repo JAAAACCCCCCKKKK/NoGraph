@@ -13,6 +13,7 @@ import (
 	"github.com/JAAAACCCCCCKKKK/nograph-auth/internal/api/ratelimit"
 	"github.com/JAAAACCCCCCKKKK/nograph-auth/internal/api/realip"
 	"github.com/JAAAACCCCCCKKKK/nograph-auth/internal/config"
+	"github.com/JAAAACCCCCCKKKK/nograph-auth/internal/metrics"
 	"github.com/go-chi/chi/v5"
 	"github.com/go-chi/chi/v5/middleware"
 	"github.com/redis/go-redis/v9"
@@ -49,6 +50,10 @@ func NewRouter(s *Server) http.Handler {
 	r := chi.NewRouter()
 
 	r.Use(middleware.RequestID)
+	// Every request is counted, whatever answers it: ahead of everything that
+	// can, so that a preflight, a 429 or a recovered panic is counted with
+	// the status it got.
+	r.Use(metrics.HTTP)
 	// The client's address, for the rate limiter and the request log. A
 	// forwarding header counts only from a proxy in TRUSTED_PROXIES.
 	r.Use(realip.Middleware(s.Cfg.TrustedProxies))

@@ -20,6 +20,7 @@ import (
 
 	"github.com/JAAAACCCCCCKKKK/nograph-auth/internal/api/authz"
 	"github.com/JAAAACCCCCCKKKK/nograph-auth/internal/api/httpx"
+	"github.com/JAAAACCCCCCKKKK/nograph-auth/internal/metrics"
 	"github.com/redis/go-redis/v9"
 )
 
@@ -93,11 +94,13 @@ func Limit(cfg Config) func(http.Handler) http.Handler {
 		panic("ratelimit: Config.Redis is required; there is no in-process fallback")
 	}
 	st := newRedisStore(cfg.Redis, cfg)
+	rejected := metrics.RateLimitRejections.WithLabelValues(cfg.scopeLabel())
 
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			allowed, retryAfter := st.allow(cfg.scoped(keyFor(r)))
 			if !allowed {
+				rejected.Inc()
 				WriteRateLimited(w, retryAfter)
 				return
 			}
@@ -113,6 +116,15 @@ func (c Config) scoped(key string) string {
 		return key
 	}
 	return c.Scope + ":" + key
+}
+
+// scopeLabel names this middleware's budget in its metrics: its Scope, or
+// "default" for the un-namespaced one.
+func (c Config) scopeLabel() string {
+	if c.Scope == "" {
+		return "default"
+	}
+	return c.Scope
 }
 
 // keyFor picks the rate-limit bucket for a request.

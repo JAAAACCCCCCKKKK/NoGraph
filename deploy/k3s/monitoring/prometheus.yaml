@@ -37,8 +37,9 @@ subjects:
     namespace: monitoring
 ---
 # The pods it finds by itself: Traefik's, by the prometheus.io annotations
-# K3s's chart gives it, and node-exporter's, to name the node it runs on.
-# Each a Role in that namespace only.
+# K3s's chart gives it, node-exporter's, to name the node it runs on, and
+# each replica of auth, forum and chat, which report on themselves. Each a
+# Role in that namespace only.
 apiVersion: rbac.authorization.k8s.io/v1
 kind: Role
 metadata:
@@ -54,6 +55,30 @@ kind: RoleBinding
 metadata:
   name: monitoring-prometheus
   namespace: kube-system
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: monitoring-prometheus
+subjects:
+  - kind: ServiceAccount
+    name: prometheus
+    namespace: monitoring
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: monitoring-prometheus
+  namespace: nograph
+rules:
+  - apiGroups: [""]
+    resources: [pods]
+    verbs: [get, list, watch]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: monitoring-prometheus
+  namespace: nograph
 roleRef:
   apiGroup: rbac.authorization.k8s.io
   kind: Role

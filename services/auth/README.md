@@ -360,6 +360,7 @@ present. A missing required variable fails startup by name.
 | `GOOGLE_CLIENT_SECRET` | no | — | |
 | `PORT` | no | `8080` | |
 | `GRPC_PORT` | no | `9090` | Internal gRPC surface (`AuthService.VerifyToken`, `AuthService.TokenExists`). Unauthenticated and not rate limited — do not publish it beyond the service network. |
+| `METRICS_PORT` | no | _(unset)_ | Where Prometheus reads `/metrics`: requests by route, gRPC calls, rate limiting, the outbox and the token caches (see `internal/metrics`), and Go's own. Unset, no metrics are served. Like `GRPC_PORT`, keep it off any public interface; it must differ from both other ports. |
 | `PUBLIC_BASE_URL` | no | `http://127.0.0.1:8080` | Every provider's callback URL is derived from this and must match that provider's OAuth app exactly. Use `127.0.0.1`, not `localhost` — cookies are host-scoped, and mixing the two drops the login state mid-flow. |
 | `FIRST_SUPERUSER_GITHUB_EMAIL` | no | — | Grants the whole permission catalogue to the next **new** GitHub-created account with this verified address. Fires once, at account creation. |
 | `FIRST_SUPERUSER_GOOGLE_EMAIL` | no | — | Google's counterpart, for accounts created through the Google flow. Independent of the GitHub variable. |

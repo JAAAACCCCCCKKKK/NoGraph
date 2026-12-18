@@ -13,11 +13,13 @@ import (
 
 	"github.com/JAAAACCCCCCKKKK/nograph-forum/internal/authn"
 	"github.com/JAAAACCCCCCKKKK/nograph-forum/internal/authn/authntest"
+	"github.com/JAAAACCCCCCKKKK/nograph-forum/internal/metrics"
 	eventsv1 "github.com/JAAAACCCCCCKKKK/nograph-forum/internal/pb/nograph/events/v1"
 	"github.com/JAAAACCCCCCKKKK/nograph-forum/internal/realtime"
 	"github.com/alicebob/miniredis/v2"
 	"github.com/coder/websocket"
 	"github.com/google/uuid"
+	"github.com/prometheus/client_golang/prometheus/testutil"
 	amqp "github.com/rabbitmq/amqp091-go"
 	"github.com/redis/go-redis/v9"
 	"google.golang.org/protobuf/proto"
@@ -115,6 +117,10 @@ func TestDeliverDropsABodyThatIsNotATokenEvent(t *testing.T) {
 		t.Fatalf("NewListener: %v", err)
 	}
 
+	dropped := metrics.AMQPMessages.WithLabelValues(listenerConsumer, "dropped")
+	delivered := metrics.AMQPMessages.WithLabelValues(listenerConsumer, "handled")
+	droppedBefore, deliveredBefore := testutil.ToFloat64(dropped), testutil.ToFloat64(delivered)
+
 	l.deliver([]byte{0xff}) // a varint that never ends
 	if handled != 0 {
 		t.Fatal("a malformed body reached the handler")
@@ -124,6 +130,13 @@ func TestDeliverDropsABodyThatIsNotATokenEvent(t *testing.T) {
 	l.deliver(body)
 	if handled != 1 {
 		t.Fatalf("a well-formed body was handled %d time(s), want 1", handled)
+	}
+
+	if got := testutil.ToFloat64(dropped) - droppedBefore; got != 1 {
+		t.Errorf("dropped counted %v times, want 1", got)
+	}
+	if got := testutil.ToFloat64(delivered) - deliveredBefore; got != 1 {
+		t.Errorf("handled counted %v times, want 1", got)
 	}
 }
 
@@ -280,6 +293,9 @@ func TestListenerHearsEveryKindOfTokenEvent(t *testing.T) {
 	token := uuid.New()
 	events := newCollector(token)
 	awaitSubscription(t, listening(t, url, events.handle))
+	if got := testutil.ToFloat64(metrics.AMQPConsumerUp.WithLabelValues(listenerConsumer)); got != 1 {
+		t.Errorf("a subscribed listener reports up = %v, want 1", got)
+	}
 
 	pub := newPublisher(t, url)
 	for key, kind := range map[string]eventsv1.TokenEventType{
