@@ -309,8 +309,8 @@ recreating the database, restoring, and scaling back to 1.
 ## Monitoring
 
 Prometheus collects every 30 seconds and keeps 15 days, 4 GiB at most;
-Grafana shows it. Grafana is reached through Tailscale alone, and Prometheus
-not from outside the cluster at all.
+Grafana shows it. Both are reached through Tailscale alone: Grafana on 8443,
+and Prometheus's own pages, for its targets and configuration, on 9443.
 
 | File in `monitoring/` | What |
 | --- | --- |
@@ -373,18 +373,21 @@ First, in TailScale's admin console:
 - Under DNS, turn on MagicDNS and HTTPS certificates. The server's tailnet
   name then appears in public certificate transparency logs.
 - Under Access controls, change the one policy the tailnet has, the one from
-  step 3 of [continuous deployment](#continuous-deployment). Add a grant that
-  lets your own devices reach the server on 8443, and nothing else. Also add
-  8443 to the ports its test denies the Deploy workflow. The two sections
-  become:
+  step 3 of [continuous deployment](#continuous-deployment). Add two grants:
+  one that lets the tailnet's members reach the server on 8443 for Grafana,
+  and one that lets you alone reach it on 9443 for Prometheus, which has no
+  login of its own. "You" is your login as the Users page shows it, such as
+  `name@github` or `name@gmail.com`. Also add both ports to the ones its test
+  denies the Deploy workflow. The two sections become:
 
   ```json
   "grants": [
     {"src": ["tag:nograph-deploy"], "dst": ["tag:nograph-server"], "ip": ["tcp:6443"]},
-    {"src": ["autogroup:member"], "dst": ["tag:nograph-server"], "ip": ["tcp:8443"]}
+    {"src": ["autogroup:member"], "dst": ["tag:nograph-server"], "ip": ["tcp:8443"]},
+    {"src": ["<your login>"], "dst": ["tag:nograph-server"], "ip": ["tcp:9443"]}
   ],
   "tests": [
-    {"src": "tag:nograph-deploy", "proto": "tcp", "accept": ["tag:nograph-server:6443"], "deny": ["tag:nograph-server:22", "tag:nograph-server:443", "tag:nograph-server:8443"]}
+    {"src": "tag:nograph-deploy", "proto": "tcp", "accept": ["tag:nograph-server:6443"], "deny": ["tag:nograph-server:22", "tag:nograph-server:443", "tag:nograph-server:8443", "tag:nograph-server:9443"]}
   ]
   ```
 
@@ -398,8 +401,9 @@ server.
 Then, with kubectl pointing at the cluster as its admin:
 
 ```sh
-# 1. Grafana's Service takes the fixed address 10.43.0.30: make sure nothing has it.
-kubectl get svc -A | grep -F ' 10.43.0.30 ' || echo free
+# 1. Grafana's and Prometheus's Services take the fixed addresses 10.43.0.30
+#    and 10.43.0.31: make sure nothing has them.
+kubectl get svc -A | grep -E ' 10\.43\.0\.3[01] ' || echo free
 
 # 2. The secrets. Both passwords from `openssl rand -hex 24`; the root URL is
 #    the server's tailnet name, https://<machine>.<tailnet>.ts.net:8443/.
@@ -422,22 +426,38 @@ kubectl apply --server-side -k deploy/k3s/monitoring
 kubectl -n monitoring get pods; kubectl -n monitoring-node get pods
 ```
 
-Last, on the server, hand the tailnet's HTTPS on 8443 to Grafana. `--bg`
-keeps it across restarts; 8443 rather than 443 stays clear of Traefik,
-whose load balancer takes 80 and 443 on every address of the node.
+Last, on the server, hand the tailnet's HTTPS on 8443 to Grafana and on
+9443 to Prometheus. `--bg` keeps it across restarts; 8443 and 9443 rather
+than 443 stay clear of Traefik, whose load balancer takes 80 and 443 on
+every address of the node. `serve`, never `funnel`: funnel is what would put
+them on the internet.
 
 ```sh
 sudo tailscale serve --bg --https=8443 http://10.43.0.30:3000
-tailscale serve status
+sudo tailscale serve --bg --https=9443 http://10.43.0.31:9090
+tailscale serve status    # both: (tailnet only)
 ```
 
 Grafana is then at `https://<machine>.<tailnet>.ts.net:8443`, from a device
 in the tailnet: sign in as `admin` with `GRAFANA_ADMIN_PASSWORD`. Its home
-page is the NoGraph overview. To look at Prometheus itself, at its targets
-say:
+page is the NoGraph overview. Prometheus's own pages are at
+`https://<machine>.<tailnet>.ts.net:9443`, from your own devices: its
+targets, say, at `/targets`. Without Tailscale, kubectl reaches it too:
 
 ```sh
 kubectl -n monitoring port-forward svc/prometheus 9090   # http://localhost:9090/targets
+```
+
+Prometheus's Service got its fixed address after monitoring first went
+live. On a cluster where it still has another, the apply refuses to change
+it (a Service's address can only be set when it is made), so remove the
+Service first. Grafana loses Prometheus for the few seconds
+between:
+
+```sh
+kubectl -n monitoring get svc prometheus    # CLUSTER-IP not 10.43.0.31?
+kubectl -n monitoring delete svc prometheus
+kubectl apply --server-side -k deploy/k3s/monitoring
 ```
 
 ### Changing it
@@ -494,13 +514,20 @@ printf '%s\n' "<new password>" |
   Traefik dashboard shows them anyway.
 - **The node may always connect to pods.** K3s's policy controller lets
   through connections from the node itself, as the kubelet's probes are, so
-  `tailscale serve` reaches Grafana with no opening in `networkpolicy.yaml`.
+  `tailscale serve` reaches Grafana and Prometheus with no opening in
+  `networkpolicy.yaml`.
   So does `kubectl port-forward`, which connects inside the pod.
 - **Its volumes outlive it** (`local-path-retain`), like the others. To take
-  it all away: `sudo tailscale serve --https=8443 off` on the server,
+  it all away: `sudo tailscale serve --https=8443 off` and
+  `sudo tailscale serve --https=9443 off` on the server,
   `kubectl delete -k deploy/k3s/monitoring`, the four policies out of
   `networkpolicy.yaml`, and `DROP ROLE monitoring` in Postgres. The services
   can keep `METRICS_PORT`: nothing else can reach it.
+- **Prometheus's pages have no login.** Whoever reaches 9443 can read every
+  series and run any query, and a heavy one can take its memory. That is why
+  the tailnet's policy names you alone for 9443, where Grafana, which has
+  its own sign-in, is open to every member. Its admin and lifecycle APIs are
+  off, so nobody can delete data or reload it from there.
 - **The kubelet's probes are requests too.** `/healthz` and `/readyz` are
   counted like any other route; the overview leaves them out.
 - **A path no route matches** is counted as `/*`, the catch-all the health

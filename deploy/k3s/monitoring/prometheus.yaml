@@ -1,7 +1,11 @@
 # Prometheus: collects from the targets in prometheus.yml every 30 seconds
-# and keeps 15 days of it, 4 GiB at most. Nothing outside the cluster reaches
-# it: Grafana asks it, and so can you, through
-#   kubectl -n monitoring port-forward svc/prometheus 9090
+# and keeps 15 days of it, 4 GiB at most. Grafana asks it. Its own pages are
+# reached only through Tailscale, as Grafana is: on the node, `tailscale
+# serve` passes the tailnet's HTTPS on 9443 to this Service's fixed address
+# (README.md, "Monitoring"). No NodePort, no Ingress: nothing on the internet
+# sees it. It has no login of its own, so the tailnet's policy lets only your
+# own devices reach 9443; and its admin and lifecycle APIs stay off, so its
+# pages can read and query and change nothing.
 apiVersion: v1
 kind: ServiceAccount
 metadata:
@@ -120,6 +124,10 @@ metadata:
   labels:
     app.kubernetes.io/name: prometheus
 spec:
+  # Fixed for `tailscale serve`, as Grafana's is (grafana.yaml), and next to
+  # it. A Service's address cannot be changed, only recreated: README.md,
+  # "Monitoring", says when.
+  clusterIP: 10.43.0.31
   selector:
     app.kubernetes.io/name: prometheus
   ports:

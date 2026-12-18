@@ -2,10 +2,10 @@
 # deploy/k3s/networkpolicy.yaml: everything closed, then one path opened at a
 # time. Outgoing connections are not restricted.
 #
-# Grafana needs no opening. Connections from the node itself, `tailscale
-# serve` among them, are always let through by K3s's policy controller, as
-# the kubelet's probes are. So is kubectl port-forward, which connects inside
-# the pod.
+# Grafana, and Prometheus's own pages, need no opening for Tailscale.
+# Connections from the node itself, `tailscale serve` among them, are always
+# let through by K3s's policy controller, as the kubelet's probes are. So is
+# kubectl port-forward, which connects inside the pod.
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
