@@ -1,0 +1,93 @@
+# Monitoring for the K3s server: Prometheus collects, Grafana shows. Applied
+# by hand, as the cluster's admin:
+#
+#   cp deploy/k3s/monitoring/secrets.env.example deploy/k3s/monitoring/secrets.env   # fill it in
+#   kubectl apply --server-side -k deploy/k3s/monitoring
+#
+# Not part of deploy/k3s/kustomization.yaml: the Deploy workflow never applies
+# it, and its account has no rights here. Prometheus and kube-state-metrics
+# read the whole cluster, which only the admin should grant.
+#
+# --server-side, because a plain kubectl apply keeps a copy of each object in
+# an annotation of at most 256 KiB, and the node dashboard is larger than
+# that. Use it every time, also with kubectl diff.
+#
+# README.md beside deploy/k3s/kustomization.yaml, "Monitoring", has the rest.
+
+resources:
+  - namespace.yaml
+  - prometheus.yaml
+  - kube-state-metrics.yaml
+  - node-exporter.yaml
+  - postgres-exporter.yaml
+  - redis-exporter.yaml
+  - grafana.yaml
+  - networkpolicy.yaml
+
+labels:
+  - pairs:
+      app.kubernetes.io/part-of: nograph-monitoring
+
+# Each name carries a hash of its contents, so that a change rolls the pods
+# that use it.
+configMapGenerator:
+  - name: prometheus-config
+    namespace: monitoring
+    files:
+      - prometheus.yml
+  - name: grafana-provisioning
+    namespace: monitoring
+    files:
+      - grafana/datasources.yaml
+      - grafana/dashboards.yaml
+  # One per dashboard: a ConfigMap holds 1 MiB at most, and together they
+  # come near that.
+  - name: grafana-dashboard-nograph
+    namespace: monitoring
+    files:
+      - grafana/dashboards/nograph.json
+  - name: grafana-dashboard-node
+    namespace: monitoring
+    files:
+      - grafana/dashboards/node.json
+  - name: grafana-dashboard-traefik
+    namespace: monitoring
+    files:
+      - grafana/dashboards/traefik.json
+  - name: grafana-dashboard-rabbitmq
+    namespace: monitoring
+    files:
+      - grafana/dashboards/rabbitmq.json
+  - name: grafana-dashboard-postgres
+    namespace: monitoring
+    files:
+      - grafana/dashboards/postgres.json
+  - name: grafana-dashboard-redis
+    namespace: monitoring
+    files:
+      - grafana/dashboards/redis.json
+
+# From secrets.env, which git ignores: copy secrets.env.example. Applying
+# fails while it is missing, rather than starting anything without secrets.
+secretGenerator:
+  - name: monitoring-secrets
+    namespace: monitoring
+    envs:
+      - secrets.env
+
+images:
+  # Pinned, so that a restart never brings a different version. All six are
+  # published for linux/arm64. Prometheus stays on its long-term-support
+  # release line, 3.13.
+  - name: quay.io/prometheus/prometheus
+    newTag: v3.13.7
+  - name: grafana/grafana
+    newTag: 13.3.3
+  - name: registry.k8s.io/kube-state-metrics/kube-state-metrics
+    newTag: v2.21.0
+  - name: quay.io/prometheus/node-exporter
+    newTag: v1.13.1
+  - name: quay.io/prometheuscommunity/postgres-exporter
+    newTag: v0.21.1
+  - name: quay.io/oliver006/redis_exporter
+    newTag: v1.100.0

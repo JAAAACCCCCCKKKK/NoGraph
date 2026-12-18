@@ -156,3 +156,73 @@ spec:
       ports:
         - port: 5672
           protocol: TCP
+---
+# Monitoring (deploy/k3s/monitoring), which this namespace knows only by
+# these three openings. Prometheus reads the broker's own metrics, which
+# the image's rabbitmq_prometheus plugin serves on 15692 without a password.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: rabbitmq-metrics
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: rabbitmq
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: monitoring
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: prometheus
+      ports:
+        - port: 15692
+          protocol: TCP
+---
+# postgres-exporter logs in as the monitoring role, which can read
+# statistics (pg_monitor) and no table.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: postgres-from-monitoring
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: postgres
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: monitoring
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: postgres-exporter
+      ports:
+        - port: 5432
+          protocol: TCP
+---
+# redis-exporter. Redis has no password, so this opening is all that keeps
+# any other pod from it.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: redis-from-monitoring
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: redis
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: monitoring
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: redis-exporter
+      ports:
+        - port: 6379
+          protocol: TCP

@@ -1,0 +1,12 @@
+# The dashboards in /etc/grafana/dashboards, from grafana/dashboards in git.
+# They cannot be changed in the UI, only saved as a copy: a change belongs in
+# git, or it would be gone at the next apply.
+apiVersion: 1
+providers:
+  - name: nograph
+    folder: NoGraph
+    type: file
+    disableDeletion: true
+    allowUiUpdates: false
+    options:
+      path: /etc/grafana/dashboards

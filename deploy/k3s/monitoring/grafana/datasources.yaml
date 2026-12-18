@@ -1,0 +1,15 @@
+# The one data source, Prometheus. Its uid is what the NoGraph dashboard
+# names; the others pick a Prometheus source by type.
+apiVersion: 1
+datasources:
+  - name: Prometheus
+    uid: prometheus
+    type: prometheus
+    access: proxy
+    url: http://prometheus.monitoring.svc:9090
+    isDefault: true
+    editable: false
+    jsonData:
+      # The scrape interval in prometheus.yml, so that $__rate_interval
+      # always spans enough samples.
+      timeInterval: 30s

@@ -1,0 +1,120 @@
+# What Prometheus collects, and from where. Every target is inside the
+# cluster; none is reached through Traefik. Grafana's dashboards rely on the
+# job names and the extra labels set here.
+global:
+  scrape_interval: 30s
+  scrape_timeout: 10s
+  evaluation_interval: 30s
+
+scrape_configs:
+  - job_name: prometheus
+    static_configs:
+      - targets: [localhost:9090]
+
+  # Each container's CPU, memory and network, from the kubelet's built-in
+  # cAdvisor, over HTTPS with Prometheus's own token (nodes/metrics). cAdvisor
+  # reports far more series per container than the dashboards use; only
+  # these are kept.
+  - job_name: cadvisor
+    scheme: https
+    metrics_path: /metrics/cadvisor
+    authorization:
+      credentials_file: /var/run/secrets/kubernetes.io/serviceaccount/token
+    tls_config:
+      ca_file: /var/run/secrets/kubernetes.io/serviceaccount/ca.crt
+    kubernetes_sd_configs:
+      - role: node
+    relabel_configs:
+      - source_labels: [__meta_kubernetes_node_name]
+        target_label: node
+    metric_relabel_configs:
+      - source_labels: [__name__]
+        regex: container_(cpu_usage_seconds_total|memory_working_set_bytes|memory_rss|network_receive_bytes_total|network_transmit_bytes_total|oom_events_total)
+        action: keep
+
+  # Kubernetes' view of its objects: pods and their restarts, deployments,
+  # the backup CronJob and its Jobs.
+  - job_name: kube-state-metrics
+    static_configs:
+      - targets: [kube-state-metrics.monitoring.svc:8080]
+
+  # The node: CPU, memory, disks, filesystems. Named after the node it runs
+  # on, which only its pod knows.
+  - job_name: node
+    kubernetes_sd_configs:
+      - role: pod
+        namespaces:
+          names: [monitoring-node]
+    relabel_configs:
+      - source_labels: [__meta_kubernetes_pod_label_app_kubernetes_io_name]
+        regex: node-exporter
+        action: keep
+      - source_labels: [__meta_kubernetes_pod_container_port_name]
+        regex: metrics
+        action: keep
+      - source_labels: [__meta_kubernetes_pod_node_name]
+        target_label: instance
+
+  # Traefik: requests, status codes and durations per backend service, open
+  # connections, and when each certificate expires. K3s's chart serves them on
+  # the port its prometheus.io annotations name.
+  - job_name: traefik
+    kubernetes_sd_configs:
+      - role: pod
+        namespaces:
+          names: [kube-system]
+    relabel_configs:
+      - source_labels: [__meta_kubernetes_pod_label_app_kubernetes_io_name]
+        regex: traefik
+        action: keep
+      - source_labels: [__meta_kubernetes_pod_annotation_prometheus_io_scrape]
+        regex: "true"
+        action: keep
+      - source_labels: [__meta_kubernetes_pod_ip, __meta_kubernetes_pod_annotation_prometheus_io_port]
+        regex: (.+);(\d+)
+        replacement: $1:$2
+        target_label: __address__
+      - source_labels: [__meta_kubernetes_pod_annotation_prometheus_io_path]
+        regex: (.+)
+        target_label: __metrics_path__
+      - source_labels: [__meta_kubernetes_pod_name]
+        target_label: pod
+
+  # RabbitMQ, through its headless service, which resolves to the pod only
+  # while it is ready. The namespace label is what the RabbitMQ dashboard
+  # selects on. Totals across queues...
+  - job_name: rabbitmq
+    static_configs:
+      - targets: [rabbitmq.nograph.svc:15692]
+        labels:
+          namespace: nograph
+
+  # ...and each queue on its own, dead-letter queues included. The broker's
+  # identity is left to the job above: the RabbitMQ dashboard would offer
+  # this endpoint too, and show nothing for it.
+  - job_name: rabbitmq-queues
+    metrics_path: /metrics/detailed
+    params:
+      vhost: [/]
+      family: [queue_coarse_metrics, queue_consumer_count]
+    static_configs:
+      - targets: [rabbitmq.nograph.svc:15692]
+        labels:
+          namespace: nograph
+    metric_relabel_configs:
+      - source_labels: [__name__]
+        regex: rabbitmq_identity_info
+        action: drop
+
+  - job_name: postgres
+    static_configs:
+      - targets: [postgres-exporter.monitoring.svc:9187]
+        labels:
+          namespace: nograph
+
+  # The namespace label is what the Redis dashboard selects on.
+  - job_name: redis
+    static_configs:
+      - targets: [redis-exporter.monitoring.svc:9121]
+        labels:
+          namespace: nograph

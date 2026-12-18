@@ -1,0 +1,17 @@
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: monitoring
+  labels:
+    # As in nograph: no pod that could run as root, escalate privileges,
+    # keep a capability or mount the host.
+    pod-security.kubernetes.io/enforce: restricted
+---
+# node-exporter alone: it reads the host's /proc, /sys and filesystems, which
+# only a privileged namespace allows. Nothing else runs here.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: monitoring-node
+  labels:
+    pod-security.kubernetes.io/enforce: privileged

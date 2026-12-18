@@ -20,6 +20,7 @@ all it needs.
 | `networkpolicy.yaml` | Which pod may connect to which |
 | `backup.yaml` | Nightly `pg_dump` of the three databases to S3 |
 | `deploy.sh` | Upgrades the cluster to what is here, and goes back if that fails |
+| `monitoring/` | Prometheus and Grafana, in namespaces of their own. Applied by hand, apart from the rest: [Monitoring](#monitoring) |
 
 Only Traefik is reachable from outside, on 80 and 443. The gRPC ports,
 Postgres, Redis and RabbitMQ are reachable inside the cluster alone, and
@@ -304,6 +305,156 @@ kubectl -n nograph exec postgres-0 -- dropdb -U nograph restore_drill
 Restoring over a live database means stopping its service first
 (`kubectl -n nograph scale deployment/forum --replicas=0`), dropping and
 recreating the database, restoring, and scaling back to 1.
+
+## Monitoring
+
+Prometheus collects every 30 seconds and keeps 15 days, 4 GiB at most;
+Grafana shows it. Grafana is reached through Tailscale alone, and Prometheus
+not from outside the cluster at all.
+
+| File in `monitoring/` | What |
+| --- | --- |
+| `kustomization.yaml` | Puts it together, and pins every image |
+| `secrets.env.example` | What `secrets.env` must hold |
+| `namespace.yaml` | `monitoring`, `restricted` like `nograph`; `monitoring-node`, privileged, for node-exporter alone |
+| `prometheus.yaml`, `prometheus.yml` | Prometheus on a 5 Gi volume, its read-only access, and what it collects from where |
+| `kube-state-metrics.yaml` | Pods, restarts, deployments, the backup's last success, as metrics |
+| `node-exporter.yaml` | The node's CPU, memory and filesystems, from the host's `/proc`, `/sys` and `/` |
+| `postgres-exporter.yaml`, `redis-exporter.yaml` | Postgres's and Redis's own statistics |
+| `grafana.yaml`, `grafana/` | Grafana on a 1 Gi volume; its data source and dashboards come from `grafana/` |
+| `networkpolicy.yaml` | Who may connect to whom in the two namespaces |
+
+It collects from: the kubelet's cAdvisor (each container's CPU, memory and
+network), kube-state-metrics, node-exporter, Traefik (requests, status codes
+and open connections per service; certificate expiry), RabbitMQ's own
+endpoint on 15692 (totals, and each queue), postgres-exporter and
+redis-exporter. The `networkpolicy.yaml` beside this README has three
+policies for it, the only openings into `nograph` from outside it.
+
+It is not part of `kubectl apply -k deploy/k3s`: the Deploy workflow never
+applies it and its account has no rights here, because Prometheus and
+kube-state-metrics read the whole cluster. Prometheus may read nodes and the
+kubelet's metrics, but not `nodes/proxy`, which would let it run commands in
+any pod. Always apply it with `--server-side`: a plain `kubectl apply` keeps a
+copy of each object in an annotation of at most 256 KiB, and the node
+dashboard is larger.
+
+### Setting it up
+
+Once. First, Tailscale, in its admin console: under DNS, turn on MagicDNS and
+HTTPS certificates (the server's tailnet name then appears in public
+certificate transparency logs); under Access controls, let your own devices
+reach the server on 8443, and nothing else:
+
+```json
+{"src": ["autogroup:member"], "dst": ["tag:nograph-server"], "ip": ["tcp:8443"]}
+```
+
+Then, with kubectl pointing at the cluster as its admin:
+
+```sh
+# 1. Grafana's Service takes the fixed address 10.43.0.30: make sure nothing has it.
+kubectl get svc -A | grep -F ' 10.43.0.30 ' || echo free
+
+# 2. The secrets. Both passwords from `openssl rand -hex 24`; the root URL is
+#    the server's tailnet name, https://<machine>.<tailnet>.ts.net:8443/.
+cp deploy/k3s/monitoring/secrets.env.example deploy/k3s/monitoring/secrets.env
+
+# 3. A role for postgres-exporter that reads statistics and no table. The
+#    password goes through stdin, never onto a command line.
+PW=$(sed -n 's/^POSTGRES_EXPORTER_PASSWORD=//p' deploy/k3s/monitoring/secrets.env)
+printf "CREATE ROLE monitoring LOGIN PASSWORD '%s';\nGRANT pg_monitor TO monitoring;\n" "$PW" |
+  kubectl -n nograph exec -i postgres-0 -- psql -U nograph -d postgres -v ON_ERROR_STOP=1
+unset PW
+
+# 4. The three policies in nograph: kubectl diff -k deploy/k3s shows them as
+#    all that is new. From main, by the Deploy workflow with "all changes"
+#    ticked, or by hand:
+kubectl apply -k deploy/k3s
+
+# 5. Monitoring itself.
+kubectl apply --server-side -k deploy/k3s/monitoring
+kubectl -n monitoring get pods; kubectl -n monitoring-node get pods
+```
+
+Last, on the server, hand the tailnet's HTTPS on 8443 to Grafana. `--bg`
+keeps it across restarts; 8443 rather than 443 stays clear of Traefik,
+whose load balancer takes 80 and 443 on every address of the node.
+
+```sh
+sudo tailscale serve --bg --https=8443 http://10.43.0.30:3000
+tailscale serve status
+```
+
+Grafana is then at `https://<machine>.<tailnet>.ts.net:8443`, from a device
+in the tailnet: sign in as `admin` with `GRAFANA_ADMIN_PASSWORD`. Its home
+page is the NoGraph overview. To look at Prometheus itself, at its targets
+say:
+
+```sh
+kubectl -n monitoring port-forward svc/prometheus 9090   # http://localhost:9090/targets
+```
+
+### Changing it
+
+```sh
+kubectl diff --server-side -k deploy/k3s/monitoring
+kubectl apply --server-side -k deploy/k3s/monitoring
+```
+
+A change to `prometheus.yml`, a dashboard or `secrets.env` rolls the pods
+that use it. Prometheus keeps its data across that; Grafana keeps its users
+and anything saved in the UI.
+
+The dashboards are files in `grafana/dashboards/` and cannot be saved in the
+UI: change the file, or change a copy in the UI and export its JSON over the
+file. `nograph.json` is our own. The other five come from grafana.com, or
+from the exporter's own repository, and were changed only as far as
+provisioning needs: the export-only `__inputs` and `__requires` dropped, `id`
+emptied.
+
+| File | Source | Also changed |
+| --- | --- | --- |
+| `node.json` | [Node Exporter Full](https://grafana.com/grafana/dashboards/1860), revision 46 | |
+| `traefik.json` | [Traefik Official Standalone Dashboard](https://grafana.com/grafana/dashboards/17346), revision 9 | |
+| `rabbitmq.json` | [RabbitMQ-Overview](https://grafana.com/grafana/dashboards/10991), revision 15 | |
+| `postgres.json` | postgres_exporter's `postgres_mixin/dashboards/postgres-overview.json`, commit 90a293ce9649 | |
+| `redis.json` | [Redis Dashboard for Prometheus Redis Exporter 1.x](https://grafana.com/grafana/dashboards/763), revision 6 | A `DS_PROM` data source variable, which its panels name and it never defined |
+
+To upgrade a component, change its tag in `kustomization.yaml`. Keep
+Prometheus on a long-term-support release line (3.13 now), and check that a
+new tag is published for `linux/arm64`.
+
+The admin password in `secrets.env` is read only when Grafana first creates
+its database. To change it later:
+
+```sh
+printf '%s\n' "<new password>" |
+  kubectl -n monitoring exec -i deploy/grafana -- grafana cli admin reset-admin-password --password-from-stdin
+```
+
+### What to know about it
+
+- **About 0.5 GiB in all**, measured: Grafana 13 about 300Mi, Prometheus
+  about 100Mi, the rest about 10-20Mi each. The node has no swap.
+- **No network from node-exporter.** It runs in the pod's own network, so a
+  policy can decide who reads it; on the host's network it would listen to
+  anyone on the node. What it would report of the network is therefore the
+  pod's, so those collectors are off, and the network rows of the node
+  dashboard stay empty. Traffic per pod comes from cAdvisor instead: the
+  overview shows Traefik's, which is nearly all the node serves. For the same
+  reason the node dashboard's "nodename" is node-exporter's pod name.
+- **The overview leaves out Traefik's durations.** Traefik counts forum and
+  chat's WebSockets as requests lasting minutes, which swamps the rest; the
+  Traefik dashboard shows them anyway.
+- **The node may always connect to pods.** K3s's policy controller lets
+  through connections from the node itself, as the kubelet's probes are, so
+  `tailscale serve` reaches Grafana with no opening in `networkpolicy.yaml`.
+  So does `kubectl port-forward`, which connects inside the pod.
+- **Its volumes outlive it** (`local-path-retain`), like the others. To take
+  it all away: `sudo tailscale serve --https=8443 off` on the server,
+  `kubectl delete -k deploy/k3s/monitoring`, the three policies out of
+  `networkpolicy.yaml`, and `DROP ROLE monitoring` in Postgres.
 
 ## Worth knowing
 
