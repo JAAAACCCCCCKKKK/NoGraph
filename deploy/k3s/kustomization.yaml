@@ -83,17 +83,17 @@ images:
   # workflow deploys. All six move forward together; going back, the
   # migrations stay where they are. README.md, "Upgrading", has the commands.
   - name: ghcr.io/jaaaacccccckkkk/nograph-auth
-    newTag: ff050e8c2935
+    newTag: 11a009c8973d
   - name: ghcr.io/jaaaacccccckkkk/nograph-auth-migrations
-    newTag: ff050e8c2935
+    newTag: 11a009c8973d
   - name: ghcr.io/jaaaacccccckkkk/nograph-forum
-    newTag: ff050e8c2935
+    newTag: 11a009c8973d
   - name: ghcr.io/jaaaacccccckkkk/nograph-forum-migrations
-    newTag: ff050e8c2935
+    newTag: 11a009c8973d
   - name: ghcr.io/jaaaacccccckkkk/nograph-chat
-    newTag: ff050e8c2935
+    newTag: 11a009c8973d
   - name: ghcr.io/jaaaacccccckkkk/nograph-chat-migrations
-    newTag: ff050e8c2935
+    newTag: 11a009c8973d
   # Third-party images, pinned to a release so that a restart never brings a
   # different one. Bump them deliberately: Postgres within 17 only, RabbitMQ
   # one minor release at a time.
