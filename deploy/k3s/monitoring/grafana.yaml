@@ -110,6 +110,41 @@ spec:
               value: "true"
             - name: GF_DASHBOARDS_DEFAULT_HOME_DASHBOARD_PATH
               value: /etc/grafana/dashboards/nograph.json
+            # Alert email (grafana/alerting.yaml), through the SMTP server in
+            # secrets.env. Always encrypted: TLS from the start on port 465,
+            # STARTTLS on any other, refusing a server that does not offer it.
+            - name: GF_SMTP_ENABLED
+              value: "true"
+            - name: GF_SMTP_HOST
+              valueFrom:
+                secretKeyRef:
+                  name: monitoring-secrets
+                  key: SMTP_HOST
+            - name: GF_SMTP_USER
+              valueFrom:
+                secretKeyRef:
+                  name: monitoring-secrets
+                  key: SMTP_USER
+            - name: GF_SMTP_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: monitoring-secrets
+                  key: SMTP_PASSWORD
+            - name: GF_SMTP_FROM_ADDRESS
+              valueFrom:
+                secretKeyRef:
+                  name: monitoring-secrets
+                  key: SMTP_FROM
+            - name: GF_SMTP_FROM_NAME
+              value: NoGraph monitoring
+            - name: GF_SMTP_STARTTLS_POLICY
+              value: MandatoryStartTLS
+            # Who gets it: grafana/alerting.yaml says $ALERT_EMAIL_TO.
+            - name: ALERT_EMAIL_TO
+              valueFrom:
+                secretKeyRef:
+                  name: monitoring-secrets
+                  key: ALERT_EMAIL_TO
             - name: GOMEMLIMIT
               valueFrom:
                 resourceFieldRef:
@@ -152,6 +187,9 @@ spec:
             - name: dashboard-providers
               mountPath: /etc/grafana/provisioning/dashboards
               readOnly: true
+            - name: alerting
+              mountPath: /etc/grafana/provisioning/alerting
+              readOnly: true
             - name: dashboards
               mountPath: /etc/grafana/dashboards
               readOnly: true
@@ -173,6 +211,12 @@ spec:
             items:
               - key: dashboards.yaml
                 path: dashboards.yaml
+        - name: alerting
+          configMap:
+            name: grafana-provisioning
+            items:
+              - key: alerting.yaml
+                path: alerting.yaml
         # The dashboards, one ConfigMap each, in one directory.
         - name: dashboards
           projected:

@@ -309,8 +309,9 @@ recreating the database, restoring, and scaling back to 1.
 ## Monitoring
 
 Prometheus collects every 30 seconds and keeps 15 days, 4 GiB at most;
-Grafana shows it. Both are reached through Tailscale alone: Grafana on 8443,
-and Prometheus's own pages, for its targets and configuration, on 9443.
+Grafana shows it, and mails an alert when something goes wrong. Both are
+reached through Tailscale alone: Grafana on 8443, and Prometheus's own pages,
+for its targets and configuration, on 9443.
 
 | File in `monitoring/` | What |
 | --- | --- |
@@ -321,7 +322,7 @@ and Prometheus's own pages, for its targets and configuration, on 9443.
 | `kube-state-metrics.yaml` | Pods, restarts, deployments, the backup's last success, as metrics |
 | `node-exporter.yaml` | The node's CPU, memory and filesystems, from the host's `/proc`, `/sys` and `/` |
 | `postgres-exporter.yaml`, `redis-exporter.yaml` | Postgres's and Redis's own statistics |
-| `grafana.yaml`, `grafana/` | Grafana on a 1 Gi volume; its data source and dashboards come from `grafana/` |
+| `grafana.yaml`, `grafana/` | Grafana on a 1 Gi volume; its data source, dashboards and alert rules come from `grafana/` |
 | `networkpolicy.yaml` | Who may connect to whom in the two namespaces |
 
 It collects from: the kubelet's cAdvisor (each container's CPU, memory and
@@ -366,6 +367,46 @@ Each metric's help text says what it counts; the code is in each service's
 `internal/metrics`. Go's own `go_*` and `process_*` come with them. The
 overview's "Services, as they report themselves" row shows them.
 
+### Alerts
+
+Grafana checks the rules in `grafana/alerting.yaml` every minute, and mails
+what fires, and later what has recovered, to `ALERT_EMAIL_TO` in
+`secrets.env`, through the SMTP server named there. Whoever deploys this gets
+the mail at their own address: none of it is in git.
+
+| Alert | When |
+| --- | --- |
+| Target down | Something Prometheus collects from has not answered for 5 minutes, or postgres-exporter or redis-exporter cannot reach its database |
+| Consumer not subscribed | One of forum's or chat's RabbitMQ consumers has not been subscribed for 5 minutes |
+| Outbox not draining | An event in auth's or forum's outbox has waited over 10 minutes |
+| Server errors rising | Over 5% of a service's requests failed on the server for 5 minutes, as Traefik counts them; only with 10 requests or more in those 5 minutes |
+| Container restarting | A container restarted 3 times in 30 minutes |
+| Container memory near its limit | Over 90% of its memory limit for 10 minutes |
+| Node memory low | Under 10% of the node's memory available for 5 minutes |
+| Disk filling up | A filesystem over 80% full for 10 minutes |
+| Dead letters waiting | A dead-letter queue is not empty |
+| Backup overdue | No Postgres backup has succeeded for 26 hours |
+| Certificate expiring | A certificate Traefik serves expires within 14 days |
+
+Every alert, each pod or queue or disk of a rule on its own, is mailed once
+when it starts firing, after 30 seconds; at most once a day while it keeps
+firing, a reminder no sooner than 24 hours after the last, so never two on
+one calendar day; and once when it resolves,
+within 5 minutes. Another alert starting or ending, even one of the same
+rule, never mails it again. Should what reports an alert stop for a few
+minutes, while RabbitMQ or kube-state-metrics restarts say, the alert waits
+5 minutes before it counts as resolved, so that the gap does not mail it
+twice; a longer gap does. When Prometheus does not answer, one
+DatasourceError email says so for every rule, and the alerts already firing
+stay as they are. The links in an email lead to Grafana, in the tailnet. To quiet an alert for a while, follow its Silence
+link, or use Alerting, Silences, in Grafana.
+
+Grafana's own alerting rather than Prometheus's Alertmanager: Grafana reads
+the address from its environment, which Alertmanager's configuration cannot,
+and nothing more runs on a node without swap. What none of it can report is
+the machine itself going down, since that takes Grafana down with it: that
+needs a check from outside.
+
 ### Setting it up
 
 First, in TailScale's admin console:
@@ -406,7 +447,9 @@ Then, with kubectl pointing at the cluster as its admin:
 kubectl get svc -A | grep -E ' 10\.43\.0\.3[01] ' || echo free
 
 # 2. The secrets. Both passwords from `openssl rand -hex 24`; the root URL is
-#    the server's tailnet name, https://<machine>.<tailnet>.ts.net:8443/.
+#    the server's tailnet name, https://<machine>.<tailnet>.ts.net:8443/; then
+#    who gets the alerts and the SMTP server they go through, as
+#    secrets.env.example describes.
 cp deploy/k3s/monitoring/secrets.env.example deploy/k3s/monitoring/secrets.env
 
 # 3. A role for postgres-exporter that reads statistics and no table. The
@@ -460,6 +503,24 @@ kubectl -n monitoring delete svc prometheus
 kubectl apply --server-side -k deploy/k3s/monitoring
 ```
 
+Then check that alert email goes out. This has Grafana send a test email to
+`ALERT_EMAIL_TO` now, signing in as `admin` with the password and the
+address from `secrets.env`; the password goes through stdin, never onto a
+command line. If you have changed the admin password since (below), use
+that one instead. The answer holds `"status":"success"` once the SMTP server
+has taken the email, and otherwise says why not, such as
+`failed to send email: dial tcp ...: i/o timeout`.
+
+```sh
+TO=$(sed -n 's/^ALERT_EMAIL_TO=//p' deploy/k3s/monitoring/secrets.env)
+sed -n 's/^GRAFANA_ADMIN_PASSWORD=\(.*\)/user = "admin:\1"/p' deploy/k3s/monitoring/secrets.env |
+  kubectl -n monitoring exec -i deploy/grafana -- curl -sS -K - -H 'Content-Type: application/json' \
+    -d "{\"integration\":{\"uid\":\"nograph-email\",\"type\":\"email\",\"version\":\"v1\",\"settings\":{\"addresses\":\"$TO\",\"singleEmail\":true}}}" \
+    http://localhost:3000/apis/notifications.alerting.grafana.app/v1beta1/namespaces/default/receivers/ZW1haWw/test
+```
+
+`ZW1haWw` is the contact point's name, `email`, in base64.
+
 ### Changing it
 
 ```sh
@@ -467,9 +528,24 @@ kubectl diff --server-side -k deploy/k3s/monitoring
 kubectl apply --server-side -k deploy/k3s/monitoring
 ```
 
-A change to `prometheus.yml`, a dashboard or `secrets.env` rolls the pods
-that use it. Prometheus keeps its data across that; Grafana keeps its users
-and anything saved in the UI.
+A change to `prometheus.yml`, a dashboard, the alert rules or `secrets.env`
+rolls the pods that use it. Prometheus keeps its data across that; Grafana
+keeps its users, anything saved in the UI, and which alerts are firing.
+
+Alerts came after the rest. Monitoring set up before them needs the five
+alert entries of `secrets.env.example` added to its `secrets.env` before the
+next apply: Grafana does not start without them. A missing entry stops its
+container from being created; an empty `ALERT_EMAIL_TO` stops Grafana with
+`could not find addresses in settings`.
+
+The alert rules are `grafana/alerting.yaml`, and like the dashboards cannot
+be changed in the UI. Each is a query and a threshold: try the query in
+Explore first. Grafana replaces `$NAME` in that file with the environment
+variable of that name, so its templates say `.Labels` and `.Values`, not
+`$labels` and `$values`. A rule taken out of the file stays in Grafana until
+its uid is listed under `deleteRules`. A key Grafana does not know is ignored
+without a word: `missing_series_evals_to_resolve` is snake_case, though the
+keys around it are not.
 
 The dashboards are files in `grafana/dashboards/` and cannot be saved in the
 UI: change the file, or change a copy in the UI and export its JSON over the

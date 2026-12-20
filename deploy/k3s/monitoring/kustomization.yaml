@@ -40,6 +40,7 @@ configMapGenerator:
     files:
       - grafana/datasources.yaml
       - grafana/dashboards.yaml
+      - grafana/alerting.yaml
   # One per dashboard: a ConfigMap holds 1 MiB at most, and together they
   # come near that.
   - name: grafana-dashboard-nograph

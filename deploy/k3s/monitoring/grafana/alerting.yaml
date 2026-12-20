@@ -1,0 +1,379 @@
+# Alerts: Grafana evaluates these rules against Prometheus every minute and
+# mails whoever ALERT_EMAIL_TO names, through the SMTP server in secrets.env
+# (README.md, "Alerts"). Provisioned from git, so they cannot be changed in
+# the UI; silencing one there can. A rule taken out of this file stays in
+# Grafana: to remove one, name its uid under deleteRules, beside groups.
+#
+# Each rule is a Prometheus query (A) and a threshold on it (C): every series
+# A returns is an alert of its own, labelled as the series is, and fires
+# while C holds. A query that returns nothing is fine (noDataState: OK);
+# that something has stopped reporting at all is the first rule's job. A
+# query that fails, Prometheus being down say, sends a DatasourceError alert
+# (execErrState: Error), and the alerts already firing stay as they are.
+#
+# An alert whose series goes missing stays as it is for 5 evaluations
+# (missing_series_evals_to_resolve) before it counts as resolved, so that
+# what reports it restarting does not end it and start it again: each would
+# be mailed. That key is snake_case: Grafana ignores missingSeriesEvalsToResolve
+# without a word.
+#
+# Grafana replaces $NAME in this file with that environment variable, so no
+# query or template here uses "$": templates say .Labels and .Values, not
+# $labels and $values.
+#
+# Not alerted from here: the whole machine going down, which takes this down
+# with it. That needs a check from outside.
+apiVersion: 1
+
+groups:
+  - orgId: 1
+    name: nograph
+    folder: NoGraph
+    interval: 1m
+    rules:
+      # Anything Prometheus collects from that does not answer, and Postgres
+      # or Redis behind an exporter that does: the "Down" panel.
+      - uid: nograph-target-down
+        title: Target down
+        condition: C
+        for: 5m
+        noDataState: OK
+        execErrState: Error
+        missing_series_evals_to_resolve: 5
+        data:
+          - refId: A
+            datasourceUid: prometheus
+            relativeTimeRange: {from: 600, to: 0}
+            model:
+              refId: A
+              instant: true
+              expr: 'min by (job, instance) ({__name__=~"up|pg_up|redis_up"})'
+          - refId: C
+            datasourceUid: __expr__
+            model:
+              refId: C
+              type: threshold
+              expression: A
+              conditions: [{evaluator: {type: lt, params: [1]}}]
+        annotations:
+          summary: '{{ .Labels.job }} ({{ .Labels.instance }}) has not answered for 5 minutes'
+          description: 'Prometheus cannot collect from it, or, for postgres and redis, the exporter cannot reach the database. Overview: Health, "Down"; Monitoring, "Targets".'
+
+      # A consumer that lost the broker resubscribes by itself; one that has
+      # not within five minutes is not getting messages.
+      - uid: nograph-consumer-down
+        title: Consumer not subscribed
+        condition: C
+        for: 5m
+        noDataState: OK
+        execErrState: Error
+        missing_series_evals_to_resolve: 5
+        data:
+          - refId: A
+            datasourceUid: prometheus
+            relativeTimeRange: {from: 600, to: 0}
+            model:
+              refId: A
+              instant: true
+              expr: 'min by (service, consumer) (nograph_amqp_consumer_up)'
+          - refId: C
+            datasourceUid: __expr__
+            model:
+              refId: C
+              type: threshold
+              expression: A
+              conditions: [{evaluator: {type: lt, params: [1]}}]
+        annotations:
+          summary: '{{ .Labels.service }} is not consuming {{ .Labels.consumer }}'
+          description: 'Not subscribed to RabbitMQ for 5 minutes. Overview: "Consumers subscribed".'
+
+      # The relay publishes within seconds; ten minutes means it cannot.
+      - uid: nograph-outbox-stuck
+        title: Outbox not draining
+        condition: C
+        for: 0s
+        noDataState: OK
+        execErrState: Error
+        missing_series_evals_to_resolve: 5
+        data:
+          - refId: A
+            datasourceUid: prometheus
+            relativeTimeRange: {from: 600, to: 0}
+            model:
+              refId: A
+              instant: true
+              expr: 'max by (service) (nograph_outbox_oldest_event_age_seconds)'
+          - refId: C
+            datasourceUid: __expr__
+            model:
+              refId: C
+              type: threshold
+              expression: A
+              conditions: [{evaluator: {type: gt, params: [600]}}]
+        annotations:
+          summary: '{{ .Labels.service }}: an event has waited {{ humanizeDuration .Values.A.Value }} to be published'
+          description: 'The outbox relay is not publishing to RabbitMQ. Overview: "Oldest waiting event".'
+
+      # More than 5% of a service's requests failing on the server, as
+      # Traefik sees them: 502 and 503 when the service is down count too.
+      # Only with ten requests or more in five minutes, so that one failure
+      # on a quiet site is not an alert.
+      - uid: nograph-server-errors
+        title: Server errors rising
+        condition: C
+        for: 5m
+        noDataState: OK
+        execErrState: Error
+        missing_series_evals_to_resolve: 5
+        data:
+          - refId: A
+            datasourceUid: prometheus
+            relativeTimeRange: {from: 600, to: 0}
+            model:
+              refId: A
+              instant: true
+              expr: >-
+                sum by (service) (rate(traefik_service_requests_total{service=~"nograph-.+", code=~"5.."}[5m]))
+                / sum by (service) (rate(traefik_service_requests_total{service=~"nograph-.+"}[5m]))
+                and sum by (service) (increase(traefik_service_requests_total{service=~"nograph-.+"}[5m])) >= 10
+          - refId: C
+            datasourceUid: __expr__
+            model:
+              refId: C
+              type: threshold
+              expression: A
+              conditions: [{evaluator: {type: gt, params: [0.05]}}]
+        annotations:
+          summary: '{{ .Labels.service }}: {{ humanizePercentage .Values.A.Value }} of requests failed on the server'
+          description: 'More than 5% for 5 minutes. Overview: "Server errors"; "Server errors, by route" says which.'
+
+      # Three restarts in half an hour: crashing, or killed for memory. One
+      # or two are left alone: a node reboot restarts everything once. Only
+      # containers that still exist: a pod replaced by a fixed one ends it.
+      - uid: nograph-container-restarting
+        title: Container restarting
+        condition: C
+        for: 0s
+        noDataState: OK
+        execErrState: Error
+        missing_series_evals_to_resolve: 5
+        data:
+          - refId: A
+            datasourceUid: prometheus
+            relativeTimeRange: {from: 1800, to: 0}
+            model:
+              refId: A
+              instant: true
+              expr: >-
+                max by (namespace, pod, container) (changes(kube_pod_container_status_restarts_total[30m]))
+                and on (namespace, pod, container) kube_pod_container_status_restarts_total
+          - refId: C
+            datasourceUid: __expr__
+            model:
+              refId: C
+              type: threshold
+              expression: A
+              conditions: [{evaluator: {type: gt, params: [2]}}]
+        annotations:
+          summary: '{{ .Labels.namespace }}/{{ .Labels.pod }}: {{ .Labels.container }} restarted {{ .Values.A.Value }} times in 30 minutes'
+          description: 'kubectl -n {{ .Labels.namespace }} describe pod {{ .Labels.pod }} says why. Overview: Pods, "Restarts".'
+
+      # The node has no swap: at the limit the kernel kills the container.
+      - uid: nograph-memory-near-limit
+        title: Container memory near its limit
+        condition: C
+        for: 10m
+        noDataState: OK
+        execErrState: Error
+        missing_series_evals_to_resolve: 5
+        data:
+          - refId: A
+            datasourceUid: prometheus
+            relativeTimeRange: {from: 600, to: 0}
+            model:
+              refId: A
+              instant: true
+              expr: >-
+                sum by (namespace, pod, container) (container_memory_working_set_bytes{container!=""})
+                / sum by (namespace, pod, container) (kube_pod_container_resource_limits{resource="memory"})
+          - refId: C
+            datasourceUid: __expr__
+            model:
+              refId: C
+              type: threshold
+              expression: A
+              conditions: [{evaluator: {type: gt, params: [0.9]}}]
+        annotations:
+          summary: '{{ .Labels.namespace }}/{{ .Labels.pod }}: {{ .Labels.container }} uses {{ humanizePercentage .Values.A.Value }} of its memory limit'
+          description: 'Over 90% for 10 minutes; at 100% it is killed. Overview: Pods, "Memory, share of limit".'
+
+      # And the node as a whole, for the same reason.
+      - uid: nograph-node-memory-low
+        title: Node memory low
+        condition: C
+        for: 5m
+        noDataState: OK
+        execErrState: Error
+        missing_series_evals_to_resolve: 5
+        data:
+          - refId: A
+            datasourceUid: prometheus
+            relativeTimeRange: {from: 600, to: 0}
+            model:
+              refId: A
+              instant: true
+              expr: 'node_memory_MemAvailable_bytes / node_memory_MemTotal_bytes'
+          - refId: C
+            datasourceUid: __expr__
+            model:
+              refId: C
+              type: threshold
+              expression: A
+              conditions: [{evaluator: {type: lt, params: [0.1]}}]
+        annotations:
+          summary: '{{ .Labels.instance }}: only {{ humanizePercentage .Values.A.Value }} of memory available'
+          description: 'Under 10% for 5 minutes. With no swap, the kernel starts killing processes when it runs out. Overview: Node.'
+
+      - uid: nograph-disk-filling
+        title: Disk filling up
+        condition: C
+        for: 10m
+        noDataState: OK
+        execErrState: Error
+        missing_series_evals_to_resolve: 5
+        data:
+          - refId: A
+            datasourceUid: prometheus
+            relativeTimeRange: {from: 600, to: 0}
+            model:
+              refId: A
+              instant: true
+              expr: >-
+                max by (instance, mountpoint) (1 - node_filesystem_avail_bytes{fstype=~"ext4|xfs|btrfs"}
+                / node_filesystem_size_bytes{fstype=~"ext4|xfs|btrfs"})
+          - refId: C
+            datasourceUid: __expr__
+            model:
+              refId: C
+              type: threshold
+              expression: A
+              conditions: [{evaluator: {type: gt, params: [0.8]}}]
+        annotations:
+          summary: '{{ .Labels.instance }}: {{ .Labels.mountpoint }} is {{ humanizePercentage .Values.A.Value }} full'
+          description: 'Over 80% for 10 minutes. Postgres, RabbitMQ, the backups and Prometheus all live on it. Overview: Health, "Fullest disk".'
+
+      # A message in a dead-letter queue waits for somebody to look at it.
+      - uid: nograph-dead-letters
+        title: Dead letters waiting
+        condition: C
+        for: 0s
+        noDataState: OK
+        execErrState: Error
+        missing_series_evals_to_resolve: 5
+        data:
+          - refId: A
+            datasourceUid: prometheus
+            relativeTimeRange: {from: 600, to: 0}
+            model:
+              refId: A
+              instant: true
+              expr: 'sum by (queue) (rabbitmq_detailed_queue_messages{queue=~".+\\.dead"})'
+          - refId: C
+            datasourceUid: __expr__
+            model:
+              refId: C
+              type: threshold
+              expression: A
+              conditions: [{evaluator: {type: gt, params: [0]}}]
+        annotations:
+          summary: '{{ .Labels.queue }} is not empty: {{ .Values.A.Value }} waiting'
+          description: 'Messages that failed every attempt. Overview: RabbitMQ, "Dead-letter queues".'
+
+      # The backup runs at 03:00 UTC: 26 hours without one that succeeded
+      # means a night was missed. Counted from the CronJob's creation if
+      # none has succeeded yet.
+      - uid: nograph-backup-overdue
+        title: Backup overdue
+        condition: C
+        for: 0s
+        noDataState: OK
+        execErrState: Error
+        missing_series_evals_to_resolve: 5
+        data:
+          - refId: A
+            datasourceUid: prometheus
+            relativeTimeRange: {from: 600, to: 0}
+            model:
+              refId: A
+              instant: true
+              expr: >-
+                time() - max(kube_cronjob_status_last_successful_time{namespace="nograph", cronjob="postgres-backup"})
+                or time() - max(kube_cronjob_created{namespace="nograph", cronjob="postgres-backup"})
+          - refId: C
+            datasourceUid: __expr__
+            model:
+              refId: C
+              type: threshold
+              expression: A
+              conditions: [{evaluator: {type: gt, params: [93600]}}]
+        annotations:
+          summary: 'No Postgres backup has succeeded for {{ humanizeDuration .Values.A.Value }}'
+          description: 'kubectl -n nograph get jobs -l app.kubernetes.io/name=postgres-backup shows the attempts. Overview: Health, "Since last backup".'
+
+      # Traefik renews 30 days ahead: 14 days left means renewing has failed
+      # for two weeks.
+      - uid: nograph-certificate-expiring
+        title: Certificate expiring
+        condition: C
+        for: 0s
+        noDataState: OK
+        execErrState: Error
+        missing_series_evals_to_resolve: 5
+        data:
+          - refId: A
+            datasourceUid: prometheus
+            relativeTimeRange: {from: 600, to: 0}
+            model:
+              refId: A
+              instant: true
+              expr: 'min by (cn) (traefik_tls_certs_not_after) - time()'
+          - refId: C
+            datasourceUid: __expr__
+            model:
+              refId: C
+              type: threshold
+              expression: A
+              conditions: [{evaluator: {type: lt, params: [1209600]}}]
+        annotations:
+          summary: 'The certificate for {{ .Labels.cn }} expires in {{ humanizeDuration .Values.A.Value }}'
+          description: 'Under 14 days: Traefik has not renewed it. Its log says why. Overview: Health, "Next certificate expiry".'
+
+contactPoints:
+  - orgId: 1
+    name: email
+    receivers:
+      - uid: nograph-email
+        type: email
+        settings:
+          # From secrets.env. Several addresses: separate them with ";".
+          addresses: $ALERT_EMAIL_TO
+          singleEmail: true
+
+# Each alert is mailed once when it starts firing, after 30 seconds; at most
+# once a day while it keeps firing, a reminder no sooner than 24 hours after
+# the last, so never two on one day; and
+# once when it resolves, within 5 minutes. Every alert is a group of its own
+# (group_by "..."), so another alert starting or ending, even one of the same
+# rule, never mails it again. Except DatasourceError: when Prometheus does
+# not answer, every rule raises one, and they come in one email.
+policies:
+  - orgId: 1
+    receiver: email
+    group_by: ['...']
+    group_wait: 30s
+    group_interval: 5m
+    repeat_interval: 24h
+    routes:
+      - receiver: email
+        object_matchers: [[alertname, "=", DatasourceError]]
+        group_by: [alertname]
