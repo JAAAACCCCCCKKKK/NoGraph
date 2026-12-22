@@ -1,0 +1,57 @@
+# The external probe, on a machine of its own: Gatus checks NoGraph from
+# outside and takes the heartbeats pawpulse pushes from inside the cluster;
+# Caddy puts only the push API, and /metrics for NoGraph's Prometheus, on the
+# internet. The dashboard is reached over Tailscale only. README.md beside
+# this file has the setup.
+#
+#   docker compose --env-file probe.env up -d
+#
+# --env-file, because Caddy's two settings below come from probe.env too.
+
+name: nograph-probe
+
+services:
+  gatus:
+    image: ghcr.io/twin/gatus:v5.38.0
+    restart: unless-stopped
+    env_file: probe.env
+    environment:
+      GATUS_CONFIG_PATH: /config/config.yaml
+    volumes:
+      # The directory, not the file: Gatus reloads its configuration when the
+      # file changes, and a file replaced by a copy is a new file that a
+      # single-file mount would never show it.
+      - ./gatus:/config:ro
+      - gatus-data:/data
+    # Loopback only: Caddy and tailscale serve reach it here, nothing else.
+    ports:
+      - 127.0.0.1:8080:8080
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    mem_limit: 128m
+
+  caddy:
+    image: caddy:2.11.9-alpine
+    restart: unless-stopped
+    # Host network: Caddy sees each client's own address, which the /metrics
+    # rule in the Caddyfile depends on, and reaches Gatus on 127.0.0.1.
+    network_mode: host
+    environment:
+      PROBE_DOMAIN: ${PROBE_DOMAIN:?run docker compose with --env-file probe.env}
+      NOGRAPH_SERVER_IP: ${NOGRAPH_SERVER_IP:?run docker compose with --env-file probe.env}
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      # The certificates: kept, so that a restart does not ask Let's Encrypt
+      # again.
+      - caddy-data:/data
+      - caddy-config:/config
+    cap_drop: [ALL]
+    cap_add: [NET_BIND_SERVICE]
+    security_opt: [no-new-privileges:true]
+    mem_limit: 128m
+
+volumes:
+  gatus-data:
+  caddy-data:
+  caddy-config:

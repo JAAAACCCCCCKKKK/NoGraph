@@ -1,0 +1,33 @@
+# What pawpulse watches. Each Service is up while one of its pods is ready,
+# as its readinessProbe says, and down after 90 seconds with none; every
+# backend here has a readinessProbe, which pawpulse requires. No probes of
+# its own: they would need a way in through the default-deny policies of
+# nograph and monitoring. pawpulse picks up a change within seconds.
+#
+# The name is fixed, not hashed: pawpulse watches the ConfigMap by name.
+# Each Service also needs its heartbeat in heartbeats.yaml, and an external
+# endpoint in deploy/probe/gatus/config.yaml.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: pawpulse-targets
+  namespace: pawpulse
+data:
+  targets.yaml: |
+    targets:
+      - service: nograph/auth
+        sinks: [gatus]
+      - service: nograph/forum
+        sinks: [gatus]
+      - service: nograph/chat
+        sinks: [gatus]
+      - service: nograph/postgres
+        sinks: [gatus]
+      - service: nograph/rabbitmq
+        sinks: [gatus]
+      - service: nograph/redis
+        sinks: [gatus]
+      - service: monitoring/grafana
+        sinks: [gatus]
+      - service: monitoring/prometheus
+        sinks: [gatus]

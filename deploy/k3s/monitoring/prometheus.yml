@@ -1,6 +1,6 @@
-# What Prometheus collects, and from where. Every target is inside the
-# cluster; none is reached through Traefik. Grafana's dashboards rely on the
-# job names and the extra labels set here.
+# What Prometheus collects, and from where. Every target but the last is
+# inside the cluster; none is reached through Traefik. Grafana's dashboards
+# rely on the job names and the extra labels set here.
 global:
   scrape_interval: 30s
   scrape_timeout: 10s
@@ -149,3 +149,12 @@ scrape_configs:
       - targets: [redis-exporter.monitoring.svc:9121]
         labels:
           namespace: nograph
+
+  # The external probe (deploy/probe), over the internet: it watches this
+  # cluster from outside, and this watches it back. When it stops answering,
+  # the "Target down" alert mails. Its Caddy lets only this server's address
+  # read /metrics.
+  - job_name: gatus
+    scheme: https
+    static_configs:
+      - targets: [probe.nograph.cc]

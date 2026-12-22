@@ -21,6 +21,7 @@ all it needs.
 | `backup.yaml` | Nightly `pg_dump` of the three databases to S3 |
 | `deploy.sh` | Upgrades the cluster to what is here, and goes back if that fails |
 | `monitoring/` | Prometheus and Grafana, in namespaces of their own. Applied by hand, apart from the rest: [Monitoring](#monitoring) |
+| `pawpulse/` | The agent that tells the external probe, `../probe/`, whether the Services have a ready pod. Applied by hand: [External checks](#external-checks) |
 
 Only Traefik is reachable from outside, on 80 and 443. The gRPC ports,
 Postgres, Redis and RabbitMQ are reachable inside the cluster alone, and
@@ -329,7 +330,8 @@ It collects from: the kubelet's cAdvisor (each container's CPU, memory and
 network), kube-state-metrics, node-exporter, Traefik (requests, status codes
 and open connections per service; certificate expiry), RabbitMQ's own
 endpoint on 15692 (totals, and each queue), postgres-exporter,
-redis-exporter, and auth, forum and chat themselves (below). The
+redis-exporter, auth, forum and chat themselves (below), and the external
+probe ([External checks](#external-checks)). The
 `networkpolicy.yaml` beside this README has four policies for it, the only
 openings into `nograph` from outside it.
 
@@ -391,21 +393,21 @@ the mail at their own address: none of it is in git.
 Every alert, each pod or queue or disk of a rule on its own, is mailed once
 when it starts firing, after 30 seconds; at most once a day while it keeps
 firing, a reminder no sooner than 24 hours after the last, so never two on
-one calendar day; and once when it resolves,
-within 5 minutes. Another alert starting or ending, even one of the same
+one calendar day; and once when it resolves, within 5 minutes. Another alert starting or ending, even one of the same
 rule, never mails it again. Should what reports an alert stop for a few
 minutes, while RabbitMQ or kube-state-metrics restarts say, the alert waits
 5 minutes before it counts as resolved, so that the gap does not mail it
 twice; a longer gap does. When Prometheus does not answer, one
 DatasourceError email says so for every rule, and the alerts already firing
-stay as they are. The links in an email lead to Grafana, in the tailnet. To quiet an alert for a while, follow its Silence
-link, or use Alerting, Silences, in Grafana.
+stay as they are. The links in an email lead to Grafana, in the tailnet.
+To quiet an alert for a while, follow its Silence link, or use Alerting,
+Silences, in Grafana.
 
 Grafana's own alerting rather than Prometheus's Alertmanager: Grafana reads
 the address from its environment, which Alertmanager's configuration cannot,
 and nothing more runs on a node without swap. What none of it can report is
 the machine itself going down, since that takes Grafana down with it: that
-needs a check from outside.
+is what the [external checks](#external-checks) are for.
 
 ### Setting it up
 
@@ -609,6 +611,81 @@ printf '%s\n' "<new password>" |
 - **A path no route matches** is counted as `/*`, the catch-all the health
   handler's sub-router puts under the root, or else as `unmatched`. Either
   way the label stays one value, whatever paths are tried.
+
+## External checks
+
+Nothing in the cluster can report the machine itself going down. Two checks
+watch it from elsewhere, and mail through Gatus, an uptime checker on a
+small machine of its own ([`../probe/`](../probe/README.md)):
+
+- **From outside.** Every minute Gatus asks `https://auth.`, `forum.` and
+  `chat.nograph.cc/readyz`, the way users come in: DNS, the certificate,
+  Traefik and the service. After five failures in a row, five minutes, it
+  mails.
+- **From inside.** pawpulse, one pod per node, counts the ready pods of
+  eight Services: the six in `nograph`, Grafana and Prometheus. Every minute
+  it pushes the answer to Gatus; after 90 seconds with no ready pod it
+  pushes a failure, with the reason, which the dashboard shows. Gatus mails
+  on a failure, and when no push has come for 5 to 10 minutes: the server
+  is gone, or pawpulse is.
+
+The cluster watches the probe back: Prometheus reads Gatus's `/metrics` over
+the internet, so a probe gone quiet is a "Target down" alert. Only the two
+failing at once goes unreported. Gatus mails once when an alert starts and
+once when it ends, without Grafana's daily reminder in between
+([`../probe/`](../probe/README.md#what-to-know-about-it) says why).
+
+| File in `pawpulse/` | What |
+| --- | --- |
+| `kustomization.yaml` | Puts it together, pins the image, and makes the Secret from `heartbeats.yaml` |
+| `heartbeats.yaml.example` | What `heartbeats.yaml` must hold: where each Service's status goes, and the token |
+| `namespace.yaml` | `pawpulse`, `restricted` |
+| `rbac.yaml` | Read only: Services, EndpointSlices and pods everywhere, and its own ConfigMap |
+| `targets.yaml` | The Services it watches |
+| `daemonset.yaml` | The agent |
+| `networkpolicy.yaml` | Nothing may connect to it |
+
+pawpulse's code is a fork, [JAAAACCCCCCKKKK/pawpulse](https://github.com/JAAAACCCCCCKKKK/pawpulse),
+with a sink for Gatus; only its image, `ghcr.io/jaaaacccccckkkk/pawpulse`,
+is used here. Like monitoring, it is applied by hand: it reads Services and
+pods in every namespace, which the Deploy workflow's account may not.
+
+### Setting it up
+
+The probe first, by [`../probe/README.md`](../probe/README.md). Then, from
+the repository's root with the tunnel open:
+
+```sh
+# 1. Where to push, and with what: the probe's name for probe.example.com,
+#    and PAWPULSE_TOKEN from its probe.env for <PAWPULSE_TOKEN>.
+cp deploy/k3s/pawpulse/heartbeats.yaml.example deploy/k3s/pawpulse/heartbeats.yaml
+
+# 2. pawpulse; everything in the diff is new.
+kubectl diff --server-side -k deploy/k3s/pawpulse
+kubectl apply --server-side -k deploy/k3s/pawpulse
+kubectl -n pawpulse rollout status ds/pawpulse
+kubectl -n pawpulse exec ds/pawpulse -- /pawpulse check
+
+# 3. Prometheus's job for the probe, in monitoring/prometheus.yml.
+kubectl apply --server-side -k deploy/k3s/monitoring
+```
+
+The eight heartbeats then turn healthy on Gatus's dashboard, and `gatus` is
+up on Prometheus's `/targets`. `pawpulse check` warns that KEDA support is
+off: this cluster has no KEDA, and the ClusterRole leaves it out.
+
+### Changing it
+
+- **Another Service to watch** goes in three places: `pawpulse/targets.yaml`,
+  `pawpulse/heartbeats.yaml`, and an external endpoint in
+  `../probe/gatus/config.yaml`. Its backends need a readinessProbe: without
+  one, pawpulse reports it down. Apply, and copy the probe's file over.
+- **A new pawpulse** is a new `newTag` in `pawpulse/kustomization.yaml`, once
+  the fork has published it, then an apply.
+- **To take it away:** `kubectl delete -k deploy/k3s/pawpulse` (the probe
+  then mails that the heartbeats stopped), the external endpoints out of
+  the probe's configuration, and the `gatus` job out of
+  `monitoring/prometheus.yml`.
 
 ## Worth knowing
 

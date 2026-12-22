@@ -1,0 +1,11 @@
+# pawpulse listens on nothing, so nothing may come in. Going out it needs the
+# API server and the probe on the internet; egress is left open, as in
+# nograph and monitoring.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: default-deny-ingress
+  namespace: pawpulse
+spec:
+  podSelector: {}
+  policyTypes: [Ingress]

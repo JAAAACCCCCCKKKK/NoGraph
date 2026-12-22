@@ -54,4 +54,6 @@ debug
 # Local notes and assistant state
 /TODO.md
 /deploy/k3s/PREPARATION.md
+# pawpulse's heartbeat URLs and token (deploy/k3s/pawpulse/heartbeats.yaml.example)
+/deploy/k3s/pawpulse/heartbeats.yaml
 .claude/

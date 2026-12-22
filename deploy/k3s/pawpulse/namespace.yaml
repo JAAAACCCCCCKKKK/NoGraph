@@ -1,0 +1,9 @@
+# pawpulse runs as non-root, read-only, with no capabilities, no host
+# network and no listening port: the restricted standard holds.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: pawpulse
+  labels:
+    pod-security.kubernetes.io/enforce: restricted
+    pod-security.kubernetes.io/enforce-version: latest

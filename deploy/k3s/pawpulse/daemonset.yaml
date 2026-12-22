@@ -1,0 +1,81 @@
+apiVersion: apps/v1
+kind: DaemonSet
+metadata:
+  name: pawpulse
+  namespace: pawpulse
+  labels:
+    app.kubernetes.io/name: pawpulse
+spec:
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: pawpulse
+  updateStrategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxUnavailable: 1
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: pawpulse
+    spec:
+      serviceAccountName: pawpulse
+      automountServiceAccountToken: true
+      # It sends no failure when it stops: restarting it is not an outage.
+      terminationGracePeriodSeconds: 10
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        # The Secret's file is root's by default; without this the agent
+        # could not read it and would report nothing.
+        fsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      tolerations:
+        - key: node-role.kubernetes.io/control-plane
+          operator: Exists
+          effect: NoSchedule
+      containers:
+        - name: pawpulse
+          image: pawpulse
+          args: [run]
+          env:
+            - name: NODE_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: spec.nodeName
+            - name: NODE_IP
+              valueFrom:
+                fieldRef:
+                  fieldPath: status.hostIP
+            - name: POD_NAMESPACE
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.namespace
+            - name: CLUSTER
+              value: nograph
+            - name: HEARTBEATS_FILE
+              value: /etc/pawpulse/secret/heartbeats.yaml
+            - name: LOG_FORMAT
+              value: json
+          resources:
+            requests:
+              cpu: 10m
+              memory: 32Mi
+            limits:
+              memory: 64Mi
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            runAsNonRoot: true
+            capabilities:
+              drop: [ALL]
+          volumeMounts:
+            - name: heartbeats
+              mountPath: /etc/pawpulse/secret
+              readOnly: true
+      volumes:
+        - name: heartbeats
+          secret:
+            secretName: pawpulse-heartbeats
+            defaultMode: 0440

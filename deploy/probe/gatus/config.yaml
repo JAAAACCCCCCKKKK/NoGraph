@@ -1,0 +1,143 @@
+# What Gatus checks, and whom it mails. ${NAME} is replaced with that
+# variable from probe.env, so no other value here may contain "$" (write $$
+# for one). Gatus reloads this file when it changes. README.md beside
+# compose.yaml has the rest.
+metrics: true
+
+storage:
+  type: sqlite
+  path: /data/data.db
+
+ui:
+  title: NoGraph probe
+  header: NoGraph probe
+
+# Every alert below mails once when it starts and once when it ends, and
+# nothing while it lasts, however long. No reminders: Gatus does not keep
+# when it last sent one, so a restart, or a change to this file, would mail
+# the reminder of every alert still firing at once. Without them, neither
+# mails anything.
+alerting:
+  email:
+    from: "${SMTP_FROM}"
+    username: "${SMTP_USER}"
+    password: "${SMTP_PASSWORD}"
+    host: "${SMTP_HOST}"
+    port: ${SMTP_PORT}
+    to: "${ALERT_EMAIL_TO}"
+
+# NoGraph from outside, the way its users reach it: DNS, certificate,
+# Traefik and the service. /readyz is outside the rate limiter. Five
+# failures in a row, five minutes, before an alert, so that a blip on the
+# way here does not mail; two successes to end it.
+endpoints:
+  - name: auth
+    group: nograph.cc
+    url: https://auth.nograph.cc/readyz
+    interval: 1m
+    conditions:
+      - "[STATUS] == 200"
+    alerts:
+      - &readyz-alert
+        type: email
+        failure-threshold: 5
+        success-threshold: 2
+        send-on-resolved: true
+        description: "https://<service>.nograph.cc/readyz has not answered 200 for 5 minutes"
+
+  - name: forum
+    group: nograph.cc
+    url: https://forum.nograph.cc/readyz
+    interval: 1m
+    conditions:
+      - "[STATUS] == 200"
+    alerts:
+      - *readyz-alert
+
+  - name: chat
+    group: nograph.cc
+    url: https://chat.nograph.cc/readyz
+    interval: 1m
+    conditions:
+      - "[STATUS] == 200"
+    alerts:
+      - *readyz-alert
+
+# The heartbeats pawpulse pushes from inside the cluster, one per Service it
+# watches; deploy/k3s/pawpulse/heartbeats.yaml names these by key: the group
+# and the name joined by "_", "/" turned into "-", as in
+# pawpulse_nograph-auth. A push that says failed is an alert at once:
+# pawpulse has already waited 90 seconds with no ready pod; the reason it
+# gives is on the dashboard, not in the email. No push is one too: every 5
+# minutes Gatus looks for one in the 5 minutes before, so the alert comes 5
+# to 10 minutes after the last; the server, or pawpulse, is gone. It also
+# comes 5 minutes after Gatus starts, while pawpulse is not pushing yet.
+external-endpoints:
+  - name: nograph/auth
+    group: pawpulse
+    token: "${PAWPULSE_TOKEN}"
+    heartbeat:
+      interval: 5m
+    alerts:
+      - &heartbeat-alert
+        type: email
+        failure-threshold: 1
+        success-threshold: 1
+        send-on-resolved: true
+        description: "no ready pod for 90 seconds, or no heartbeat from pawpulse for 5 to 10 minutes"
+
+  - name: nograph/forum
+    group: pawpulse
+    token: "${PAWPULSE_TOKEN}"
+    heartbeat:
+      interval: 5m
+    alerts:
+      - *heartbeat-alert
+
+  - name: nograph/chat
+    group: pawpulse
+    token: "${PAWPULSE_TOKEN}"
+    heartbeat:
+      interval: 5m
+    alerts:
+      - *heartbeat-alert
+
+  - name: nograph/postgres
+    group: pawpulse
+    token: "${PAWPULSE_TOKEN}"
+    heartbeat:
+      interval: 5m
+    alerts:
+      - *heartbeat-alert
+
+  - name: nograph/rabbitmq
+    group: pawpulse
+    token: "${PAWPULSE_TOKEN}"
+    heartbeat:
+      interval: 5m
+    alerts:
+      - *heartbeat-alert
+
+  - name: nograph/redis
+    group: pawpulse
+    token: "${PAWPULSE_TOKEN}"
+    heartbeat:
+      interval: 5m
+    alerts:
+      - *heartbeat-alert
+
+  - name: monitoring/grafana
+    group: pawpulse
+    token: "${PAWPULSE_TOKEN}"
+    heartbeat:
+      interval: 5m
+    alerts:
+      - *heartbeat-alert
+
+  - name: monitoring/prometheus
+    group: pawpulse
+    token: "${PAWPULSE_TOKEN}"
+    heartbeat:
+      interval: 5m
+    alerts:
+      - *heartbeat-alert

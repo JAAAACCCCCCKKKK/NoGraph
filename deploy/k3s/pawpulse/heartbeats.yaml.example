@@ -1,0 +1,27 @@
+# Where pawpulse pushes each Service's status: copy to heartbeats.yaml,
+# beside this file (git ignores it), and fill in. One entry per Service in
+# targets.yaml.
+#
+# Each URL is the probe's push address for the Service's external endpoint
+# in deploy/probe/gatus/config.yaml: probe.example.com is PROBE_DOMAIN in
+# deploy/probe/probe.env, and the last part before /external is the
+# endpoint's key. The token is that file's PAWPULSE_TOKEN.
+heartbeats:
+  nograph/auth:
+    gatus: https://probe.example.com/api/v1/endpoints/pawpulse_nograph-auth/external
+  nograph/forum:
+    gatus: https://probe.example.com/api/v1/endpoints/pawpulse_nograph-forum/external
+  nograph/chat:
+    gatus: https://probe.example.com/api/v1/endpoints/pawpulse_nograph-chat/external
+  nograph/postgres:
+    gatus: https://probe.example.com/api/v1/endpoints/pawpulse_nograph-postgres/external
+  nograph/rabbitmq:
+    gatus: https://probe.example.com/api/v1/endpoints/pawpulse_nograph-rabbitmq/external
+  nograph/redis:
+    gatus: https://probe.example.com/api/v1/endpoints/pawpulse_nograph-redis/external
+  monitoring/grafana:
+    gatus: https://probe.example.com/api/v1/endpoints/pawpulse_monitoring-grafana/external
+  monitoring/prometheus:
+    gatus: https://probe.example.com/api/v1/endpoints/pawpulse_monitoring-prometheus/external
+gatus:
+  token: <PAWPULSE_TOKEN>

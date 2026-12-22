@@ -1,0 +1,62 @@
+# Read only, and only what pawpulse needs: Services, their EndpointSlices
+# and pods, to count the ready ones; and, in its own namespace, its targets
+# ConfigMap. No secrets: the heartbeat URLs reach it as a mounted file. The
+# upstream ClusterRole also reads KEDA's objects; this cluster has no KEDA.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: pawpulse
+  namespace: pawpulse
+automountServiceAccountToken: true
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: pawpulse
+rules:
+  - apiGroups: [""]
+    resources: [services, pods]
+    verbs: [list, watch]
+  - apiGroups: [discovery.k8s.io]
+    resources: [endpointslices]
+    verbs: [list, watch]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: pawpulse
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: pawpulse
+subjects:
+  - kind: ServiceAccount
+    name: pawpulse
+    namespace: pawpulse
+---
+# pawpulse lists and watches with a field selector on this one name, which
+# the API server authorizes as the resource name.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: pawpulse
+  namespace: pawpulse
+rules:
+  - apiGroups: [""]
+    resources: [configmaps]
+    resourceNames: [pawpulse-targets]
+    verbs: [get, list, watch]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: pawpulse
+  namespace: pawpulse
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: pawpulse
+subjects:
+  - kind: ServiceAccount
+    name: pawpulse
+    namespace: pawpulse

@@ -1,0 +1,37 @@
+# pawpulse: one pod per node that watches whether the Services in
+# targets.yaml have a ready pod, and pushes the answer every minute to the
+# external probe (deploy/probe). Applied by hand, as the cluster's admin:
+#
+#   cp deploy/k3s/pawpulse/heartbeats.yaml.example deploy/k3s/pawpulse/heartbeats.yaml   # fill it in
+#   kubectl apply --server-side -k deploy/k3s/pawpulse
+#
+# Not part of deploy/k3s/kustomization.yaml: it reads Services and pods in
+# every namespace, which only the admin should grant, so the Deploy workflow
+# never applies it. README.md beside deploy/k3s/kustomization.yaml, "External
+# checks", has the rest. The code is github.com/JAAAACCCCCCKKKK/pawpulse, a
+# fork with the gatus sink; only its image is used here.
+
+resources:
+  - namespace.yaml
+  - rbac.yaml
+  - targets.yaml
+  - daemonset.yaml
+  - networkpolicy.yaml
+
+labels:
+  - pairs:
+      app.kubernetes.io/part-of: nograph-pawpulse
+
+# From heartbeats.yaml, which git ignores. Applying fails while it is
+# missing, rather than starting an agent that reports nothing.
+secretGenerator:
+  - name: pawpulse-heartbeats
+    namespace: pawpulse
+    files:
+      - heartbeats.yaml
+
+images:
+  # Pinned. Built from the fork for linux/arm64 and linux/amd64.
+  - name: pawpulse
+    newName: ghcr.io/jaaaacccccckkkk/pawpulse
+    newTag: 0.7.0

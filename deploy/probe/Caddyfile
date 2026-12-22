@@ -1,0 +1,26 @@
+# Two things are public, nothing else: pawpulse pushing a heartbeat, and
+# NoGraph's Prometheus reading /metrics. Everything else, the dashboard and
+# Gatus's read API included, answers 404 here; the dashboard is reached over
+# Tailscale (README.md). The certificate comes from Let's Encrypt.
+{$PROBE_DOMAIN} {
+	@push {
+		method POST
+		path_regexp ^/api/v1/endpoints/[^/]+/external$
+	}
+	handle @push {
+		reverse_proxy 127.0.0.1:8080
+	}
+
+	@metrics {
+		method GET
+		path /metrics
+		remote_ip {$NOGRAPH_SERVER_IP}
+	}
+	handle @metrics {
+		reverse_proxy 127.0.0.1:8080
+	}
+
+	handle {
+		respond 404
+	}
+}
