@@ -34,4 +34,4 @@ images:
   # Pinned. Built from the fork for linux/arm64 and linux/amd64.
   - name: pawpulse
     newName: ghcr.io/jaaaacccccckkkk/pawpulse
-    newTag: 0.7.0
+    newTag: 0.8.0

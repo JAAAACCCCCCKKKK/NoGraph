@@ -1,7 +1,8 @@
 # Read only, and only what pawpulse needs: Services, their EndpointSlices
 # and pods, to count the ready ones; and, in its own namespace, its targets
-# ConfigMap. No secrets: the heartbeat URLs reach it as a mounted file. The
-# upstream ClusterRole also reads KEDA's objects; this cluster has no KEDA.
+# ConfigMap, and the DaemonSet and pod logs its home screen shows. No
+# secrets: the heartbeat URLs reach it as a mounted file. The upstream
+# ClusterRole also reads KEDA's objects; this cluster has no KEDA.
 apiVersion: v1
 kind: ServiceAccount
 metadata:
@@ -46,6 +47,14 @@ rules:
     resources: [configmaps]
     resourceNames: [pawpulse-targets]
     verbs: [get, list, watch]
+  # For the home screen alone, "s" and "l" in
+  # kubectl -n pawpulse exec -it ds/pawpulse -- /pawpulse
+  - apiGroups: [apps]
+    resources: [daemonsets]
+    verbs: [get, list]
+  - apiGroups: [""]
+    resources: [pods/log]
+    verbs: [get]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding

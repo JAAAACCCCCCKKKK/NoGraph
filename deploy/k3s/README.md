@@ -640,7 +640,7 @@ once when it ends, without Grafana's daily reminder in between
 | `kustomization.yaml` | Puts it together, pins the image, and makes the Secret from `heartbeats.yaml` |
 | `heartbeats.yaml.example` | What `heartbeats.yaml` must hold: where each Service's status goes, and the token |
 | `namespace.yaml` | `pawpulse`, `restricted` |
-| `rbac.yaml` | Read only: Services, EndpointSlices and pods everywhere, and its own ConfigMap |
+| `rbac.yaml` | Read only: Services, EndpointSlices and pods everywhere; in its own namespace, its ConfigMap, DaemonSet and pod logs |
 | `targets.yaml` | The Services it watches |
 | `daemonset.yaml` | The agent |
 | `networkpolicy.yaml` | Nothing may connect to it |
@@ -681,7 +681,8 @@ off: this cluster has no KEDA, and the ClusterRole leaves it out.
   `../probe/gatus/config.yaml`. Its backends need a readinessProbe: without
   one, pawpulse reports it down. Apply, and copy the probe's file over.
 - **A new pawpulse** is a new `newTag` in `pawpulse/kustomization.yaml`, once
-  the fork has published it, then an apply.
+  the fork has published it, and whatever changed in the fork's `deploy/base`,
+  its Role say, then an apply.
 - **To take it away:** `kubectl delete -k deploy/k3s/pawpulse` (the probe
   then mails that the heartbeats stopped), the external endpoints out of
   the probe's configuration, and the `gatus` job out of
