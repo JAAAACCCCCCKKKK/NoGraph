@@ -53,7 +53,7 @@ cp probe.env.example probe.env && chmod 600 probe.env && nano probe.env
 
 # 4. Gatus and Caddy.
 docker compose --env-file probe.env up -d
-docker compose logs caddy | grep -i certificate     # "certificate obtained successfully"
+docker compose --env-file probe.env logs caddy | grep -i certificate     # "certificate obtained successfully"
 
 # 5. The dashboard, at https://<machine>.<tailnet>.ts.net:8443/ in the tailnet.
 sudo tailscale serve --bg --https=8443 http://127.0.0.1:8080
@@ -69,10 +69,15 @@ has not come mails an alert, and a resolve once it does.
 
 ## Changing it
 
+Every `docker compose` command here takes `--env-file probe.env`, `ps` and
+`logs` too: without it, compose stops at the settings `compose.yaml` requires.
+
 - **`gatus/config.yaml`**: copy it over; Gatus reads it again by itself.
-  Should the new one not load, Gatus stops, and `docker compose logs gatus`
-  says why. Alerts that are firing stay as they are, and mail nothing.
-- **`Caddyfile`**: copy it over, then `docker compose restart caddy`.
+  Should the new one not load, Gatus stops, and
+  `docker compose --env-file probe.env logs gatus` says why. Alerts that are
+  firing stay as they are, and mail nothing.
+- **`Caddyfile`**: copy it over, then
+  `docker compose --env-file probe.env restart caddy`.
 - **`probe.env`**: `docker compose --env-file probe.env up -d`, which
   recreates what uses it.
 - **Another version** of Gatus or Caddy: the tag in `compose.yaml`, then
@@ -95,5 +100,6 @@ has not come mails an alert, and a resolve once it does.
 - **NoGraph counts the probe.** Its requests to `/readyz` go through Traefik
   like any other, a 503 among them in the 5xx alert's rate.
 - **Taking it away:** pawpulse first (`kubectl delete -k deploy/k3s/pawpulse`),
-  then `docker compose down -v` on the probe, the `gatus` job out of
-  `deploy/k3s/monitoring/prometheus.yml`, the DNS record, and the machine.
+  then `docker compose --env-file probe.env down -v` on the probe, the
+  `gatus` job out of `deploy/k3s/monitoring/prometheus.yml`, the DNS record,
+  and the machine.
